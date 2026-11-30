@@ -19,7 +19,9 @@
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "version.lib")
 
-REXCVAR_DEFINE_BOOL(pgr4_native_dlss_mfg_unlock, true, "PGR4 native",
+// Local change (29/11/2026, issue 34: an RTX 4070's GPU hangs went away with it off): off by
+// default, the line in pgr4.default.toml (settings version 13) to switch it on.
+REXCVAR_DEFINE_BOOL(pgr4_native_dlss_mfg_unlock, false, "PGR4 native",
                     "On an RTX 40, patch the loaded sl.dlss_g.dll and nvngx_dlssg.dll in memory "
                     "for DLSS Multi Frame Generation, as MFG Unlocker does (mfg_unlock.h); "
                     "restart to apply")
@@ -98,7 +100,12 @@ uint32_t PatchWrapperMaximum(HMODULE module) {
 }  // namespace
 
 bool Apply(ID3D12Device* device) {
-  if (!REXCVAR_GET(pgr4_native_dlss_mfg_unlock) || !device) return false;
+  if (!device) return false;
+  if (!REXCVAR_GET(pgr4_native_dlss_mfg_unlock)) {
+    REXLOG_INFO("PGR4 native MFG: unlock off (pgr4_native_dlss_mfg_unlock = false); an RTX 40 "
+                "generates one frame");
+    return false;
+  }
   midpoint_fix::SetLogCallback(&LogMidpoint);
   // The renderer's adapter an RTX 40 (CUDA compute capability 8.9, matched by LUID).
   if (!midpoint_fix::ObserveD3D12Device(device)) {

@@ -574,7 +574,7 @@ void Pgr4MigrateSettings() {
   // Local change (16/11/2026): each step once, for a pgr4.toml older than it (pgr4_settings_version;
   // pgr4.default.toml has the current one). Before, the steps ran at every start: a player who
   // chose the GTAO's old values again had them replaced at the next.
-  constexpr int32_t kSettingsVersion = 12;
+  constexpr int32_t kSettingsVersion = 13;
   const int32_t from = REXCVAR_GET(pgr4_settings_version);
   if (from >= kSettingsVersion) return;
   if (from < 1) MigrateToVersion1();
@@ -713,6 +713,16 @@ void Pgr4MigrateSettings() {
       REXLOG_INFO("PGR4 settings: pgr4_native_volumetric_fog_variation in pgr4.toml from {} to 0.7",
                   variation);
     }
+  }
+  // Version 13 (29/11/2026, Tazz, issue 34: an RTX 4070's GPU hangs went away with the unlock off):
+  // MFG Unlocker's patches off by default (pgr4-native mfg_unlock.cpp), their line shown in
+  // pgr4.toml to switch them on. Never there before (its default true came from the code), so a
+  // pgr4.toml has it only if the player wrote it: that one stays.
+  if (from < 13 && !HasSetting("pgr4_native_dlss_mfg_unlock")) {
+    SaveSetting("pgr4_native_dlss_mfg_unlock", "false",
+                "# DLSS Multi Frame Generation (x3 and more) on an RTX 40, through MFG Unlocker's "
+                "patches: off (GPU hangs seen with it). true to try it; restart the game to apply.");
+    REXLOG_INFO("PGR4 settings: pgr4_native_dlss_mfg_unlock = false added to pgr4.toml");
   }
   REXCVAR_SET(pgr4_settings_version, kSettingsVersion);
   SaveSetting("pgr4_settings_version", std::to_string(kSettingsVersion),
