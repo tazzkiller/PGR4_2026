@@ -28,7 +28,10 @@
 #include <rex/logging.h>
 #include <rex/ppc/func.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/util/xdbf_utils.h>
+#include <rex/system/xcontent.h>
 #include <rex/system/xmemory.h>
+#include <rex/ui/image_decode.h>
 
 #include <algorithm>
 #include <chrono>
@@ -39,11 +42,13 @@
 #include <utility>
 #include <cstdio>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <filesystem>
 #include <fstream>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -203,7 +208,6 @@ enum Text : uint32_t {
   kSharpRow,  // PC GRAPHICS's sharpening, with an upscaler (pgr4_native_sharpen_dlss or _fsr)
   kSharp0,
   kSharp20 = kSharp0 + 20,
-  kShotHint,  // the photo mode's help: Start takes a screenshot without its interface (PhotoModeShot)
   kHdRow,       // GRAPHICS's HD textures (pgr4_native_texture_hd), off / on
   kReflectRow,  // its enhanced effects (pgr4_native_enhanced_reflections), off / on
   kDetailsRow,  // its enhanced details (pgr4_native_details), kDetailOriginal to kDetailUltra
@@ -236,6 +240,22 @@ enum Text : uint32_t {
   kOnFemPlural,
   kOffMascPlural,
   kOnMascPlural,
+  // Local change (02/12/2026, Tazz): Y deletes the selected photo or replay of the local lists
+  // (DeleteContentLua): its button help in place of the game's IDS_CHOOSE_NEW_LOCATION, and the
+  // popup's messages (its title the game's IDS_ARE_YOU_SURE).
+  kDeleteHint,
+  kDeletePhoto,
+  kDeleteReplay,
+  // Local change (03/12/2026, Tazz): the achievements screen of PGR ON DEMAND (after VIEW PHOTOS):
+  // its entry and help, and the status line of a locked / unlocked achievement (the date follows).
+  // The entry is Xbox's own name for achievements in each language (Tazz, 04/12/2026), from
+  // Microsoft's required terminology for certification (console-certification-terminology,
+  // "achievement"), in the plural: the game has none of its own (its IDS_ACHIEVEMENTS is PGR
+  // SHOP, and no text of its .loc names Xbox's achievements).
+  kAchEntry,
+  kAchHelp,
+  kAchLocked,
+  kAchUnlocked,
   kTextCount
 };
 // IDS_OVER_A_SYSTEM_LINK_HELP (PGR4UIStrings.loc), the Multiplayer menu's system link line:
@@ -257,7 +277,7 @@ const char16_t* const kTexts[kTextCount] = {
     nullptr,  nullptr,  nullptr,  nullptr,  nullptr,  nullptr,  nullptr, nullptr,
     nullptr,  u"X2",    u"X3",    u"X4",    u"X5",    u"X6",    u"MSAA",
     u"DLSS FRAME GENERATION", u"FSR FRAME GENERATION", nullptr, u"60%", u"70%", u"80%", u"90%",
-    u"100%", u"110%", u"120%", u"130%", u"140%", u"150%", u"V1.69 (TAZZ)",
+    u"100%", u"110%", u"120%", u"130%", u"140%", u"150%", u"V1.70 (TAZZ)",
 };
 
 // The others, in each of the game's languages (the loc folders' order), every glyph one the game's
@@ -272,11 +292,12 @@ constexpr Text kLocalized[] = {kTitle,     kUpscaler,     kUpscalerOff, kQuality
                                kQuitTitle, kQuitMessage,  kQuitHint,     kSystemLinkHelp,
                                kMultiPlayerHelp, kResolutionRow, kBrightRow,
                                kSignOutTitle, kSignOutMessage, kLocalXenonHelp,
-                               kLocalXenonHelpPs, kSharpRow, kShotHint,
+                               kLocalXenonHelpPs, kSharpRow,
                                kHdRow, kReflectRow, kDetailsRow, kAoRow, kImageRow, kImageOpen,
                                kRestartTitle, kRestartMessage,
                                kAspectRow, kVolumetricRow, kSplitRow, kSplitHorizontal,
-                               kSplitVertical, kSplitNextRace};
+                               kSplitVertical, kSplitNextRace, kDeleteHint, kDeletePhoto,
+                               kDeleteReplay, kAchEntry, kAchHelp, kAchLocked, kAchUnlocked};
 constexpr size_t kLocalizedCount = std::size(kLocalized);
 const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
     {  // cz
@@ -320,7 +341,6 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Hráč 2: BACK + START pro přihlášení nebo odhlášení",
         u"Hráč 2: SHARE + OPTIONS pro přihlášení nebo odhlášení",
         u"OSTROST",
-        u"SNÍMEK OBRAZOVKY ~~{S}~~",
         u"TEXTURY HD",
         u"VYLEPŠENÉ EFEKTY",
         u"VYLEPŠENÉ DETAILY",
@@ -335,6 +355,13 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"VODOROVNĚ",
         u"SVISLE",
         u"Změna se projeví v příštím závodě.",
+        u"~~{Y}~~ ODSTRANIT",
+        u"Odstranit tuto fotografii? Tuto akci nelze vrátit.",
+        u"Odstranit tento záznam? Tuto akci nelze vrátit.",
+        u"HERNÍ ÚSPĚCHY",
+        u"Seznam herních úspěchů a jak je získat",
+        u"Zatím nezískáno",
+        u"Získáno",
     },
     {  // de
         u"GRAFIK",
@@ -377,7 +404,6 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Spieler 2: BACK + START zum An- oder Abmelden",
         u"Spieler 2: SHARE + OPTIONS zum An- oder Abmelden",
         u"SCHÄRFE",
-        u"SCREENSHOT ~~{S}~~",
         u"HD-TEXTUREN",
         u"VERBESSERTE EFFEKTE",
         u"VERBESSERTE DETAILS",
@@ -392,6 +418,13 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"HORIZONTAL",
         u"VERTIKAL",
         u"Die Änderung wird ab dem nächsten Rennen wirksam.",
+        u"~~{Y}~~ LÖSCHEN",
+        u"Dieses Foto löschen? Dies kann nicht rückgängig gemacht werden.",
+        u"Diese Wiederholung löschen? Dies kann nicht rückgängig gemacht werden.",
+        u"ERFOLGE",
+        u"Alle Erfolge und wie man sie freischaltet",
+        u"Noch nicht freigeschaltet",
+        u"Freigeschaltet am",
     },
     {  // en
         u"GRAPHICS",
@@ -434,7 +467,6 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Player 2: BACK + START to sign in or sign out",
         u"Player 2: SHARE + OPTIONS to sign in or sign out",
         u"SHARPNESS",
-        u"SCREENSHOT ~~{S}~~",
         u"HD TEXTURES",
         u"ENHANCED EFFECTS",
         u"ENHANCED DETAILS",
@@ -449,6 +481,13 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"HORIZONTAL",
         u"VERTICAL",
         u"The change will apply from the next race.",
+        u"~~{Y}~~ DELETE",
+        u"Delete this photo? This cannot be undone.",
+        u"Delete this replay? This cannot be undone.",
+        u"ACHIEVEMENTS",
+        u"Every achievement and how to unlock it",
+        u"Not unlocked yet",
+        u"Unlocked on",
     },
     {  // es
         u"GRÁFICOS",
@@ -491,7 +530,6 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Jugador 2: BACK + START para conectarse o desconectarse",
         u"Jugador 2: SHARE + OPTIONS para conectarse o desconectarse",
         u"NITIDEZ",
-        u"CAPTURA DE PANTALLA ~~{S}~~",
         u"TEXTURAS HD",
         u"EFECTOS MEJORADOS",
         u"DETALLES MEJORADOS",
@@ -506,6 +544,13 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"HORIZONTAL",
         u"VERTICAL",
         u"El cambio se aplicará en la próxima carrera.",
+        u"~~{Y}~~ BORRAR",
+        u"¿Borrar esta foto? No se podrá recuperar.",
+        u"¿Borrar esta repetición? No se podrá recuperar.",
+        u"LOGROS",
+        u"Todos los logros y cómo conseguirlos",
+        u"Aún no conseguido",
+        u"Conseguido el",
     },
     {  // fr
         u"GRAPHISMES",
@@ -548,7 +593,6 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Joueur 2 : BACK + START pour se connecter ou se déconnecter",
         u"Joueur 2 : SHARE + OPTIONS pour se connecter ou se déconnecter",
         u"NETTETÉ",
-        u"CAPTURE D'ÉCRAN ~~{S}~~",
         u"TEXTURES HD",
         u"EFFETS AMÉLIORÉS",
         u"DÉTAILS AMÉLIORÉS",
@@ -563,6 +607,13 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"HORIZONTAL",
         u"VERTICAL",
         u"Le changement s'appliquera à la prochaine course.",
+        u"~~{Y}~~ SUPPRIMER",
+        u"Supprimer cette photo ? Cette action est définitive.",
+        u"Supprimer ce replay ? Cette action est définitive.",
+        u"SUCCÈS",
+        u"La liste des succès et comment les débloquer",
+        u"Pas encore débloqué",
+        u"Débloqué le",
     },
     {  // hu
         u"GRAFIKA",
@@ -605,7 +656,6 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"2. játékos: BACK + START a be- vagy kijelentkezéshez",
         u"2. játékos: SHARE + OPTIONS a be- vagy kijelentkezéshez",
         u"ÉLESSÉG",
-        u"KÉPERNYŐKÉP ~~{S}~~",
         u"HD TEXTÚRÁK",
         u"JAVÍTOTT EFFEKTEK",
         u"JAVÍTOTT RÉSZLETEK",
@@ -620,6 +670,13 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"VÍZSZINTES",
         u"FÜGGŐLEGES",
         u"A változás a következő versenytől lép életbe.",
+        u"~~{Y}~~ TÖRLÉS",
+        u"Törlöd ezt a fotót? A művelet nem vonható vissza.",
+        u"Törlöd ezt a visszajátszást? A művelet nem vonható vissza.",
+        u"EREDMÉNYEK",
+        u"Az összes eredmény és a megszerzésük módja",
+        u"Még nincs megszerezve",
+        u"Megszerezve:",
     },
     {  // it
         u"GRAFICA",
@@ -662,7 +719,6 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Giocatore 2: BACK + START per accedere o uscire",
         u"Giocatore 2: SHARE + OPTIONS per accedere o uscire",
         u"NITIDEZZA",
-        u"SCREENSHOT ~~{S}~~",
         u"TEXTURE HD",
         u"EFFETTI MIGLIORATI",
         u"DETTAGLI MIGLIORATI",
@@ -677,6 +733,13 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"ORIZZONTALE",
         u"VERTICALE",
         u"La modifica verrà applicata dalla prossima gara.",
+        u"~~{Y}~~ ELIMINA",
+        u"Eliminare questa foto? L'operazione è definitiva.",
+        u"Eliminare questo replay? L'operazione è definitiva.",
+        u"OBIETTIVI",
+        u"Tutti gli obiettivi e come sbloccarli",
+        u"Non ancora sbloccato",
+        u"Sbloccato il",
     },
     {  // ja
         u"グラフィック",
@@ -719,7 +782,6 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"プレイヤー2: BACK + START でサインイン/サインアウト",
         u"プレイヤー2: SHARE + OPTIONS でサインイン/サインアウト",
         u"シャープネス",
-        u"スクリーンショット ~~{S}~~",
         u"HDテクスチャ",
         u"高品質なエフェクト",
         u"高品質なディテール",
@@ -734,6 +796,13 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"上下",
         u"左右",
         u"変更は次のレースから適用されます。",
+        u"~~{Y}~~ 削除",
+        u"この写真を削除しますか? 元に戻すことはできません。",
+        u"このリプレイを削除しますか? 元に戻すことはできません。",
+        u"実績",
+        u"すべての実績と獲得の条件",
+        u"未獲得",
+        u"獲得日:",
     },
     {  // ko
         u"그래픽",
@@ -776,7 +845,6 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"플레이어 2: BACK + START로 로그인/로그아웃",
         u"플레이어 2: SHARE + OPTIONS로 로그인/로그아웃",
         u"선명도",
-        u"화면 저장 ~~{S}~~",
         u"HD 질감",
         u"향상된 효과",
         u"향상된 디테일",
@@ -791,6 +859,13 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"상하",
         u"좌우",
         u"변경 사항은 다음 레이스부터 적용됩니다.",
+        u"~~{Y}~~ 삭제",
+        u"이 사진을 삭제하시겠습니까? 되돌릴 수 없습니다.",
+        u"이 리플레이를 삭제하시겠습니까? 되돌릴 수 없습니다.",
+        u"도전 과제",
+        u"모든 도전 과제와 달성 방법",
+        u"아직 달성하지 않음",
+        u"달성일:",
     },
     {  // pl
         u"GRAFIKA",
@@ -833,7 +908,6 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Gracz 2: BACK + START, aby się zalogować lub wylogować",
         u"Gracz 2: SHARE + OPTIONS, aby się zalogować lub wylogować",
         u"OSTROŚĆ",
-        u"ZRZUT EKRANU ~~{S}~~",
         u"TEKSTURY HD",
         u"ULEPSZONE EFEKTY",
         u"ULEPSZONE DETALE",
@@ -848,6 +922,13 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"POZIOMO",
         u"PIONOWO",
         u"Zmiana zostanie zastosowana od następnego wyścigu.",
+        u"~~{Y}~~ USUŃ",
+        u"Usunąć to zdjęcie? Tej operacji nie można cofnąć.",
+        u"Usunąć tę powtórkę? Tej operacji nie można cofnąć.",
+        u"OSIĄGNIĘCIA",
+        u"Wszystkie osiągnięcia i sposób ich zdobycia",
+        u"Jeszcze nie zdobyte",
+        u"Zdobyto",
     },
     {  // ru
         u"ГРАФИКА",
@@ -890,7 +971,6 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Игрок 2: BACK + START — вход или выход из профиля",
         u"Игрок 2: SHARE + OPTIONS — вход или выход из профиля",
         u"РЕЗКОСТЬ",
-        u"СНИМОК ЭКРАНА ~~{S}~~",
         u"HD-ТЕКСТУРЫ",
         u"УЛУЧШЕННЫЕ ЭФФЕКТЫ",
         u"УЛУЧШЕННЫЕ ДЕТАЛИ",
@@ -905,6 +985,13 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"ГОРИЗОНТАЛЬНО",
         u"ВЕРТИКАЛЬНО",
         u"Изменение вступит в силу со следующей гонки.",
+        u"~~{Y}~~ УДАЛИТЬ",
+        u"Удалить эту фотографию? Это действие нельзя отменить.",
+        u"Удалить этот повтор? Это действие нельзя отменить.",
+        u"ДОСТИЖЕНИЯ",
+        u"Все достижения и способы их получения",
+        u"Ещё не получено",
+        u"Получено",
     },
     {  // sc
         u"图形",
@@ -947,7 +1034,6 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"玩家 2：按 BACK + START 登录或注销",
         u"玩家 2：按 SHARE + OPTIONS 登录或注销",
         u"锐化",
-        u"屏幕快照 ~~{S}~~",
         u"高清材质",
         u"增强效果",
         u"增强细节",
@@ -962,6 +1048,13 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"上下",
         u"左右",
         u"更改将从下一场比赛开始生效。",
+        u"~~{Y}~~ 删除",
+        u"删除这张照片吗? 删除后将无法找回。",
+        u"删除这段回放吗? 删除后将无法找回。",
+        u"成就",
+        u"所有成就及其解锁方法",
+        u"尚未解锁",
+        u"解锁日期：",
     },
     {  // tc
         u"視訊",
@@ -1004,7 +1097,6 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"玩家 2：按 BACK + START 登入或登出",
         u"玩家 2：按 SHARE + OPTIONS 登入或登出",
         u"銳化",
-        u"螢幕快照 ~~{S}~~",
         u"高畫質材質",
         u"增強效果",
         u"增強細節",
@@ -1019,6 +1111,13 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"上下",
         u"左右",
         u"變更將從下一場比賽開始生效。",
+        u"~~{Y}~~ 刪除",
+        u"刪除這張照片嗎？此操作無法復原。",
+        u"刪除這段重播嗎？此操作無法復原。",
+        u"成就",
+        u"所有成就及其解鎖方法",
+        u"尚未解鎖",
+        u"解鎖日期：",
     },
 };
 
@@ -2241,67 +2340,84 @@ end
 )lua");
 }
 
-// The photo mode (PhotoMode\PhotoMode.lua): Start takes a screenshot without its interface, at
-// the render resolution (pgr4-native's F1 screenshot: Pgr4AskScreenshot). The game's own Start
-// (a development build's: its interface hidden) does nothing in its final build. Its help, one
-// line above Y's (SetupInfoText's third), and the controls' frame (the effects' one moved right,
-// foreground FrameForeground_Muck) one line (27) higher, as far from it as it was from Y's.
-// Start hides the interface as A does (UIButtons.SetActive of GUI.store_id), asks the screenshot
-// 3 frames later (table.getn of a 2312-long probe), and shows it again once its frame is copied
-// (a 2313-long one: 1 then), as the game's own Start did (SetActive, then RemainInactive).
-std::string PhotoModeShot(PPCContext& ctx, uint8_t* base, const std::string& name) {
-  return WrapGameScript(ctx, base, name, R"lua(
-local pgr4_ask, pgr4_taken = {}, {}
-for i = 1, 2312 do pgr4_ask[i] = true end
-for i = 1, 2313 do pgr4_taken[i] = true end
-local pgr4_shot, pgr4_wait = 0, 0
-local pgr4_init = Init
-function Init()
-  local add = UIButtons.AddButton
-  UIButtons.AddButton = function(button, ...)
-    if type(button) == "table" and button.foreground_shader ==
-        UIEnums.ShaderIndex.FrameForeground_Muck and type(button.x) == "number" and
-        type(button.y) == "number" and button.x > UIGlobals.screen.safe_left + 200 then
-      button.y = button.y - 27
-    end
-    return add(button, ...)
-  end
-  pgr4_init()
-  UIButtons.AddButton = add
-  StoreID(SetupInfoText()lua" + Id(kShotHint) + R"lua(, 3.0, false))
-end
-local pgr4_message_update = MessageUpdate
-function MessageUpdate(message, a, b, c, d)
-  if message == "BUTTON_START" then
-    if pgr4_shot == 0 and GUI.take_photo ~= true and GUI.display_off ~= true then
-      for _, id in ipairs(GUI.store_id) do UIButtons.SetActive(id, false) end
-      pgr4_shot, pgr4_wait = 1, 3
-    end
-    return
-  end
-  if pgr4_shot ~= 0 then return end
-  return pgr4_message_update(message, a, b, c, d)
-end
+// Local change (02/12/2026, Tazz: « corrige le script »). The local replays' list
+// (Replay\UIShowYourReplays.lua): its city badge (GUI.city_badge_big, texture "null", colour
+// "96 255 255 255": a white square), route and cars get their values in UpdateVars only, which
+// reads UIGameData.GetLocalReplayInfo (sub_825C9060: the header of the last replay read,
+// 0x82BDDAA8) and returns at once for the selection it last showed (GUI.selection, -1 at the
+// start). The game calls it when the list is made (FINISHED_ENUMERATING_SAVES), before any
+// replay's data is read, and on up and down; FrameUpdate reads the selection's data
+// (StartAsyncGetLocalReplayData, ContinueAsyncGetLocalReplayData: sub_825E9270 copies the header)
+// and then only shows the panel (ShowVars(true)). So the badge stayed white until the first
+// press, and then showed the previous selection's city. Here, once the selection's data is read
+// without error and the selection is still that one, UpdateVars runs again for it.
+std::string ReplaysCityBadgeLua() {
+  return R"lua(
 local pgr4_frame_update = FrameUpdate
 function FrameUpdate(t)
-  if pgr4_shot == 1 then
-    pgr4_wait = pgr4_wait - 1
-    if pgr4_wait <= 0 then
-      table.getn(pgr4_ask)
-      UISystem.PlaySound(UIEnums.FrontendSound.PhotoClick)
-      pgr4_shot, pgr4_wait = 2, 120
-    end
-  elseif pgr4_shot == 2 then
-    pgr4_wait = pgr4_wait - 1
-    if table.getn(pgr4_taken) == 1 or pgr4_wait <= 0 then
-      for _, id in ipairs(GUI.store_id) do UIButtons.SetActive(id, true) end
-      RemainInactive()
-      pgr4_shot = 0
-    end
+  local reading = getting_replay_info
+  local r = pgr4_frame_update(t)
+  if reading == true and getting_replay_info == false and finished == true and
+      error ~= true and replay_info_index == UIButtons.GetSelection(GUI.left_menu_ID) then
+    GUI.selection = -1
+    UpdateVars()
   end
-  if pgr4_frame_update ~= nil then return pgr4_frame_update(t) end
+  return r
 end
-)lua");
+)lua";
+}
+
+// Local change (02/12/2026, Tazz: « changer l'interaction avec Y pour à la place proposer de
+// supprimer la photo sélectionnée (pareil pour les replays) »). The local photos' and replays'
+// lists (PhotoMode\UIShowYourPhotos.lua, Replay\UIShowYourReplays.lua): Y (BUTTON_MENU1) asked
+// for another storage device (UIHardware.FindXbox360SaveLocation(user, 0, 512), its help
+// IDS_CHOOSE_NEW_LOCATION), which the PC does not have. With something shown to delete, Y opens
+// the game's yes / no popup (CustomPopup.Data, SetupCustomPopup, as its RESET_DEFAULTS_SURE) and
+// yes asks PhotoMode.EnumeratePhotos(index, kind): the hook (sub_825DEF08) deletes the list's
+// entry with the game's own delete (sub_8288A4F0) and then enumerates as the game does, whose
+// FINISHED_ENUMERATING_SAVES makes the screen fill its list again. With nothing to delete, Y does
+// what the game did. The conditions are those of the screen's A: the photo shown (loaded, the
+// selection's), the replay's data read (replay_ready, none being read).
+std::string DeleteContentLua(bool photos) {
+  const std::string can_delete =
+      photos ? "GUI.finished ~= true and GUI.screen_saver_active == 0 and "
+               "GUI.looking_for_save ~= true and photo_ready == true and loading_finished == true "
+               "and showing_photo == UIButtons.GetSelection(GUI.left_menu_ID)"
+             : "startingRace ~= true and replay_ready == true and getting_replay_info ~= true";
+  return R"lua(
+local pgr4_delete_init = Init
+function Init()
+  local setup = SetupInfoText
+  SetupInfoText = function(text, a, b)
+    if text == UIText.IDS_CHOOSE_NEW_LOCATION then text = )lua" +
+         Id(kDeleteHint) + R"lua( end
+    return setup(text, a, b)
+  end
+  pgr4_delete_init()
+  SetupInfoText = setup
+end
+local pgr4_delete_message_update = MessageUpdate
+function MessageUpdate(message, a, b, c, d)
+  if message == "BUTTON_MENU1" and CustomPopup ~= nil and SetupCustomPopup ~= nil and
+      stringNo ~= nil and stringNo > 0 and )lua" +
+         can_delete + R"lua( then
+    local index = UIButtons.GetSelection(GUI.left_menu_ID)
+    CustomPopup.Data["PGR4_DELETE_CONTENT"] = {
+      darken = true,
+      title_text_ID = UIText.IDS_ARE_YOU_SURE,
+      message_text_ID = )lua" +
+         Id(photos ? kDeletePhoto : kDeleteReplay) + R"lua(,
+      next_text_ID = UIText.IDS_YES_A,
+      back_text_ID = UIText.IDS_NO_B,
+      next_CB = function() PhotoMode.EnumeratePhotos(index, )lua" +
+         (photos ? "112" : "114") + R"lua() end,
+    }
+    SetupCustomPopup("PGR4_DELETE_CONTENT")
+    return false
+  end
+  return pgr4_delete_message_update(message, a, b, c, d)
+end
+)lua";
 }
 
 std::string MultiPlayerMenuWhiteHelp(PPCContext& ctx, uint8_t* base, const std::string& name) {
@@ -2538,6 +2654,1050 @@ REXCVAR_DEFINE_BOOL(pgr4_menu_pages_keep_screen, true, "PGR4",
                     "Our options pages' screens (Intro\\P?_) leave the race screen as it was (off: "
                     "classed as menu screens, the race's effects off after a setting changed from "
                     "the pause)");
+// Local change (02/12/2026, Tazz: « corrige le script »): ReplaysCityBadge. Read when the screen's
+// script is loaded.
+REXCVAR_DEFINE_BOOL(pgr4_replays_city_badge, true, "PGR4",
+                    "The replays list (PGR On Demand, local replays) shows the selected replay's "
+                    "city badge, route and cars once its data is read, not only after a press up or "
+                    "down (the game's script left a white square)");
+// Local change (02/12/2026, Tazz): DeleteContentLua and the EnumeratePhotos hook. Read when the
+// lists' scripts are loaded and at each deletion asked.
+REXCVAR_DEFINE_BOOL(pgr4_menu_delete_content, true, "PGR4",
+                    "In the local photos' and replays' lists, Y deletes the selected one after the "
+                    "game's yes / no popup (off: Y asks for another storage device, as on the "
+                    "console)");
+
+// ---------------------------------------------------------------------------------------------
+// Local change (03/12/2026, Tazz: « tu mets le menu dans pgr on demand après photo, oubli pas la
+// gestion des langues »). The achievements screen. PGR ON DEMAND (ContentServer\MainMenu.lua) gets
+// an ACHIEVEMENTS entry (value 2) after VIEW PHOTOS, which opens ContentServer\PGR4_Achievements.lua:
+// the game's local photos' list (PhotoMode\UIShowYourPhotos.lua: the list on the left, the photo and
+// its texts on the right) with the title's achievements in place of the photos. The game itself has
+// no such list (docs\etude_succes.md). Data: the XDBF of default.xex (title_xdbf: names and
+// descriptions in 10 languages, points, 64x64 PNG icons) and the unlocks the runtime keeps
+// (achievements(): IsUnlocked, GetUnlockTime, the PC's clock as a FILETIME). The icons go into the
+// photo's texture (-98, *0x82AB413C) the way the photos' load writes a photo there (sub_825DE820),
+// asked by the script through PhotoMode.EnumeratePhotos(0, 97), and are shown beside the list's
+// names (AchievementsScreenLua). Read when PGR ON DEMAND's script is loaded and when the screen
+// opens.
+REXCVAR_DEFINE_BOOL(pgr4_menu_achievements_grey_locked, true, "PGR4",
+                    "The icons of the achievements not unlocked yet are shown in grey (off: in "
+                    "colour); read each time the achievements' screen opens");
+REXCVAR_DEFINE_BOOL(pgr4_menu_achievements_hide_unreachable, true, "PGR4",
+                    "The achievements' screen leaves out the 8 that need Xbox LIVE or its servers "
+                    "(Ranked Match, PGR On Demand's uploads and votes, Xbox LIVE opponents), its "
+                    "count too; read once, when the achievements are first read");
+REXCVAR_DEFINE_DOUBLE(pgr4_menu_achievements_locked_opacity, 0.6, "PGR4",
+                      "Opacity of the icons of the achievements not unlocked yet (1: opaque), "
+                      "their buttons' colour alpha; read each time the achievements' screen opens");
+REXCVAR_DEFINE_BOOL(pgr4_menu_achievements_icon_alpha, true, "PGR4",
+                    "The achievements' icons drawn with their transparency (the photos' texture "
+                    "read with its alpha while the screen is shown; off: their corners black); "
+                    "read each time the achievements' screen opens");
+REXCVAR_DEFINE_BOOL(pgr4_menu_achievements_texture_size, true, "PGR4",
+                    "The achievements' icons laid out in the photos' texture at its own size, "
+                    "which follows the render height (1280 x 548 in 21:9, 800 in 16:10; off: "
+                    "1280x720 assumed, as before: no icons in another format); read each time the "
+                    "achievements' screen opens");
+REXCVAR_DEFINE_BOOL(pgr4_menu_achievements, true, "PGR4",
+                    "PGR ON DEMAND has an ACHIEVEMENTS entry after VIEW PHOTOS: every achievement "
+                    "with its icon, description and unlock date (off: the menu as on the "
+                    "console)");
+extern std::atomic<bool> g_pgr4_dev;  // pgr4-native draw.cpp: development only
+REXCVAR_DECLARE(std::string, pgr4_native_capture_dir);  // native/draw.cpp: development logs
+
+namespace {
+
+// Text ids of the screen, from kAchBase + : a row's name, description, status (unlocked on
+// <date> / not unlocked yet), and the count unlocked; no gamerscore on screen.
+constexpr uint32_t kAchBase = kTextBase + 0x1000;
+constexpr uint32_t kAchName = 0, kAchDesc = 100, kAchStatus = 200;
+constexpr uint32_t kAchSummary = 400, kAchIds = 401;
+constexpr size_t kAchMax = 100;  // entries listed at most (each range above holds 100)
+// PhotoMode.EnumeratePhotos(0, 97): every icon written into the photos' texture (once, at the
+// screen's Init). PhotoMode.EnumeratePhotos(selection, 96, first): the first row the icons are
+// placed for, and the rows shown (dev probe). PhotoMode.EnumeratePhotos(0, 95): the screen's End,
+// the photos' texture given back its opaque alpha (SetPhotoTextureAlpha).
+constexpr double kAchAtlasKind = 97.0, kAchScrollKind = 96.0, kAchEndKind = 95.0;
+// The photos' list (UIShowYourPhotos) has num_rows 14 of height 18 (its width and backing_height
+// 18 too): 252 units. Ours: rows of 22 for the icons of 64 texels at 64/3 units (the interface is
+// 480 units high: 64 pixels on a 1440-line screen), as many rows as the list's area holds (the
+// frame's scroll bar's track, GUI.frame.height - 80, in rows of about 22: 12 of 21.93).
+constexpr uint32_t kAchRowHeight = 22;
+constexpr double kAchIconUnits = 64.0 / 3.0;
+// The icons' left margin in the row's backing (the game's backing_x -32 from the list's x) and
+// the names' column after them (the game's photos: offsetx -28).
+constexpr double kAchIconX = -26.0, kAchNameX = 2.0;
+static_assert(kTextCount < 0x1000, "our texts reach the achievements' ids");
+
+// The XDBF's language (XLanguage) for each of the game's: it has no Czech, Hungarian or simplified
+// Chinese, which get the English (as the runtime does for a language it lacks).
+constexpr uint32_t kAchXLanguage[kLangCount] = {1, 3, 1, 5, 4, 1, 6, 2, 7, 11, 12, 1, 8};
+// Characters of the XDBF's texts that the game's font of that language lacks (each font has only
+// the characters of its language's .loc: work\loc_dump\*.chars, compared on 03/12/2026). An
+// achievement whose name or description has one is shown in English (Korean: 9 of the 50,
+// traditional Chinese: 20). The other missing characters are replaced (AchClean).
+const std::u16string_view kAchMissing[kLangCount] = {
+    u"", u"", u"", u"", u"", u"", u"", u"", u"괴맨멈묘윌젠풋", u"", u"", u"",
+    u"俏凌娃屈拼探撓擊擦東某濃炮牆犢秀臣茅西蹟"};
+
+struct AchEntry {
+  uint32_t id = 0, image_id = 0, gamerscore = 0;
+  std::string label[13], description[13];  // UTF-8, by XLanguage
+};
+
+// The achievements the port cannot give (Tazz, 04/12/2026: « retire les succès [impossibles] et
+// ajuste le nombre total »): Xbox LIVE is left out of the port (only split screen and System Link
+// play), so neither Ranked Match nor PGR On Demand's servers exist. By the XDBF's descriptions:
+// 13 1-2 Finish, 14 Team Domination, 15 Team Leader (Ranked Match Team Championship), 47 First
+// Timer (Ranked Match Championship), 61 PGR On Demand - Photo, 62 PGR On Demand - Video (upload
+// and vote), 63 Giant Killer (a Rank 1 human on Xbox LIVE), 65 Beat Bizarre (a PGR 4 team member
+// on Xbox LIVE).
+constexpr uint32_t kAchUnreachable[] = {13, 14, 15, 47, 61, 62, 63, 65};
+
+// The title's achievements in the XDBF's order (ids 12 to 65 for PGR4), read once; without those
+// above with pgr4_menu_achievements_hide_unreachable.
+const std::vector<AchEntry>& AchCatalog() {
+  static std::once_flag once;
+  static std::vector<AchEntry> list;
+  std::call_once(once, [] {
+    auto* kernel = rex::system::kernel_state();
+    if (!kernel) return;
+    const rex::system::util::XdbfGameData db = kernel->title_xdbf();
+    if (!db.is_valid()) {
+      REXLOG_WARN("PGR4 menu: no XDBF in the title: no achievements to list");
+      return;
+    }
+    uint32_t points = 0, total = 0;
+    std::string left_out;
+    const bool hide = REXCVAR_GET(pgr4_menu_achievements_hide_unreachable);
+    for (const auto& e : db.GetAchievements()) {
+      if (list.size() >= kAchMax) break;
+      ++total;
+      if (hide && std::find(std::begin(kAchUnreachable), std::end(kAchUnreachable),
+                            uint32_t(uint16_t(e.id))) != std::end(kAchUnreachable)) {
+        left_out += " " + std::to_string(uint16_t(e.id));
+        continue;
+      }
+      AchEntry a;
+      a.id = uint16_t(e.id);
+      a.image_id = uint32_t(e.image_id);
+      a.gamerscore = uint16_t(e.gamerscore);
+      for (uint32_t x = 1; x < 13; ++x) {
+        const auto language = rex::system::XLanguage(x);
+        a.label[x] = db.GetStringTableEntry(language, uint16_t(e.label_id));
+        a.description[x] = db.GetStringTableEntry(language, uint16_t(e.description_id));
+      }
+      points += a.gamerscore;
+      list.push_back(std::move(a));
+    }
+    REXLOG_INFO("PGR4 menu: {} achievements read from the XDBF, {} listed ({} points), {} left out "
+                "as unreachable in the port (pgr4_menu_achievements_hide_unreachable {}):{}",
+                total, list.size(), points, total - list.size(), hide, left_out);
+  });
+  return list;
+}
+
+std::u16string Utf8To16(std::string_view s) {
+  std::u16string out;
+  for (size_t i = 0; i < s.size();) {
+    const uint8_t b = uint8_t(s[i]);
+    uint32_t c;
+    size_t n;
+    if (b < 0x80) c = b, n = 1;
+    else if ((b >> 5) == 6) c = b & 0x1F, n = 2;
+    else if ((b >> 4) == 14) c = b & 0x0F, n = 3;
+    else if ((b >> 3) == 30) c = b & 0x07, n = 4;
+    else {
+      ++i;
+      continue;
+    }
+    if (i + n > s.size()) break;
+    for (size_t k = 1; k < n; ++k) c = c << 6 | (uint8_t(s[i + k]) & 0x3F);
+    i += n;
+    if (c >= 0x10000) {
+      c -= 0x10000;
+      out += char16_t(0xD800 + (c >> 10));
+      out += char16_t(0xDC00 + (c & 0x3FF));
+    } else {
+      out += char16_t(c);
+    }
+  }
+  return out;
+}
+std::u16string Ascii16(std::string_view s) { return std::u16string(s.begin(), s.end()); }
+
+// An XDBF text as the font of `lang` can show it: its ending "\r\n" dropped and a line break inside
+// made a space (the Russian description of n° 54 has one); '#' (only the English font has it:
+// "Rank #1", "Puzzle #2") and '№' (Russian "Загадка №2", which its font lacks) taken out; in
+// simplified Chinese (English texts), ' made ’; in traditional Chinese (English texts when its own
+// lack a character), ! made ！. The fonts have every other character (checked as for kAchMissing).
+std::u16string AchClean(Lang lang, std::u16string t) {
+  while (!t.empty() && (t.back() == u'\r' || t.back() == u'\n' || t.back() == u' ')) t.pop_back();
+  std::u16string out;
+  for (size_t i = 0; i < t.size(); ++i) {
+    const char16_t c = t[i];
+    if (c == u'\r' || c == u'\n') {
+      if (!out.empty() && out.back() != u' ') out += u' ';
+      continue;
+    }
+    if ((c == u'#' && lang != kEn) || c == u'№') continue;
+    if (c == u'\'' && lang == kSc) out += u'’';
+    else if (c == u'!' && lang == kTc) out += u'！';
+    else out += c;
+  }
+  return out;
+}
+
+// An achievement's name and description for the font of `lang`, and whether they are English in
+// place of that language's (AchClean, kAchMissing).
+struct AchStrings {
+  std::u16string name, description;
+  bool english = false;
+};
+AchStrings AchTexts(Lang lang, const AchEntry& a) {
+  auto get = [&](uint32_t x) {
+    return AchStrings{AchClean(lang, Utf8To16(a.label[x])),
+                      AchClean(lang, Utf8To16(a.description[x])), x == 1 && kAchXLanguage[lang] != 1};
+  };
+  AchStrings s = get(kAchXLanguage[lang]);
+  const std::u16string_view missing = kAchMissing[lang];
+  auto lacks = [&](const std::u16string& t) {
+    return t.find_first_of(missing.data(), 0, missing.size()) != std::u16string::npos;
+  };
+  if (s.name.empty() || (!missing.empty() && (lacks(s.name) || lacks(s.description))))
+    s = get(1);
+  return s;
+}
+
+// The PC's local date of a FILETIME, written as in `lang` (empty if there is none).
+std::u16string AchDate(Lang lang, uint64_t filetime) {
+  constexpr uint64_t kUnixEpoch = 116444736000000000ull;  // 1970-01-01 as a FILETIME
+  if (filetime <= kUnixEpoch) return {};
+  const std::time_t t = std::time_t((filetime - kUnixEpoch) / 10000000ull);
+  std::tm tm{};
+  if (localtime_s(&tm, &t) != 0) return {};
+  const int d = tm.tm_mday, m = tm.tm_mon + 1, y = tm.tm_year + 1900;
+  char text[32];
+  switch (lang) {
+    case kJa:
+    case kKo:
+    case kSc:
+    case kTc:
+      std::snprintf(text, sizeof(text), "%04d/%02d/%02d", y, m, d);
+      break;
+    case kHu:
+      std::snprintf(text, sizeof(text), "%04d.%02d.%02d.", y, m, d);
+      break;
+    case kCz:
+    case kDe:
+    case kPl:
+    case kRu:
+      std::snprintf(text, sizeof(text), "%02d.%02d.%04d", d, m, y);
+      break;
+    default:
+      std::snprintf(text, sizeof(text), "%02d/%02d/%04d", d, m, y);
+      break;
+  }
+  return Ascii16(text);
+}
+
+const rex::system::AchievementManager* AchUnlocks() {
+  auto* kernel = rex::system::kernel_state();
+  return kernel ? &kernel->achievements() : nullptr;
+}
+
+// The list's order (Tazz, 04/12/2026: « que les succès débloqués s'affichent en premier et classés
+// par date d'obtention, du plus vieux au plus récent »): row -> index in AchCatalog. The unlocked
+// ones by their unlock time (FILETIME), oldest first, then the others in the XDBF's order; equal
+// times keep the XDBF's order (stable sort). Made again at each opening of the screen
+// (AchNewOrder, under g_text_mutex as the texts that read it).
+std::vector<uint32_t> g_ach_order;
+void AchNewOrder() {
+  const std::vector<AchEntry>& list = AchCatalog();
+  const rex::system::AchievementManager* unlocks = AchUnlocks();
+  struct Row {
+    uint32_t index;
+    bool unlocked;
+    uint64_t time;
+  };
+  std::vector<Row> rows;
+  for (uint32_t i = 0; i < list.size(); ++i) {
+    const bool unlocked = unlocks && unlocks->IsUnlocked(list[i].id);
+    rows.push_back({i, unlocked, unlocked ? unlocks->GetUnlockTime(list[i].id) : 0});
+  }
+  std::stable_sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) {
+    if (a.unlocked != b.unlocked) return a.unlocked;
+    return a.unlocked && a.time < b.time;
+  });
+  g_ach_order.clear();
+  for (const Row& r : rows) g_ach_order.push_back(r.index);
+}
+
+// The text of the achievements' id kAchBase + offset in `lang` (offset % 100: the list's row).
+std::u16string AchText(Lang lang, uint32_t offset) {
+  const std::vector<AchEntry>& list = AchCatalog();
+  const rex::system::AchievementManager* unlocks = AchUnlocks();
+  auto unlocked = [&](const AchEntry& a) { return unlocks && unlocks->IsUnlocked(a.id); };
+  // No gamerscore on screen (Tazz, 04/12/2026): Xbox points mean nothing in the port.
+  if (offset == kAchSummary) {
+    uint32_t count = 0;
+    for (const AchEntry& a : list) count += unlocked(a) ? 1 : 0;
+    return Ascii16(std::to_string(count) + " / " + std::to_string(list.size()));
+  }
+  const uint32_t row = offset % 100, kind = offset - row;
+  if (row >= g_ach_order.size() || g_ach_order[row] >= list.size()) return {};
+  const AchEntry& a = list[g_ach_order[row]];
+  switch (kind) {
+    case kAchName:
+      return AchTexts(lang, a).name;
+    case kAchDesc:
+      return AchTexts(lang, a).description;
+    case kAchStatus: {
+      if (!unlocked(a)) return TextIn(lang, kAchLocked);
+      std::u16string s = TextIn(lang, kAchUnlocked);
+      if (const std::u16string date = AchDate(lang, unlocks->GetUnlockTime(a.id)); !date.empty()) {
+        // The full-width colon ends the Chinese prefixes: no space after it.
+        if (s.back() != u'：') s += u' ';
+        s += date;
+      }
+      return s;
+    }
+  }
+  return {};
+}
+
+// Guest UTF-16BE copies of the achievements' texts, made again (in place when they fit) once a
+// generation: AchNewGeneration at each opening of the screen, for the unlocks since.
+struct AchGuest {
+  uint32_t addr = 0, capacity = 0, generation = 0;
+};
+std::unordered_map<uint32_t, AchGuest> g_ach_guest;  // by language << 16 | offset
+uint32_t g_ach_generation = 1;
+void AchNewGeneration() {
+  std::lock_guard<std::mutex> lock(g_text_mutex);
+  AchNewOrder();
+  ++g_ach_generation;
+}
+uint32_t AchGuestText(Lang lang, uint32_t offset) {
+  std::lock_guard<std::mutex> lock(g_text_mutex);
+  AchGuest& g = g_ach_guest[uint32_t(lang) << 16 | offset];
+  if (g.addr && g.generation == g_ach_generation) return g.addr;
+  const std::u16string text = AchText(lang, offset);
+  const uint32_t chars = uint32_t(text.size() + 1);
+  if (chars > g.capacity) {
+    const uint32_t addr = rex::system::kernel_memory()->SystemHeapAlloc(chars * 2);
+    if (!addr) return 0;
+    g.addr = addr;
+    g.capacity = chars;
+  }
+  auto* out = rex::system::kernel_memory()->TranslateVirtual<uint8_t*>(g.addr);
+  for (uint32_t k = 0; k < chars; ++k) {
+    const char16_t c = k < text.size() ? text[k] : u'\0';
+    out[2 * k] = uint8_t(c >> 8);
+    out[2 * k + 1] = uint8_t(c & 0xFF);
+  }
+  g.generation = g_ach_generation;
+  return g.addr;
+}
+
+// The game's texture of the photos (name -98): k_8_8_8_8, tiled, made by sub_824B8200 as
+// 1280x720, whose 720 our hooks make the render height (config/tu2.toml, Pgr4RenderHeightHook at
+// 0x824B8274 and 0x824B82D8): 1280x548 in 21:9, 1280x800 in 16:10, 1280x360 in 32:9.
+constexpr uint32_t kPhotoTexturePointer = 0x82AB413C;
+constexpr uint32_t kPhotoWidth = 1280, kPhotoHeight = 720;
+// The icons in it, as the XDBF has them (64x64), each in a 66x66 cell whose border repeats its
+// edge (the bilinear filter at the icon's edge reads its own texels, not the next icon's): as many
+// cells a row as the texture's width holds (19 in 1280), the list's row r in cell r. The script's
+// u, v (AchievementsScreenLua) and the writer (WriteAchievementAtlas) both lay them out in the
+// size AchievementsScreenLua reads (g_ach_texture_w, _h; Tazz, 04/12/2026: icons broken in 21:9,
+// where the writer wanted 1280x720 and wrote nothing, and the v were over 720).
+constexpr uint32_t kAchIcon = 64, kAchCell = 66;
+std::atomic<uint32_t> g_ach_texture_w{kPhotoWidth}, g_ach_texture_h{kPhotoHeight};
+
+// The photos' texture's size from its fetch constant (the header's +0x1C, word 2: width - 1 in
+// bits 0-12, height - 1 in bits 13-25; the game's 0059E4FF is 1280x720), what the GPU samples
+// the u, v in. 0 when the texture is not made yet.
+uint32_t PhotoTextureSize(const uint8_t* base, uint32_t& w, uint32_t& h) {
+  w = h = 0;
+  const uint32_t texture = rex::memory::load_and_swap<uint32_t>(base + kPhotoTexturePointer);
+  if (!texture) return 0;
+  const uint32_t word2 = rex::memory::load_and_swap<uint32_t>(base + texture + 0x1C + 8);
+  w = (word2 & 0x1FFF) + 1;
+  h = ((word2 >> 13) & 0x1FFF) + 1;
+  return word2;
+}
+
+// sub_827D83E8's texel address (the photos' load): x, y in a 32-bit tiled texture `width` wide.
+uint32_t PhotoTexelOffset(uint32_t x, uint32_t y, uint32_t width) {
+  uint32_t u = ((x & 7) + (y & 6) * 4) * 4;
+  u = ((x >> 5) + ((width + 0x1F) >> 5) * (y >> 5)) * 0x200 + ((u & 0xFFFFFFF0) + (y & 1) * 8) * 2 +
+      (u & 0xF) + (y & 8) * 0x20;
+  return (((u & 0xFFFFFE00) + (y & 0x10) * 0x10) * 2 + (u & 0x1C0)) * 4 +
+         (((x & 0xFFFFFFF8) + (y & 0x7FFFFFFB) * 2) & 0x18) * 8 + (u & 0x3F);
+}
+
+// The photos' texture is made X8R8G8B8 (sub_824B8200: sub_822B3FC8 with the format 0x28280106):
+// its fetch constant (the header's +0x1C, 6 words) reads W as one (word 3, bits 10-12 = 5; the
+// photos are opaque), so the icons' transparent corners came out black. While the achievements'
+// screen is shown W reads the texels' alpha (3); its End gives the game's back. The swizzle is read
+// at each bind (pgr4-native: TextureCache::Get builds the view's component mapping from the fetch
+// constant, textures.cpp). Returns the word 3 found, for the log.
+constexpr uint32_t kFetchWord3 = 0x1C + 12, kSwizzleWShift = 10, kSwizzleWMask = 7u << 10;
+uint32_t g_photo_word3_saved = 0;  // the game's word 3 while ours is in, 0 otherwise
+uint32_t SetPhotoTextureAlpha(uint8_t* base, uint32_t texture, bool alpha) {
+  if (!texture) return 0;
+  uint8_t* word = base + texture + kFetchWord3;
+  const uint32_t found = rex::memory::load_and_swap<uint32_t>(word);
+  if (alpha) {
+    if (((found & kSwizzleWMask) >> kSwizzleWShift) != 5) return found;  // not the game's: left
+    g_photo_word3_saved = found;
+    rex::memory::store_and_swap<uint32_t>(word, (found & ~kSwizzleWMask) | 3u << kSwizzleWShift);
+  } else if (g_photo_word3_saved) {
+    // Only ours given back (the texture made again since would have the game's already).
+    if (found == ((g_photo_word3_saved & ~kSwizzleWMask) | 3u << kSwizzleWShift))
+      rex::memory::store_and_swap<uint32_t>(word, g_photo_word3_saved);
+    g_photo_word3_saved = 0;
+  }
+  return found;
+}
+
+}  // namespace
+
+REX_EXTERN(sub_826C87A0);  // the surface of a texture's level (r3 texture, r4 level)
+REX_EXTERN(sub_826C8C40);  // the surface's D3DSURFACE_DESC (width at +0x18, height at +0x1C)
+REX_EXTERN(sub_826C8CD8);  // LockRect(surface, rect, area, flags): rect = pitch, then the texels
+REX_EXTERN(sub_826C6BA8);  // UnlockRect(surface)
+REX_EXTERN(sub_826CF670);  // the surface released
+
+namespace {
+
+// Every icon of the list written into the photos' texture, the list's row r in the cell r
+// (kAchCell), by the photos' load's own path (sub_825DE820 and sub_827D8708): the texture's level 0
+// (sub_826C87A0), its description (sub_826C8C40), locked for writing (sub_826C8CD8, flags 0: our
+// lock hook marks the write, BeforeTextureLock, so the texture shows the memory and not an older
+// resolve), the texels written where sub_827D83E8 writes them (bytes B, G, R, and here the alpha),
+// unlocked (sub_826C6BA8) and released (sub_826CF670). Once, at the screen's Init: the PNGs decoded
+// first, then one lock for all of them, at the lock's address as the guest sees it (GuestPtr: the
+// 0xE0000000 range's 4 KB offset) and read back where the GPU reads it. With
+// pgr4_menu_achievements_icon_alpha the texture reads the alpha while the screen is shown
+// (SetPhotoTextureAlpha) and the colours stay straight; without it they are premultiplied (the
+// corners black). An icon of another size than 64x64 is taken by its nearest texel. With
+// pgr4_menu_achievements_grey_locked, the icon of an achievement not unlocked yet is written in
+// grey (Rec. 709 luma of the colour as written, the alpha kept): the
+// atlas is written again at each opening, so an unlock shows in colour the next time.
+void WriteAchievementAtlas(PPCContext& ctx, uint8_t* base) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const std::vector<AchEntry>& list = AchCatalog();
+  std::vector<uint32_t> order;
+  {
+    std::lock_guard<std::mutex> lock(g_text_mutex);
+    order = g_ach_order;
+  }
+  auto* kernel = rex::system::kernel_state();
+  if (!kernel || order.empty() || order.size() > kAchMax) {
+    REXLOG_WARN("PGR4 menu: achievements' icons asked with {} rows listed: nothing written",
+                order.size());
+    return;
+  }
+  const rex::system::util::XdbfGameData db = kernel->title_xdbf();
+  constexpr size_t kIconBytes = size_t(kAchIcon) * kAchIcon * 4;
+  std::vector<uint8_t> icons(order.size() * kIconBytes, 0);
+  std::vector<uint32_t> undecoded;
+  uint32_t other_size = 0, greyed = 0;
+  const bool grey_locked = REXCVAR_GET(pgr4_menu_achievements_grey_locked);
+  // With the alpha read (pgr4_menu_achievements_icon_alpha) the colours stay straight: the menus'
+  // quads blend source alpha / one minus source alpha (RB_BLENDCONTROL 07010706 in the draw log),
+  // which multiplies them by the alpha itself. Without it, premultiplied (black corners).
+  const bool icon_alpha = REXCVAR_GET(pgr4_menu_achievements_icon_alpha);
+  const rex::system::AchievementManager* unlocks = AchUnlocks();
+  std::vector<uint8_t> grey(order.size(), 0);
+  for (size_t r = 0; r < order.size(); ++r) {
+    const AchEntry& a = list[order[r]];
+    grey[r] = grey_locked && !(unlocks && unlocks->IsUnlocked(a.id));
+    int w = 0, h = 0;
+    std::vector<uint8_t> rgba;
+    if (const auto block = db.GetEntry(rex::system::util::XdbfSection::kImage, a.image_id))
+      rgba = rex::ui::DecodeImageRGBA(block.buffer, block.size, w, h);
+    if (rgba.empty() || w <= 0 || h <= 0) {
+      undecoded.push_back(a.id);
+      continue;
+    }
+    if (w != int(kAchIcon) || h != int(kAchIcon)) ++other_size;
+    uint8_t* icon = icons.data() + r * kIconBytes;
+    for (uint32_t y = 0; y < kAchIcon; ++y) {
+      for (uint32_t x = 0; x < kAchIcon; ++x) {
+        const uint8_t* p =
+            rgba.data() + (size_t(y * uint32_t(h) / kAchIcon) * w + x * uint32_t(w) / kAchIcon) * 4;
+        uint8_t* q = icon + (size_t(y) * kAchIcon + x) * 4;
+        for (int c = 0; c < 3; ++c)
+          q[c] = icon_alpha ? p[c] : uint8_t((p[c] * p[3] + 127) / 255);
+        q[3] = p[3];
+        if (grey[r]) {
+          // 0.2126, 0.7152, 0.0722 in 1/65536 (sum 65536): at most 255.
+          const uint32_t luma = (13933u * q[0] + 46871u * q[1] + 4732u * q[2] + 32768u) >> 16;
+          q[0] = q[1] = q[2] = uint8_t(luma);
+        }
+      }
+    }
+    greyed += grey[r];
+  }
+  const uint32_t texture = rex::memory::load_and_swap<uint32_t>(base + kPhotoTexturePointer);
+  if (!texture) {
+    REXLOG_WARN("PGR4 menu: the photos' texture is not made: achievements' icons not written");
+    return;
+  }
+  // The description (32 bytes) and the lock's rect (8), in guest memory.
+  static uint32_t scratch = 0;
+  if (!scratch) scratch = rex::system::kernel_memory()->SystemHeapAlloc(64);
+  if (!scratch) return;
+  std::memset(base + scratch, 0, 64);
+  const PPCContext saved = ctx;
+  ctx.r3.u64 = texture;
+  ctx.r4.u64 = 0;
+  sub_826C87A0(ctx, base);
+  const uint32_t surface = ctx.r3.u32;
+  ctx = saved;
+  if (!surface) {
+    REXLOG_WARN("PGR4 menu: no surface for the photos' texture {:08X}: achievements' icons not "
+                "written",
+                texture);
+    return;
+  }
+  ctx.r3.u64 = surface;
+  ctx.r4.u64 = scratch;
+  sub_826C8C40(ctx, base);
+  ctx = saved;
+  const uint32_t format = rex::memory::load_and_swap<uint32_t>(base + scratch);
+  const uint32_t width = rex::memory::load_and_swap<uint32_t>(base + scratch + 0x18);
+  const uint32_t height = rex::memory::load_and_swap<uint32_t>(base + scratch + 0x1C);
+  uint32_t texels = 0, physical = 0;
+  bool written = false;
+  // Each icon's centre texel read back (B, G, R, A) against its computed value (R, G, B, A).
+  struct Check {
+    uint8_t read[4] = {}, computed[4] = {};
+  };
+  std::vector<Check> checks(order.size());
+  uint32_t different = 0;
+  // The layout the script's u, v were computed in (AchievementsScreenLua), which must be this
+  // surface's size, and hold every row's cell.
+  const uint32_t layout_w = g_ach_texture_w.load(std::memory_order_relaxed);
+  const uint32_t layout_h = g_ach_texture_h.load(std::memory_order_relaxed);
+  const uint32_t per_row = layout_w / kAchCell;
+  const bool fits = per_row && order.size() <= size_t(per_row) * (layout_h / kAchCell);
+  if (width == layout_w && height == layout_h && fits) {
+    ctx.r3.u64 = surface;
+    ctx.r4.u64 = scratch + 0x20;
+    ctx.r5.u64 = 0;
+    ctx.r6.u64 = 0;
+    sub_826C8CD8(ctx, base);
+    ctx = saved;
+    texels = rex::memory::load_and_swap<uint32_t>(base + scratch + 0x24);
+    // The lock's pointer is in 0xE0000000 (physical 4 KB pages), which the guest sees 4 KB
+    // further (physical = address - 0xE0000000 + 0x1000): base + texels alone wrote one 32x32
+    // tile (0x1000 bytes) early, every icon 32 texels left of its cell and 4 KB before the
+    // texture overwritten (read in the game's memory on 04/12/2026). GuestPtr adds that offset as
+    // the recompiled code does (rex::memory::detail::PhysicalHostOffset).
+    uint8_t* const host = texels ? rex::memory::GuestPtr(base, texels) : nullptr;
+    // The texture as the GPU reads it, through the physical 64 KB view (0xA0000000, no offset):
+    // the fetch constant's base (the header's +0x20) less 0xE0000000, plus 0x1000 there.
+    const uint32_t fetch_base =
+        rex::memory::load_and_swap<uint32_t>(base + texture + 0x20) & 0xFFFFF000u;
+    physical =
+        (fetch_base & 0x1FFFFFFFu) + (fetch_base >= 0xE0000000u ? 0x1000u : 0u);
+    const uint8_t* const gpu = base + 0xA0000000u + physical;
+    if (texels) {
+      for (size_t r = 0; r < order.size(); ++r) {
+        const uint8_t* icon = icons.data() + r * kIconBytes;
+        const uint32_t cx = uint32_t(r % per_row) * kAchCell;
+        const uint32_t cy = uint32_t(r / per_row) * kAchCell;
+        for (uint32_t y = 0; y < kAchCell; ++y) {
+          const uint32_t iy = uint32_t(std::clamp<int>(int(y) - 1, 0, int(kAchIcon) - 1));
+          for (uint32_t x = 0; x < kAchCell; ++x) {
+            const uint32_t ix = uint32_t(std::clamp<int>(int(x) - 1, 0, int(kAchIcon) - 1));
+            const uint8_t* q = icon + (size_t(iy) * kAchIcon + ix) * 4;
+            uint8_t* texel = host + PhotoTexelOffset(cx + x, cy + y, width);
+            texel[0] = q[2];  // B
+            texel[1] = q[1];  // G
+            texel[2] = q[0];  // R
+            texel[3] = q[3];  // A
+          }
+        }
+        constexpr uint32_t kCentre = kAchIcon / 2;
+        Check& k = checks[r];
+        std::memcpy(k.read, gpu + PhotoTexelOffset(cx + 1 + kCentre, cy + 1 + kCentre, width), 4);
+        std::memcpy(k.computed, icon + (size_t(kCentre) * kAchIcon + kCentre) * 4, 4);
+        if (k.read[0] != k.computed[2] || k.read[1] != k.computed[1] ||
+            k.read[2] != k.computed[0] || k.read[3] != k.computed[3])
+          ++different;
+      }
+      ctx.r3.u64 = surface;
+      sub_826C6BA8(ctx, base);
+      ctx = saved;
+      written = true;
+    }
+  }
+  ctx.r3.u64 = surface;
+  sub_826CF670(ctx, base);
+  ctx = saved;
+  // The texture read with its alpha while the screen is shown (or the game's swizzle kept).
+  const uint32_t word3 = written ? SetPhotoTextureAlpha(base, texture, icon_alpha) : 0;
+  const uint32_t word3_now =
+      rex::memory::load_and_swap<uint32_t>(base + texture + kFetchWord3);
+  const double ms =
+      std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  if (!written) {
+    REXLOG_WARN("PGR4 menu: the photos' texture {:08X} is {}x{} format {:08X}, texels {:08X}, the "
+                "script's u, v laid out in {}x{} ({} cells a row, {} rows{}): achievements' "
+                "icons not written",
+                texture, width, height, format, texels, layout_w, layout_h, per_row,
+                order.size(), fits ? "" : ", NOT HELD");
+    return;
+  }
+  std::string ids;
+  for (uint32_t id : undecoded) ids += " " + std::to_string(id);
+  REXLOG_INFO("PGR4 menu: achievements' icons: {} written into the photos' texture {:08X} "
+              "(surface {:08X}, {}x{}, format {:08X}, texels {:08X}), {} not decoded{}, {} not "
+              "64x64, {} in grey (not unlocked, pgr4_menu_achievements_grey_locked {}), {} "
+              "centres read where the GPU reads (physical {:08X}) different; fetch word 3 {:08X} -> "
+              "{:08X} (swizzle W {} -> {}, 3 the alpha, 5 one; "
+              "pgr4_menu_achievements_icon_alpha {}); {:.2f} ms",
+              order.size() - undecoded.size(), texture, surface, width, height, format, texels,
+              undecoded.size(), ids, other_size, greyed, grey_locked, different, physical, word3,
+              word3_now, (word3 & kSwizzleWMask) >> kSwizzleWShift,
+              (word3_now & kSwizzleWMask) >> kSwizzleWShift, icon_alpha, ms);
+  if (icon_alpha && ((word3_now & kSwizzleWMask) >> kSwizzleWShift) != 3)
+    REXLOG_WARN("PGR4 menu: the photos' texture's fetch word 3 is {:08X}, not the game's "
+                "X8R8G8B8 swizzle: the achievements' icons keep it (corners black)",
+                word3_now);
+  // Development, or a centre that differs: each row's icon, its cell and its centre.
+  const bool dev = g_pgr4_dev.load(std::memory_order_relaxed);
+  for (size_t r = 0; r < order.size(); ++r) {
+    const Check& k = checks[r];
+    const bool agree = k.read[0] == k.computed[2] && k.read[1] == k.computed[1] &&
+                       k.read[2] == k.computed[0] && k.read[3] == k.computed[3];
+    if (agree && !dev) continue;
+    const AchEntry& a = list[order[r]];
+    REXLOG_INFO("PGR4 achievements probe: icon of row {} (id {}, image {}) in cell {},{}: centre "
+                "read BGRA {:02X} {:02X} {:02X} {:02X}, computed RGBA {:02X} {:02X} {:02X} "
+                "{:02X}, {}{}",
+                r, a.id, a.image_id, (r % per_row) * kAchCell,
+                (r / per_row) * kAchCell, k.read[0], k.read[1], k.read[2], k.read[3],
+                k.computed[0], k.computed[1], k.computed[2], k.computed[3],
+                grey[r] ? "grey (locked)" : "colour",
+                agree ? "" : " DIFFERENT");
+    // A grey icon must read back with B = G = R; a colour one is not checked for that.
+    if (grey[r] && !(k.read[0] == k.read[1] && k.read[1] == k.read[2]))
+      REXLOG_WARN("PGR4 achievements probe: icon of row {} (id {}) meant grey reads back BGRA "
+                  "{:02X} {:02X} {:02X}: NOT GREY",
+                  r, a.id, k.read[0], k.read[1], k.read[2]);
+  }
+}
+
+// Development (pgr4_native_capture_dir set): one frame's draws logged (<capture dir>\draws-f<n>.txt,
+// the menus' quads with their whole vertices) a second after the icons are written, the screen
+// shown by then: <capture dir>\draw-debug.txt at 0, then 16 (the renderer logs on the bit's rising
+// edge, polling every 15 frames), then 0 again. What the icons' quads carry to the GPU (their
+// corners' texture coordinates) and the photos' texture as bound, without asking for a test.
+[[maybe_unused]] void LogAchievementsDraws() {
+  static std::atomic<bool> busy{false};
+  const std::string dir = REXCVAR_GET(pgr4_native_capture_dir);
+  if (dir.empty() || busy.exchange(true)) return;
+  const std::filesystem::path path = std::filesystem::path(dir) / "draw-debug.txt";
+  std::thread([path] {
+    auto put = [&](const char* mask) {
+      if (std::FILE* f = std::fopen(path.string().c_str(), "w")) {
+        std::fputs(mask, f);
+        std::fclose(f);
+      }
+    };
+    put("0");
+    std::this_thread::sleep_for(std::chrono::milliseconds(1000));
+    put("16");
+    std::this_thread::sleep_for(std::chrono::milliseconds(2000));
+    put("0");
+    REXLOG_INFO("PGR4 achievements probe: draws logged to {} (draws-f*.txt, its newest)",
+                path.parent_path().string());
+    busy.store(false);
+  }).detach();
+}
+
+// Development: the first row the icons' group is placed for (the script's, at each change) against
+// the one the list's render shows for that selection (sub_8288FB70: selection - num_rows / 2,
+// within 0 and rows - num_rows): MISMATCH if they differ, the icons then not beside their names.
+// The rows shown are the script's (the list's area, the frame's scroll bar's track, in rows of about
+// 22): its num_rows, their height and that area logged with them, TOO MANY if they overrun it.
+void LogAchievementsScroll(double selection, double first, double rows, double area,
+                           double height) {
+  if (!g_pgr4_dev.load(std::memory_order_relaxed)) return;
+  const int n = int(AchCatalog().size());
+  const int r = std::isnan(rows) ? 0 : int(rows);
+  const int hidden = std::max(0, n - r);
+  const int shown = std::clamp(int(selection) - r / 2, 0, hidden);
+  // Checked (04/12/2026, 455 lines, none wrong): only a wrong placement or rows overrunning
+  // their area is written now.
+  if (double(shown) == first && r * height <= area + 0.01) return;
+  REXLOG_WARN("PGR4 achievements probe: selection {} -> icons placed for first row {}, the list's "
+              "{} ({} rows, {} shown of {:.3f} units, {:.3f} together, in an area of {:.3f}, {} "
+              "hidden){}{}",
+              selection, first, shown, n, r, height, r * height, area, hidden,
+              double(shown) == first ? "" : " MISMATCH",
+              r * height > area + 0.01 ? " TOO MANY" : "");
+}
+
+// The screen's End: the photos' texture given back its opaque alpha (SetPhotoTextureAlpha).
+void EndAchievementsScreen(uint8_t* base) {
+  const uint32_t texture = rex::memory::load_and_swap<uint32_t>(base + kPhotoTexturePointer);
+  const uint32_t found = SetPhotoTextureAlpha(base, texture, false);
+  const uint32_t now = texture ? rex::memory::load_and_swap<uint32_t>(base + texture + kFetchWord3) : 0;
+  REXLOG_INFO("PGR4 menu: achievements' screen ended: the photos' texture {:08X} fetch word 3 "
+              "{:08X} -> {:08X} (swizzle W {} -> {}, 5 the game's){}",
+              texture, found, now, (found & kSwizzleWMask) >> kSwizzleWShift,
+              (now & kSwizzleWMask) >> kSwizzleWShift,
+              ((now & kSwizzleWMask) >> kSwizzleWShift) == 5 ? "" : " NOT GIVEN BACK");
+}
+
+std::string Utf16To8(std::u16string_view s) {
+  std::string out;
+  for (size_t i = 0; i < s.size(); ++i) {
+    uint32_t c = s[i];
+    if (c >= 0xD800 && c < 0xDC00 && i + 1 < s.size())
+      c = 0x10000 + ((c - 0xD800) << 10) + (s[++i] - 0xDC00);
+    if (c < 0x80) {
+      out += char(c);
+    } else if (c < 0x800) {
+      out += char(0xC0 | c >> 6), out += char(0x80 | (c & 0x3F));
+    } else if (c < 0x10000) {
+      out += char(0xE0 | c >> 12), out += char(0x80 | (c >> 6 & 0x3F)),
+          out += char(0x80 | (c & 0x3F));
+    } else {
+      out += char(0xF0 | c >> 18), out += char(0x80 | (c >> 12 & 0x3F)),
+          out += char(0x80 | (c >> 6 & 0x3F)), out += char(0x80 | (c & 0x3F));
+    }
+  }
+  return out;
+}
+
+// At each opening of the screen: its totals and language; in development every row as the screen
+// will show it (name, status, description), its unlock time (the order's key), and those shown in
+// English in place of their language. A row out of order (an unlocked one after a locked one, or
+// an older unlock after a newer) is written ORDER.
+void LogAchievementsScreen(Lang lang) {
+  const std::vector<AchEntry>& list = AchCatalog();
+  REXLOG_INFO("PGR4 menu: achievements' screen, {} (page language {})",
+              Utf16To8(AchText(lang, kAchSummary)), uint32_t(lang));
+  if (!g_pgr4_dev.load(std::memory_order_relaxed)) return;
+  const rex::system::AchievementManager* unlocks = AchUnlocks();
+  bool previous_unlocked = true;
+  uint64_t previous_time = 0;
+  for (uint32_t row = 0; row < g_ach_order.size(); ++row) {
+    const AchEntry& a = list[g_ach_order[row]];
+    const bool unlocked = unlocks && unlocks->IsUnlocked(a.id);
+    const uint64_t time = unlocked ? unlocks->GetUnlockTime(a.id) : 0;
+    const bool in_order =
+        (previous_unlocked || !unlocked) && (!unlocked || !previous_unlocked || time >= previous_time);
+    previous_unlocked = unlocked;
+    if (unlocked) previous_time = time;
+    const AchStrings s = AchTexts(lang, a);
+    REXLOG_INFO("PGR4 achievements probe: row {} id {} image {}{} unlock {:016X}{}: \"{}\" | \"{}\" "
+                "| \"{}\"",
+                row, a.id, a.image_id, s.english ? " (English)" : "", time,
+                in_order ? "" : " ORDER", Utf16To8(s.name),
+                Utf16To8(AchText(lang, kAchStatus + row)), Utf16To8(s.description));
+  }
+}
+
+// PGR ON DEMAND's entry: added (value 2) after VIEW PHOTOS's help, before the game's
+// RestoreMenuSelection so that coming back selects it again; A on it opens our screen as the
+// game's entries open theirs (StoreMenuSelection, PlayMenuNext, GUI.finished). The loading
+// screen's capture goes off there and on again at B, as the game does around its photos
+// (ContentServer\MainMenu.lua's VIEW PHOTOS, ViewPhotosMenu.lua's B): on, it resolves each frame
+// into the photos' texture's memory (sub_825CC2F0 sets 0x82A9425A, read by sub_824C4AC0, whose
+// resolve sub_826CBEE0) and the icon was gone two frames after its upload (run.log 03/12, 23:49).
+std::string AchievementsEntryLua() {
+  return R"lua(
+local pgr4_ach_init = Init
+function Init()
+  local help = UIButtons.AddItemHelp
+  UIButtons.AddItemHelp = function(menu, text, ...)
+    local r = help(menu, text, ...)
+    if text == UIText.IDS_VIEW_PHOTOS_HELP then
+      UIButtons.AddItem(menu, 2, )lua" +
+         Id(kAchEntry) + R"lua(, false)
+      help(menu, )lua" +
+         Id(kAchHelp) + R"lua()
+    end
+    return r
+  end
+  pgr4_ach_init()
+  UIButtons.AddItemHelp = help
+end
+local pgr4_ach_message_update = MessageUpdate
+function MessageUpdate(message, a, b, c, d)
+  if message == "BUTTON_NEXT" and GUI.finished ~= true and
+      UIButtons.GetSelection(GUI.menu_ID) == 2 then
+    StoreMenuSelection(GUI.menu_ID)
+    PlayMenuNext()
+    GUI.finished = true
+    GothamSystem.EnableLoadingScreenCapture(false)
+    UIScreen.SetNextScreen("ContentServer\\PGR4_Achievements.lua")
+    return false
+  end
+  return pgr4_ach_message_update(message, a, b, c, d)
+end
+)lua";
+}
+
+// Our screen, after the game's photos' list chunk (its GUI, Init and the rest defined). Tazz,
+// 04/12/2026: « je veux les icônes en 64x64 qui s'affichent dans la liste à gauche avant le nom du
+// succès, que les succès débloqués s'affichent en premier et classés par date d'obtention [...],
+// que l'affichage du nombre et des points s'affiche dans la barre mais aligné à droite de là où il
+// y a SUCCÈS, et du coup dans le côté droit les textes qu'on a déjà, centrés dans le cadre rouge ».
+// - The list: the rows in AchNewOrder's order; the game's flag column left empty (IDS_NOWT, as the
+//   game's photos' list), the names 30 further right (offsetx -28 -> kAchNameX) and each row's
+//   icon, 64/3 units square (64 pixels on a 1440-line screen, the interface 480 units high), 6
+//   units into the row's backing (kAchIconX), before them, in rows of about 22 (the game's 18)
+//   filling the list's area (the frame's scroll bar's track: 12 of 21.93). The
+//   engine's list has no column of pictures (LeaderboardColumnTypes: STRING, WIDE_STRING, NUMBER,
+//   POS, TIME_AND_DATE, ARROW, sub_82884B08): the icons are buttons of their own in a group moved
+//   with the list, as the game moves its pictures with a menu (CareerMode\ViewCoolWallPack:
+//   GROUPSTART OFFSET, ChangePosition(group, width * -GetScrollDelta(menu)) each frame), clipped
+//   to the rows shown (clipx, clipy and clipsizex, clipsizey: the right and bottom edges, as
+//   GUIBank's SetClipToFrame sets them). The group follows the list's first row shown, as its
+//   render takes it (sub_8288FB70: selection - num_rows / 2 within 0 and rows - num_rows;
+//   GetScrollDelta is only
+//   selection / (rows - 1), for the scroll bar), checked by LogAchievementsScroll.
+//   Each icon in the photos' texture (-98, WriteAchievementAtlas, once at Init).
+// - The count unlocked (no gamerscore) in the frame's title bar, right-justified, as the game titles a frame on its right
+//   (Intro\ProfileChoose*: SetupFrameTitle(right edge - frame_corner.tab_tr.size_x, y,
+//   JUSTIFY_RIGHT, text)).
+// - On the right: the photo (and its shadow) out of sight, PREVIEW's text empty and its band
+//   (the frame's pb_panel) the whole right panel (y 48, h 1000, as TestTrackHome); the status and
+//   the description
+//   (wrapped, as the game's error text) centred on y 250 (the game's photo's centre, the whole
+//   panel's middle) for a 3-line description.
+// Its Init is the game's, with the title, the list and the help changed while it runs: no Y
+// (another storage device), no device search, the last row seen selected. The game's FrameUpdate
+// (the photos' load), MessageUpdate (full screen, screen saver, storage device) and End (their
+// clean-up) are replaced: the texts of the selection when it changes, the icons with the scroll,
+// B back to PGR ON DEMAND.
+std::string AchievementsScreenLua(const uint8_t* base, size_t count) {
+  const std::string n = std::to_string(count);
+  auto id = [](uint32_t offset) { return std::to_string(kAchBase + offset); };
+  auto num = [](double v) {
+    char text[32];
+    std::snprintf(text, sizeof(text), "%.9g", v);
+    return std::string(text);
+  };
+  // Each row's icon: its cell's u, v, and its button's colour (A R G B, as the game's colours:
+  // GUIBank's pb_panel "128 0 0 0"). The menus' quads multiply the texel by that colour and
+  // blend by the alpha (RB_BLENDCONTROL 07010706): an icon not unlocked yet gets
+  // pgr4_menu_achievements_locked_opacity as its alpha (Tazz, 04/12/2026: « garde le gris mais
+  // ajoute une opacité à 0.60 dessus »). The order is the opening's (AchNewGeneration first).
+  const double opacity = std::clamp(REXCVAR_GET(pgr4_menu_achievements_locked_opacity), 0.0, 1.0);
+  const int locked_alpha = int(opacity * 255.0 + 0.5);
+  std::vector<uint32_t> order;
+  {
+    std::lock_guard<std::mutex> lock(g_text_mutex);
+    order = g_ach_order;
+  }
+  const std::vector<AchEntry>& list = AchCatalog();
+  const rex::system::AchievementManager* unlocks = AchUnlocks();
+  // The cells laid out in the photos' texture's own size (its fetch constant), which follows the
+  // render height, kept for the writer (WriteAchievementAtlas): the menu itself stays in the
+  // central 16:9 in every format, only the texture changes. Off, or the texture not made yet:
+  // 1280x720, the game's.
+  uint32_t tex_w = 0, tex_h = 0;
+  const uint32_t word2 = PhotoTextureSize(base, tex_w, tex_h);
+  const bool own_size = REXCVAR_GET(pgr4_menu_achievements_texture_size);
+  if (!own_size || !word2) {
+    tex_w = kPhotoWidth;
+    tex_h = kPhotoHeight;
+  }
+  g_ach_texture_w.store(tex_w, std::memory_order_relaxed);
+  g_ach_texture_h.store(tex_h, std::memory_order_relaxed);
+  const uint32_t per_row = std::max<uint32_t>(tex_w / kAchCell, 1);
+  REXLOG_INFO("PGR4 menu: achievements' icons laid out in {}x{} ({} cells a row, {} rows of {}; "
+              "the photos' texture's fetch word 2 {:08X}, pgr4_menu_achievements_texture_size {})",
+              tex_w, tex_h, per_row, (count + per_row - 1) / per_row, tex_h / kAchCell, word2,
+              own_size);
+  uint32_t dimmed = 0;
+  std::string uv = "{";
+  for (size_t r = 0; r < count; ++r) {
+    const bool locked = r < order.size() && order[r] < list.size() &&
+                        !(unlocks && unlocks->IsUnlocked(list[order[r]].id));
+    dimmed += locked;
+    uv += "{" + num(double((r % per_row) * kAchCell + 1) / tex_w) + "," +
+          num(double((r / per_row) * kAchCell + 1) / tex_h) + ",\"" +
+          std::to_string(locked ? locked_alpha : 255) + " 255 255 255\"},";
+  }
+  uv += "}";
+  REXLOG_INFO("PGR4 menu: achievements' screen: {} of {} icons not unlocked at opacity {} (alpha "
+              "{}, pgr4_menu_achievements_locked_opacity), the order of {} rows",
+              dimmed, count, opacity, locked_alpha, order.size());
+  return R"lua(
+GUI.photo.x = -1000
+GUI.preview.text = UIText.IDS_NOWT
+GUI.left_menu.name_column.offsetx = )lua" +
+         num(kAchNameX) + R"lua(
+GUI.pgr4_status = {
+  panel = 1, ID = -1, layer = UIEnums.Layer.LAYER_3, type = UIEnums.ButtonTypes.TEXT,
+  x = 530.6, y = 205, width = 300, height = 24, colour = "255 255 255 255",
+  font = UIFont.Arial_12, text = UIText.IDS_NOWT, justify = UIEnums.Justify.JUSTIFY_CENTRE,
+  style = UIGlobals.font_style.blob_white_and_black,
+}
+GUI.pgr4_desc = {
+  panel = 1, ID = -1, do_wrapping = true, layer = UIEnums.Layer.LAYER_3,
+  type = UIEnums.ButtonTypes.TEXT, x = 530.6, y = 233, width = 300, height = 24,
+  colour = "255 255 255 255", font = UIFont.Arial_12, text = UIText.IDS_NOWT,
+  justify = UIEnums.Justify.JUSTIFY_CENTRE, style = UIGlobals.font_style.blob_white_and_black,
+}
+local pgr4_ach_uv = )lua" +
+         uv + R"lua(
+pgr4_ach_rows = 1
+pgr4_ach_area = 0
+pgr4_ach_shown = -1
+pgr4_ach_first = -1
+local function pgr4_ach_fill()
+  UIButtons.ClearItems(GUI.left_menu_ID)
+  UIButtons.RefreshItems(GUI.left_menu_ID)
+  stringNo = 0
+  for i = 0, )lua" +
+         n + R"lua( - 1 do
+    UIButtons.AddItem(GUI.left_menu_ID, i, UIText.IDS_NOWT, false, 0)
+    UIButtons.AddItem(GUI.left_menu_ID, i, )lua" +
+         id(kAchName) + R"lua( + i, false, 1)
+    stringNo = stringNo + 1
+  end
+  local h = GUI.frame.height - 64 - 44
+  SetupFrameScrollBar(GUI.frame, false, (h / ()lua" +
+         n + R"lua( * GUI.left_menu.width)) * h)
+  scroll_update = true
+end
+local function pgr4_ach_icons()
+  local x = GUI.left_menu.x + )lua" +
+         num(kAchIconX) + R"lua(
+  local y = GUI.left_menu.y
+  local h = GUI.left_menu.height
+  GUI.pgr4_icons_ID = UIButtons.AddButton({
+    type = UIEnums.ButtonTypes.GROUPSTART, group_type = UIEnums.GroupType.OFFSET, x = 0, y = 0,
+  })
+  for i = 0, )lua" +
+         n + R"lua( - 1 do
+    UIButtons.AddButton({
+      panel = 1, ID = -1, layer = UIEnums.Layer.LAYER_3, type = UIEnums.ButtonTypes.GRAPHIC,
+      x = x, y = y + i * h + (h - )lua" +
+         num(kAchIconUnits) + R"lua() / 2, width = )lua" +
+         num(kAchIconUnits) + R"lua(, height = )lua" +
+         num(kAchIconUnits) + R"lua(,
+      justify = UIEnums.Justify.TOP_LEFT, colour = pgr4_ach_uv[i + 1][3],
+      clipx = x - 2, clipy = y, clipsizex = x + )lua" +
+         num(kAchIconUnits + 2) + R"lua(, clipsizey = y + pgr4_ach_rows * h,
+      textures = {{name = -98, u = pgr4_ach_uv[i + 1][1], v = pgr4_ach_uv[i + 1][2],
+                   usize = )lua" +
+         num(double(kAchIcon) / tex_w) + R"lua(, vsize = )lua" +
+         num(double(kAchIcon) / tex_h) + R"lua(}},
+    })
+  end
+  SetupGroupEnd()
+end
+local pgr4_ach_init = Init
+function Init()
+  local title, info, fill = SetupFrameTitle, SetupInfoText, FillPhotoMenu
+  local device, last = UIGlobals.ShowDeviceSelector, UIGlobals.LastViewedPhoto
+  SetupFrameTitle = function(frame, text, ...) return title(frame, )lua" +
+         Id(kAchEntry) + R"lua(, ...) end
+  SetupInfoText = function(text, ...)
+    if text == UIText.IDS_CHOOSE_NEW_LOCATION then return end
+    return info(text, ...)
+  end
+  FillPhotoMenu = pgr4_ach_fill
+  UIGlobals.ShowDeviceSelector = false
+  UIGlobals.LastViewedPhoto = UIGlobals.pgr4_ach_last or 0
+  -- The frame's red panel (pb_panel, the game's at y 80 and 90 high behind its PREVIEW text)
+  -- from the right panel's top to its bottom, as TestTrackHome makes its own (y 48, h 1000). The
+  -- list's rows fill its area, the frame's scroll bar's track beside it (GUIBank's
+  -- SetupFrameScrollBar: from frame.y + 54, where the list starts too, frame.height - 80 long):
+  -- as many rows of about 22 as it holds (12, of 21.93), each of the area over their count.
+  local add = UIButtons.AddButton
+  UIButtons.AddButton = function(button, ...)
+    if button == GUI.frame and button.pb_panel ~= nil then
+      button.pb_panel.y = 48
+      button.pb_panel.h = 1000
+    elseif button == GUI.left_menu then
+      pgr4_ach_area = GUI.frame.height - 80
+      pgr4_ach_rows = math.floor(pgr4_ach_area / )lua" +
+         std::to_string(kAchRowHeight) + R"lua( + 0.5)
+      if pgr4_ach_rows < 1 then pgr4_ach_rows = 1 end
+      local h = pgr4_ach_area / pgr4_ach_rows
+      button.width, button.height, button.backing_height = h, h, h
+      button.num_rows = pgr4_ach_rows
+    end
+    return add(button, ...)
+  end
+  pgr4_ach_init()
+  UIButtons.AddButton = add
+  SetupFrameTitle, SetupInfoText, FillPhotoMenu = title, info, fill
+  UIGlobals.ShowDeviceSelector, UIGlobals.LastViewedPhoto = device, last
+  SetupFrameTitle((GUI.frame.x + GUI.frame.width) - UIGlobals.frame_corner.tab_tr.size_x,
+    GUI.frame.y, UIEnums.Justify.JUSTIFY_RIGHT, )lua" +
+         id(kAchSummary) + R"lua(, GUI.frame.background_layer, 28, GUI.frame.panel)
+  GUI.pgr4_status.ID = UIButtons.AddButton(GUI.pgr4_status)
+  GUI.pgr4_desc.ID = UIButtons.AddButton(GUI.pgr4_desc)
+  PhotoMode.EnumeratePhotos(0, )lua" +
+         std::to_string(int(kAchAtlasKind)) + R"lua()
+  pgr4_ach_icons()
+end
+function FrameUpdate(t)
+  local selected = UIButtons.GetSelection(GUI.left_menu_ID)
+  local scroll = UIButtons.GetScrollDelta(GUI.left_menu_ID)
+  if scroll ~= nil then
+    if scroll_update == true then MoveScrollBarV(scroll) end
+  end
+  if selected ~= nil and selected >= 0 then
+    -- The list's first row shown, as its render takes it (sub_8288FB70): the selection less half
+    -- the rows, within 0 and the rows not shown.
+    local hidden = )lua" +
+         n + R"lua( - pgr4_ach_rows
+    if hidden < 0 then hidden = 0 end
+    local first = selected - math.floor(pgr4_ach_rows / 2)
+    if first > hidden then first = hidden end
+    if first < 0 then first = 0 end
+    if first ~= pgr4_ach_first then
+      UIButtons.ChangePosition(GUI.pgr4_icons_ID, 0, -first * GUI.left_menu.height, 0)
+      PhotoMode.EnumeratePhotos(selected, )lua" +
+         std::to_string(int(kAchScrollKind)) + R"lua(, first, pgr4_ach_rows, pgr4_ach_area,
+        GUI.left_menu.height)
+      pgr4_ach_first = first
+    end
+  end
+  if selected ~= nil and selected >= 0 and selected ~= pgr4_ach_shown then
+    pgr4_ach_shown = selected
+    UIGlobals.pgr4_ach_last = selected
+    UIButtons.ChangeButtonText(GUI.pgr4_status.ID, )lua" +
+         id(kAchStatus) + R"lua( + selected)
+    UIButtons.ChangeButtonText(GUI.pgr4_desc.ID, )lua" +
+         id(kAchDesc) + R"lua( + selected)
+  end
+end
+function MessageUpdate(message, a, b, c, d)
+  if GUI.finished == true then return end
+  if message == "BUTTON_BACK" then
+    GUI.finished = true
+    EndFadePanel(false)
+    PlayMenuBack()
+    GothamSystem.EnableLoadingScreenCapture(true)
+    UIScreen.SetNextScreen("ContentServer\\MainMenu.lua")
+  end
+end
+function End()
+  PhotoMode.EnumeratePhotos(0, )lua" +
+         std::to_string(int(kAchEndKind)) + R"lua()
+end
+)lua";
+}
+
+}  // namespace
 
 // sub_82883CC0(ui, name): finds the UIScript file `name` (its index at ui+27540).
 REX_HOOK_RAW(sub_82883CC0) {
@@ -2637,9 +3797,72 @@ REX_HOOK_RAW(sub_82883CC0) {
       return;
     }
   }
-  if (EndsWithNoCase(name, "PhotoMode\\PhotoMode.lua")) {
-    if (std::string script = PhotoModeShot(ctx, base, name); !script.empty()) {
-      REXLOG_INFO("PGR4 menu: the photo mode with Start for a screenshot");
+  // Local change (02/12/2026): the replays' city badge (ReplaysCityBadgeLua) and, in both local
+  // lists, Y to delete (DeleteContentLua), each on its own switch.
+  if (EndsWithNoCase(name, "Replay\\UIShowYourReplays.lua") &&
+      (REXCVAR_GET(pgr4_replays_city_badge) || REXCVAR_GET(pgr4_menu_delete_content))) {
+    std::string after;
+    if (REXCVAR_GET(pgr4_replays_city_badge)) after += ReplaysCityBadgeLua();
+    if (REXCVAR_GET(pgr4_menu_delete_content)) after += DeleteContentLua(false);
+    if (std::string script = WrapGameScript(ctx, base, name, after); !script.empty()) {
+      REXLOG_INFO("PGR4 menu: the replays' list{}{}",
+                  REXCVAR_GET(pgr4_replays_city_badge)
+                      ? ", its city badge, route and cars once each replay is read"
+                      : "",
+                  REXCVAR_GET(pgr4_menu_delete_content) ? ", Y to delete the selected replay" : "");
+      g_script = std::move(script);
+      return;
+    }
+  }
+  // Local change (03/12/2026): the achievements' entry of PGR ON DEMAND (AchievementsEntryLua) and
+  // its screen, the game's photos' list read in its place (AchievementsScreenLua).
+  if (EndsWithNoCase(name, "ContentServer\\MainMenu.lua") && REXCVAR_GET(pgr4_menu_achievements) &&
+      !AchCatalog().empty()) {
+    if (std::string script = WrapGameScript(ctx, base, name, AchievementsEntryLua());
+        !script.empty()) {
+      REXLOG_INFO("PGR4 menu: PGR ON DEMAND, its ACHIEVEMENTS entry");
+      g_script = std::move(script);
+      return;
+    }
+  }
+  if (constexpr std::string_view kAchScreen = "ContentServer\\PGR4_Achievements.lua";
+      EndsWithNoCase(name, kAchScreen)) {
+    const size_t count = AchCatalog().size();
+    const std::string photos =
+        name.substr(0, name.size() - kAchScreen.size()) + "PhotoMode\\UIShowYourPhotos.lua";
+    static uint32_t photos_name = 0;
+    if (!photos_name) photos_name = rex::system::kernel_memory()->SystemHeapAlloc(256);
+    std::string script;
+    if (count && photos_name && photos.size() < 256) {
+      std::memcpy(base + photos_name, photos.c_str(), photos.size() + 1);
+      ctx.r4.u64 = photos_name;  // the game's find and read of its photos' list
+      AchNewGeneration();  // the unlocks since the last time, before the script reads them
+      script = WrapGameScript(ctx, base, photos, AchievementsScreenLua(base, count));
+    }
+    if (script.empty()) {
+      REXLOG_WARN("PGR4 menu: achievements' screen not made ({} achievements, {} not read): back "
+                  "to PGR ON DEMAND",
+                  count, photos);
+      g_script = R"lua(
+function Init() UIScreen.SetNextScreen("ContentServer\\MainMenu.lua") end
+function StartLoop(a) return true end
+function MessageUpdate(m, a, b, c, d) end
+function FrameUpdate(t) end
+function Render() end
+function End() end
+function EndLoop(a) return true end
+)lua";
+      return;
+    }
+    LogAchievementsScreen(g_lang);
+    g_script = std::move(script);
+    return;
+  }
+  if (EndsWithNoCase(name, "PhotoMode\\UIShowYourPhotos.lua") &&
+      REXCVAR_GET(pgr4_menu_delete_content)) {
+    if (std::string script = WrapGameScript(ctx, base, name, DeleteContentLua(true));
+        !script.empty()) {
+      REXLOG_INFO("PGR4 menu: the photos' list, Y to delete the selected photo");
       g_script = std::move(script);
       return;
     }
@@ -2821,7 +4044,10 @@ REX_HOOK_RAW(sub_8289B1D0) {
       : asked == kIdsLocalXenonHelp
           ? kTextBase + (rex::input::PlayStationLayout() ? kLocalXenonHelpPs : kLocalXenonHelp)
           : asked;
-  if (id >= kTextBase && id < kTextBase + kTextCount) {
+  // Local change (03/12/2026): the achievements' screen's texts too (kAchBase), in the language
+  // found the same way.
+  const bool achievement = id >= kAchBase && id < kAchBase + kAchIds;
+  if ((id >= kTextBase && id < kTextBase + kTextCount) || achievement) {
     const uint64_t locmgr = ctx.r3.u64;
     ctx.r4.u64 = kIdsGraphicsText;
     __imp__sub_8289B1D0(ctx, base);
@@ -2848,7 +4074,8 @@ REX_HOOK_RAW(sub_8289B1D0) {
       }
       if (g_lang != before) REXLOG_INFO("PGR4 menu: page language {}", uint32_t(g_lang));
     }
-    if (const uint32_t addr = GuestText(g_lang, Text(id - kTextBase))) {
+    if (const uint32_t addr = achievement ? AchGuestText(g_lang, id - kAchBase)
+                                          : GuestText(g_lang, Text(id - kTextBase))) {
       ctx.r3.u64 = addr;
       return;
     }
@@ -2865,6 +4092,7 @@ REX_HOOK_RAW(sub_8289B1D0) {
 
 REX_EXTERN(sub_82505EE0);  // lua_tonumber(L, index)
 REX_EXTERN(sub_82505BE0);  // lua_type(L, index)
+REX_EXTERN(sub_8288A4F0);  // the content list's delete (DeleteListedContent)
 
 namespace {
 
@@ -2938,7 +4166,90 @@ double LuaNumber(PPCContext& ctx, uint8_t* base, uint32_t L, int index) {
   return v;
 }
 
+// Local change (02/12/2026, Tazz): Y deletes the selected photo or replay (DeleteContentLua).
+// The game's content list (sub_8288A600 fills it, at 0x82A6F208): 200 XCONTENT_DATA of 0x134 bytes
+// (device +0, type +4, display name +8, file name +0x108), the count at +0xF0A0 (0x82A7E2A8), the
+// device at +0xF0A4, the last delete's result at +0xF0A8, the user at +0xF0B8. Its lists'
+// ids (UIGameData.GetPhotos and GetReplays, sub_825C1B78 and sub_825C1D08) are the entries'
+// indices, those whose file name ends in p and in r. The entry is deleted as the game deletes its
+// save (sub_82650880): sub_8288A4F0(list, file name, display name), XamContentDelete with the
+// list's device and user, content type 1.
+constexpr uint32_t kContentList = 0x82A6F208;
+constexpr uint32_t kContentEntryBytes = 0x134;
+constexpr uint32_t kContentMax = 200;
+void DeleteListedContent(PPCContext& ctx, uint8_t* base, double index_value, double kind_value) {
+  const uint32_t count = LoadBe32(base, kContentList + 0xF0A0);
+  const char kind = kind_value == 112.0 ? 'p' : kind_value == 114.0 ? 'r' : 0;
+  if (!kind || !(index_value >= 0) || index_value != std::floor(index_value) ||
+      index_value >= double(std::min(count, kContentMax))) {
+    REXLOG_WARN("PGR4 menu: delete of entry {} ({}) asked, {} listed: nothing deleted",
+                index_value, kind_value, count);
+    return;
+  }
+  const uint32_t entry = kContentList + uint32_t(index_value) * kContentEntryBytes;
+  const char* file = reinterpret_cast<const char*>(base + entry + 0x108);
+  const size_t length = strnlen(file, 42);
+  const std::string file_name(file, length);
+  // Only a photo (.p) or a replay (.r) of the list asked for: never the save (pgr4.save).
+  if (length < 3 || file[length - 2] != '.' || file[length - 1] != kind) {
+    REXLOG_WARN("PGR4 menu: delete of entry {} asked as a {}, which is \"{}\": nothing deleted",
+                uint32_t(index_value), kind == 'p' ? "photo" : "replay", file_name);
+    return;
+  }
+  const PPCContext saved = ctx;
+  ctx.r3.u64 = kContentList;
+  ctx.r4.u64 = entry + 0x108;
+  ctx.r5.u64 = entry + 8;
+  sub_8288A4F0(ctx, base);
+  const bool deleted = ctx.r3.u32 != 0;
+  ctx = saved;
+  const uint32_t result = LoadBe32(base, kContentList + 0xF0A8);
+  if (deleted)
+    REXLOG_INFO("PGR4 menu: {} \"{}\" deleted (entry {} of {})", kind == 'p' ? "photo" : "replay",
+                file_name, uint32_t(index_value), count);
+  else
+    REXLOG_WARN("PGR4 menu: {} \"{}\" not deleted: XamContentDelete {:08X}",
+                kind == 'p' ? "photo" : "replay", file_name, result);
+}
+
 }  // namespace
+
+// PhotoMode.EnumeratePhotos() (sub_825DEF08), which both lists call to list the device's photos
+// and replays. With an index and a kind (DeleteContentLua's yes), that entry deleted first.
+REX_EXTERN(__imp__sub_825DEF08);
+REX_HOOK_RAW(sub_825DEF08) {
+  // Local change (03/12/2026): the achievements' screen asks for its icons with the kind 97
+  // (WriteAchievementAtlas; in development a draw log after it, LogAchievementsDraws) and tells the
+  // first row its icons are placed for with the kind 96 (LogAchievementsScroll); nothing
+  // enumerated, no results.
+  if (REXCVAR_GET(pgr4_menu_achievements)) {
+    const double kind = LuaNumber(ctx, base, ctx.r3.u32, 2);
+    if (kind == kAchAtlasKind || kind == kAchScrollKind || kind == kAchEndKind) {
+      if (kind == kAchAtlasKind) {
+        WriteAchievementAtlas(ctx, base);
+        // The draw log at each opening (LogAchievementsDraws) is off since the icons' cut was
+        // found (04/12/2026: the 0xE0000000 range's 4 KB); call it here to log the quads again.
+      } else if (kind == kAchScrollKind) {
+        LogAchievementsScroll(LuaNumber(ctx, base, ctx.r3.u32, 1),
+                              LuaNumber(ctx, base, ctx.r3.u32, 3),
+                              LuaNumber(ctx, base, ctx.r3.u32, 4),
+                              LuaNumber(ctx, base, ctx.r3.u32, 5),
+                              LuaNumber(ctx, base, ctx.r3.u32, 6));
+      } else {
+        EndAchievementsScreen(base);
+      }
+      ctx.r3.u64 = 0;
+      return;
+    }
+  }
+  if (REXCVAR_GET(pgr4_menu_delete_content)) {
+    const uint32_t L = ctx.r3.u32;
+    const double index = LuaNumber(ctx, base, L, 1);
+    const double kind = LuaNumber(ctx, base, L, 2);
+    if (!std::isnan(index) && !std::isnan(kind)) DeleteListedContent(ctx, base, index, kind);
+  }
+  __imp__sub_825DEF08(ctx, base);
+}
 
 REX_EXTERN(__imp__sub_82893F68);
 REX_HOOK_RAW(sub_82893F68) {
@@ -3131,9 +4442,6 @@ REX_HOOK_RAW(sub_82894880) {
 
 // table.getn(t) (sub_82521A00): its count pushed. While the pause menu sizes its frame, two more
 // (PC DISPLAY, PC GRAPHICS) when it has more than CONTINUE and QUIT (every list but that one has OPTIONS).
-// pgr4-native's renderer.cpp: the photo mode's screenshot asked, and whether it was taken.
-void Pgr4AskScreenshot();
-bool Pgr4ScreenshotTaken();
 REX_EXTERN(__imp__sub_82521A00);
 REX_HOOK_RAW(sub_82521A00) {
   const uint32_t L = ctx.r3.u32;
@@ -3146,16 +4454,6 @@ REX_HOOK_RAW(sub_82521A00) {
   std::memcpy(&count, &bits, 8);
   // Local change: GlobalUpdate's question (table.getn of its 2311-long probe): 1 once Back + Start
   // asked for player 2's sign-out (Pgr4SignOutAsked), else 0.
-  // The photo mode's screenshot (PhotoModeShot): asked (2312), then taken (2313: 1 once its
-  // frame is copied).
-  if (count == 2312.0 || count == 2313.0) {
-    if (count == 2312.0) Pgr4AskScreenshot();
-    count = count == 2312.0 ? 1.0 : (Pgr4ScreenshotTaken() ? 1.0 : 0.0);
-    std::memcpy(&bits, &count, 8);
-    StoreBe32(base, slot, uint32_t(bits >> 32));
-    StoreBe32(base, slot + 4, uint32_t(bits));
-    return;
-  }
   if (count == 2311.0) {
     count = Pgr4SignOutAsked() ? 1.0 : 0.0;
     std::memcpy(&bits, &count, 8);

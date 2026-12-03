@@ -19,6 +19,7 @@
 #include "guest_memory.h"
 #include "occlusion.h"
 #include "present.h"
+#include "present_debug.h"  // local change (02/12/2026): WritePng for the photo's PNG
 #include "profile.h"
 #include "render_targets.h"
 #include "resolve.h"
@@ -91,6 +92,17 @@ REXCVAR_DEFINE_BOOL(pgr4_native_resolve_readback, true, "PGR4 native",
 // pgr4_native_resolve_readback_each_time counts the two per composition: an address not resolved
 // for a second (a load in between) starts over. Resolves repeated at every frame (reflections)
 // still stop after their second. Read at each resolve.
+// Local change (02/12/2026, GitHub issue #41: the saved photos' JPEG black): at the game's texture
+// lock, a resolve kept on the GPU written into the texture's memory first (BeforeTextureLock).
+// Read at each lock.
+// Local change (02/12/2026, Tazz: « la photo exacte »): SavePhotoPng from the save's lock. Read
+// at each save.
+REXCVAR_DEFINE_BOOL(pgr4_native_photo_png, true, "PGR4 native",
+                    "A photo saved in the photo mode also goes to screenshots (beside the "
+                    "executable) as a PNG at the render resolution");
+REXCVAR_DEFINE_BOOL(pgr4_native_lock_writeback, true, "PGR4 native",
+                    "When the game locks a texture to read or write it on the CPU (a photo saved "
+                    "as JPEG), a resolve into its memory is written there first, as on the console");
 REXCVAR_DEFINE_BOOL(pgr4_native_resolve_readback_each_time, true, "PGR4 native",
                     "Write back the first two resolves of each composition (an address not "
                     "resolved for 1 s starts over), not only the first two of the game");
@@ -218,6 +230,26 @@ REXCVAR_DEFINE_DOUBLE(pgr4_native_fg_light_mask_min, 0.002, "PGR4 native",
 REXCVAR_DEFINE_BOOL(pgr4_native_fg_flare_mask, true, "PGR4 native",
                     "Frame generation: the light flares (lamps and headlights) taken from the "
                     "frame's own image too (off: not in the mask)");
+// Local change (02/12/2026, Tazz: « ajoute-les »): the crowd's photo flashes in the flare layer
+// too (draw.cpp, the flash's shader and texture). Read at each draw.
+REXCVAR_DEFINE_BOOL(pgr4_native_fg_flash_mask, true, "PGR4 native",
+                    "Frame generation: the crowd's photo flashes taken from the frame's own image "
+                    "too (off: interpolated)");
+// Local change (02/12/2026, Tazz: « pluie et neige du coup ! »): the falling rain and snow in the
+// flare layer too (draw.cpp, kRainShader). Read at each draw.
+REXCVAR_DEFINE_BOOL(pgr4_native_fg_rain_mask, true, "PGR4 native",
+                    "Frame generation: the falling rain and snow taken from the frame's own image "
+                    "too (off: interpolated)");
+// Local change (02/12/2026, Tazz: « corrige les arbres »): the HUD-less copy (before the tone map,
+// as in v1.65) differs from the frame's image almost everywhere, and the generation takes the
+// frame there; where it equals the image only by chance (dark or saturated pixels: poles, cables,
+// trees), the generation interpolated the copy and its colours from before the tone map: the
+// electric dots (fg_check 11:57-12:11: the wrong pixels where |F - H| is 0, the generated frame
+// the frame's own on 95 to 100 % of the rest). Those pixels made unlike the image too, within one
+// step of the back buffer's format. Read at each Swap.
+REXCVAR_DEFINE_BOOL(pgr4_native_fg_match_mask, true, "PGR4 native",
+                    "Frame generation: the pixels where the HUD-less copy equals the frame's image "
+                    "by chance taken from the frame too, as the rest (off: interpolated)");
 REXCVAR_DEFINE_DOUBLE(pgr4_native_fg_flare_mask_min, 0.02, "PGR4 native",
                       "Frame generation: the flares' light (red, added) from which a pixel is the "
                       "frame's own");
@@ -318,18 +350,6 @@ REXCVAR_DEFINE_BOOL(pgr4_native_side_by_side_live, true, "PGR4 native",
                     "chosen, in solo too");
 bool Pgr4SideBySideLaidOut();  // src/pgr4_hooks.cpp: two views, the option on
 int32_t Pgr4NumViewports();    // src/pgr4_hooks.cpp: the game's NumViewports (0x82B5EDD4)
-
-// Local change (pgr4 project): the photo mode's screenshots (src/pgr4_menu.cpp): asked from the
-// game's thread, taken at the next frame's begin (NativeRenderer's), done once its frame is copied.
-namespace {
-std::atomic<uint32_t> g_clean_shots_asked{0};
-std::atomic<uint32_t> g_clean_shot_target{0};
-}  // namespace
-void Pgr4AskScreenshot() { g_clean_shots_asked.fetch_add(1, std::memory_order_release); }
-bool Pgr4ScreenshotTaken() {
-  return pgr4::native::Presenter::ScreenshotsCopied() >=
-         g_clean_shot_target.load(std::memory_order_acquire);
-}
 
 REXCVAR_DEFINE_BOOL(pgr4_native_original_look, false, "PGR4 native",
                     "The game as it was, without this project's changes (the overlay's check "
@@ -547,6 +567,24 @@ struct NativeRenderer::Queue {
   // Local change: resolves read back (ResolveParams::readback), queued (guest thread) and
   // written into guest memory (mutex, done_cv).
   uint64_t readbacks_queued = 0, readbacks_done = 0;
+  // Local change (02/12/2026): write-backs asked at a texture lock (BeforeTextureLock, any guest
+  // thread), served by the render thread once it has run their resolve (executed_order); `done`
+  // under the mutex, done_cv.
+  struct LockRequest {
+    ResolveParams params;
+    ReadBackStats stats;
+    bool done = false;
+    bool full_rgb = false;  // the photo's save: the whole image at its scale too (stats.rgb)
+  };
+  std::deque<LockRequest*> lock_requests;
+  // The guest order of the last resolve the render thread ran (ExecuteResolve).
+  std::atomic<uint64_t> executed_order{0};
+  bool LockReady() const {  // under the mutex
+    const uint64_t done = executed_order.load(std::memory_order_acquire);
+    for (const LockRequest* r : lock_requests)
+      if (r->params.order <= done) return true;
+    return false;
+  }
   // Frames whose fence the GPU reached (render thread writes; DrawRenderer::Prepare's tags).
   std::atomic<uint64_t> gpu_frames_done{0};
   std::thread thread;
@@ -599,6 +637,20 @@ struct NativeRenderer::Queue {
   }
 };
 
+// Local change (02/12/2026, GitHub issue #41): the last resolve into each destination, for the
+// write-back at a texture lock (NoteResolve, BeforeTextureLock), and the probe's counts.
+struct NativeRenderer::LockState {
+  struct Entry {
+    ResolveParams params;       // the last resolve into this destination
+    uint64_t written_back = 0;  // the order of the last one written into guest memory
+  };
+  std::mutex mutex;
+  std::unordered_map<uint32_t, Entry> resolves;  // by destination address
+  std::atomic<std::thread::id> producer{};        // the guest thread that queues the frames
+  std::atomic<uint64_t> locks{0}, on_resolve{0}, written{0}, wait_ns{0};
+  uint64_t probe_ns = 0;  // the producer's
+};
+
 NativeRenderer* NativeRenderer::Get() {
   if (!(REXCVAR_GET(pgr4_native) || REXCVAR_GET(pgr4_native_primary)) || g_failed) return nullptr;
   // Never destroyed: the process exits with the game, and the guest thread may still be in a
@@ -624,7 +676,8 @@ NativeRenderer* NativeRenderer::Get() {
 // frame's draws beside it (.tsv), to find a texture seen in the picture.
 REXCVAR_DEFINE_INT32(pgr4_native_screenshot_burst, 0, "PGR4 native",
                      "Development: F1 takes this many frames in a row (0 or 1: one)");
-void NativeRenderer::TakeScreenshot() {
+// The screenshots' folder (created) and a file name PGR4_<date>_<time> there, without extension.
+static std::filesystem::path ScreenshotPath() {
   wchar_t exe[MAX_PATH] = {};
   GetModuleFileNameW(nullptr, exe, MAX_PATH);
   const std::filesystem::path dir = std::filesystem::path(exe).parent_path() / "screenshots";
@@ -640,9 +693,42 @@ void NativeRenderer::TakeScreenshot() {
                 int(std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch())
                         .count() %
                     1000));
-  present_->RequestScreenshot(dir / (std::string(name) + ".png"));
+  return dir / name;
+}
+
+void NativeRenderer::TakeScreenshot() {
+  const std::filesystem::path path = ScreenshotPath();
+  present_->RequestScreenshot(std::filesystem::path(path).concat(".png"));
   if (REXCVAR_GET(pgr4_native_screenshot_textures))
-    draw_->RecordFrameTextures(dir / (std::string(name) + ".tsv"));
+    draw_->RecordFrameTextures(std::filesystem::path(path).concat(".tsv"));
+}
+
+// Local change (02/12/2026, Tazz: « la photo exacte »): the photo mode's photo, as the game saves
+// it (its JPEG is made from the same image at 1280x720), at the render scale, to
+// screenshots/PGR4_<date>_<time>.png beside the executable, written on its own thread.
+// The log line says what the photo was drawn at: the source target's pixels per guest pixel
+// against the image's scale (below it: the upscaler's scene at its input size).
+void NativeRenderer::SavePhotoPng(std::vector<uint8_t> rgb, uint32_t width, uint32_t height,
+                                  uint64_t order, uint32_t scale, float src_x, float src_y) {
+  const std::filesystem::path path = std::filesystem::path(ScreenshotPath()).concat(".png");
+  std::thread([rgb = std::move(rgb), width, height, order, scale, src_x, src_y, path] {
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok = present_debug::WritePng(path.c_str(), rgb, width, height);
+    const double ms =
+        std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (ok)
+      REXLOG_INFO("PGR4 native photo: saved at the render scale, {}x{} (scale {}; drawn at "
+                  "{:.3f} x {:.3f} host pixels per guest pixel{}), to {} ({:.0f} ms, resolve "
+                  "order {})",
+                  width, height, scale, src_x, src_y,
+                  src_x < float(scale) - 0.01f || src_y < float(scale) - 0.01f
+                      ? ": the upscaler's input size, fewer pixels than the image"
+                      : "",
+                  path.string(), ms, order);
+    else
+      REXLOG_WARN("PGR4 native photo: the PNG at the render scale could not be written to {}",
+                  path.string());
+  }).detach();
 }
 
 NativeRenderer::~NativeRenderer() {
@@ -816,6 +902,7 @@ bool NativeRenderer::Initialize() {
                   pacer_->frame_latency());
   }
   frame_start_ns_ = NowNs();
+  locks_ = std::make_unique<LockState>();  // local change (02/12/2026)
   if (REXCVAR_GET(pgr4_native_render_thread)) {
     queue_ = std::make_unique<Queue>();
     queue_->thread = std::thread([this] { RenderThreadMain(); });
@@ -1140,14 +1227,6 @@ void NativeRenderer::BeginFrameModules() {
     --burst_left;
     burst_shot();
   }
-  // Local change: the photo mode's screenshots without its interface (src/pgr4_menu.cpp, Start
-  // in PhotoMode\PhotoMode.lua): asked once its interface is hidden, taken like F1's.
-  if (const uint32_t asked = g_clean_shots_asked.load(std::memory_order_acquire);
-      asked != clean_shots_handled_) {
-    clean_shots_handled_ = asked;
-    g_clean_shot_target.store(Presenter::ScreenshotsCopied() + 1, std::memory_order_release);
-    TakeScreenshot();
-  }
   // Local change: the overlay's live changes (overlay.h): the scene's MSAA, the upscaler made
   // again for its new settings (the whole pipeline: at a Swap, RebuildPipeline).
   if (msaa_requested_.exchange(false, std::memory_order_relaxed)) ApplyMsaa();
@@ -1209,15 +1288,37 @@ void NativeRenderer::RenderThreadMain() {
   SetThreadDescription(GetCurrentThread(), L"PGR4 native render");
   Queue& q = *queue_;
   draw_->EnableEncodeFeed(true);  // local change (24/11/2026, branch cpu_thread)
+  std::vector<Queue::LockRequest*> ready_locks;
   for (;;) {
     std::unique_ptr<Queue::Batch> b;
+    ready_locks.clear();
     {
       std::unique_lock<std::mutex> lock(q.mutex);
       HangMark hang_mark(HangWhat::kRenderWaitWork);  // local change: the freeze probe
-      q.work_cv.wait(lock, [&] { return !q.pending.empty(); });
-      b = std::move(q.pending.front());
-      q.pending.pop_front();
+      q.work_cv.wait(lock, [&] { return !q.pending.empty() || q.LockReady(); });
+      // Local change (02/12/2026): the lock write-backs whose resolve has run, before the next
+      // batch (BeforeTextureLock).
+      const uint64_t done = q.executed_order.load(std::memory_order_acquire);
+      std::erase_if(q.lock_requests, [&](Queue::LockRequest* r) {
+        if (r->params.order > done) return false;
+        ready_locks.push_back(r);
+        return true;
+      });
+      if (!q.pending.empty()) {
+        b = std::move(q.pending.front());
+        q.pending.pop_front();
+      }
     }
+    if (!ready_locks.empty()) {
+      for (Queue::LockRequest* r : ready_locks)
+        if (!g_failed) r->stats = ReadBackResolve(r->params, r->full_rgb);
+      {
+        std::lock_guard<std::mutex> lock(q.mutex);
+        for (Queue::LockRequest* r : ready_locks) r->done = true;
+      }
+      q.done_cv.notify_all();
+    }
+    if (!b) continue;
     size_t reg = 0;
     size_t encode_reg = 0;  // local change (24/11/2026, branch cpu_thread): the writes given to B
     uint32_t copies_issued = 0;
@@ -1245,6 +1346,7 @@ void NativeRenderer::RenderThreadMain() {
           ExecuteResolve(b->resolves[c.index]);
           ReadBackResolve(b->resolves[c.index]);
         }
+        q.executed_order.store(b->resolves[c.index].order, std::memory_order_release);
         {
           std::lock_guard<std::mutex> lock(q.mutex);
           ++q.readbacks_done;
@@ -1252,7 +1354,12 @@ void NativeRenderer::RenderThreadMain() {
         q.done_cv.notify_all();
         continue;
       }
-      if (g_failed && c.kind != Queue::kSwap) continue;
+      if (g_failed && c.kind != Queue::kSwap) {
+        // Local change (02/12/2026): a lock's write-back waits on its resolve's order, run or not.
+        if (c.kind == Queue::kResolve)
+          q.executed_order.store(b->resolves[c.index].order, std::memory_order_release);
+        continue;
+      }
       switch (c.kind) {
         case Queue::kDraw: {
           Queue::DrawCmd& d = b->draws[c.index];
@@ -1278,6 +1385,8 @@ void NativeRenderer::RenderThreadMain() {
           break;
         case Queue::kResolve:
           ExecuteResolve(b->resolves[c.index]);
+          // Local change (02/12/2026): the lock write-backs waiting for it (BeforeTextureLock).
+          q.executed_order.store(b->resolves[c.index].order, std::memory_order_release);
           break;
         case Queue::kQuery:
           ExecuteQuery(b->queries[c.index]);
@@ -1381,6 +1490,7 @@ void NativeRenderer::QueueResolve(const uint8_t* base, const HookArgs& args) {
   ResolveParams& p = b.resolves.emplace_back();
   if (DecodeResolve(base, args, &p)) {
     p.readback = WantsReadBack(p);
+    NoteResolve(p);  // local change (02/12/2026)
     const bool readback = p.readback;
     q.Push(Queue::kResolve, uint32_t(b.resolves.size() - 1));
     // The game reads it back from memory: the render thread runs it now, and the guest
@@ -1430,16 +1540,172 @@ bool NativeRenderer::WantsReadBack(const ResolveParams& p) {
   return wanted;
 }
 
-void NativeRenderer::ReadBackResolve(const ResolveParams& p) {
-  if (g_failed || !resolver_->RecordReadBack(device_->command_list(), p)) return;
+ReadBackStats NativeRenderer::ReadBackResolve(const ResolveParams& p, bool full_rgb) {
+  if (g_failed || !resolver_->RecordReadBack(device_->command_list(), p)) return {};
   // The texture copies recorded so far read upload memory the untile workers fill.
   while (!textures_->UploadsDone()) std::this_thread::yield();
-  if (!CloseUploadLists() || !device_->Submit(upload_lists_)) return Fail();
+  if (!CloseUploadLists() || !device_->Submit(upload_lists_)) {
+    Fail();
+    return {};
+  }
   draw_->InvalidateListState(DrawRenderer::ListBreak::kSubmit);
   draws_submitted_ = stats_.draws;
   ++stats_.submits;
   device_->WaitIdle();
-  resolver_->WriteReadBack(p);
+  return resolver_->WriteReadBack(p, full_rgb);
+}
+
+// Local change (02/12/2026, GitHub issue #41). Guest thread, after DecodeResolve.
+void NativeRenderer::NoteResolve(ResolveParams& p) {
+  p.order = g_resolve_order.fetch_add(1, std::memory_order_acq_rel) + 1;
+  if (!locks_) return;
+  std::lock_guard<std::mutex> lock(locks_->mutex);
+  LockState::Entry& e = locks_->resolves[p.dest_base];
+  e.params = p;
+  // Read back at the resolve (WantsReadBack): its memory has the texels already.
+  if (p.readback) e.written_back = p.order;
+}
+
+void NativeRenderer::BeforeTextureLock(const uint8_t* base, uint32_t texture, uint32_t level,
+                                       uint32_t flags) {
+  if (!locks_ || !texture) return;
+  LockState& ls = *locks_;
+  ls.locks.fetch_add(1, std::memory_order_relaxed);
+  // Local change (02/12/2026, Tazz: « vu que ça ne sert qu'au mode photo, pourquoi tu ne le
+  // limites pas juste pour ça ? »): the photo's texture only, the one the game names at
+  // 0x82AB413C (made by sub_824B8200, locked by the save sub_825DE528 and the load sub_825DE820).
+  // Every other lock left as before: of the others seen, the 256x256 ones at a race's load were
+  // already read back at their resolve (WantsReadBack), and a 4x6 and a 64x64 got an older
+  // resolve of their memory written over the data the game had put there (the bike's mesh broken).
+  {
+    uint32_t photo;
+    std::memcpy(&photo, base + 0x82AB413Cu, 4);
+    if (texture != std::byteswap(photo)) return;
+  }
+  // The texture's fetch constant (big-endian, after the 7-dword D3D resource header): its base
+  // and mip memory, the ranges a resolve into it can fill.
+  uint32_t fetch[6];
+  for (int i = 0; i < 6; ++i) {
+    uint32_t v;
+    std::memcpy(&v, base + texture + 0x1C + 4 * i, 4);
+    fetch[i] = std::byteswap(v);
+  }
+  TextureKey key;
+  if (!TextureKeyFromFetch(fetch, &key)) return;
+  uint32_t base_bytes = 0, mips_bytes = 0;
+  GetGuestExtents(key, &base_bytes, &mips_bytes);
+  const uint32_t base_start = key.base_page << 12, mip_start = key.mip_page << 12;
+  // Local change (02/12/2026, the bike's mesh broken from the race's start, under Xenos too):
+  // only a resolve whose destination is this texture's locked level, the same size. A resolve
+  // found in its memory with another size is an older use of that memory: written back, a
+  // 320x180 bloom image went over a 4x6 texture (a vehicle's deformation grid, 0A404000) and a
+  // 200x200 one over a 64x64, after the game had filled them.
+  const uint32_t level_width = std::max(key.width >> level, 1u);
+  const uint32_t level_height = std::max(key.height >> level, 1u);
+  auto inside = [&](uint32_t a, const ResolveParams& p) {
+    if (p.dest_width != level_width || p.dest_height != level_height) return false;
+    return (base_bytes && a >= base_start && a - base_start < base_bytes) ||
+           (mips_bytes && a >= mip_start && a - mip_start < mips_bytes);
+  };
+  // The resolves queued so far are older than this lock.
+  const uint64_t lock_order = g_resolve_order.load(std::memory_order_acquire);
+  std::vector<ResolveParams> pending;
+  std::vector<std::pair<uint32_t, uint32_t>> dests;  // address, extent
+  {
+    std::lock_guard<std::mutex> lock(ls.mutex);
+    for (auto& [address, e] : ls.resolves) {
+      if (!inside(address, e.params)) continue;
+      dests.emplace_back(address, e.params.dest_extent_bytes);
+      if (e.params.order > e.written_back) pending.push_back(e.params);
+    }
+  }
+  // A lock without D3DLOCK_READONLY (0x10): if the game's CPU then writes that memory (a write
+  // fault confirms it, TextureCache::MarkWriteLock), the texture shows it rather than the older
+  // resolves. Marked after their texels are in it (below): the write-back's own faults come first.
+  auto mark_written = [&] {
+    if (flags & 0x10) return;
+    for (const auto& [d, extent] : dests) textures_->MarkWriteLock(d, extent, lock_order);
+  };
+  if (pending.empty()) return mark_written();
+  ls.on_resolve.fetch_add(1, std::memory_order_relaxed);
+  const bool on = REXCVAR_GET(pgr4_native_lock_writeback);
+  if (!on || !queue_) {
+    mark_written();
+    if (g_pgr4_dev.load(std::memory_order_relaxed))
+      PGR4_LOG_FIRST(32, INFO,
+                     "PGR4 native lock: texture {:08X} {}x{} fmt{} level {} flags {:X}: {} resolve(s) "
+                     "kept on the GPU, NOT written back ({})",
+                     base_start, key.width, key.height, uint32_t(key.format), level, flags,
+                     pending.size(), on ? "no render thread" : "pgr4_native_lock_writeback off");
+    return;
+  }
+  Queue& q = *queue_;
+  const uint64_t t0 = NowNs();
+  // The thread that queues the frames hands its batch over first: the resolve may be in it.
+  if (std::this_thread::get_id() == ls.producer.load(std::memory_order_relaxed)) q.Publish();
+  std::vector<Queue::LockRequest> requests(pending.size());
+  // Local change (02/12/2026, Tazz: « la photo exacte »): the save's lock (sub_825DE528, read only),
+  // which reads the photo the shutter resolved: that image at the render scale also goes to
+  // screenshots (SavePhotoPng). Once per photo, its resolve written back only here.
+  const bool photo_png = (flags & 0x10) && REXCVAR_GET(pgr4_native_photo_png);
+  {
+    std::lock_guard<std::mutex> lock(q.mutex);
+    for (size_t i = 0; i < pending.size(); ++i) {
+      requests[i].params = pending[i];
+      requests[i].full_rgb = photo_png;
+      q.lock_requests.push_back(&requests[i]);
+    }
+  }
+  q.work_cv.notify_one();
+  {
+    std::unique_lock<std::mutex> lock(q.mutex);
+    HangMark hang_mark(HangWhat::kGuestReadback, 0);  // the freeze probe
+    q.done_cv.wait(lock, [&] {
+      return std::all_of(requests.begin(), requests.end(),
+                         [](const Queue::LockRequest& r) { return r.done; });
+    });
+  }
+  const uint64_t waited = NowNs() - t0;
+  ls.written.fetch_add(requests.size(), std::memory_order_relaxed);
+  ls.wait_ns.fetch_add(waited, std::memory_order_relaxed);
+  {
+    std::lock_guard<std::mutex> lock(ls.mutex);
+    for (const Queue::LockRequest& r : requests) {
+      LockState::Entry& e = ls.resolves[r.params.dest_base];
+      e.written_back = std::max(e.written_back, r.params.order);
+    }
+  }
+  if (photo_png) {
+    // The newest resolve there: the shutter's photo.
+    Queue::LockRequest* newest = nullptr;
+    for (Queue::LockRequest& r : requests)
+      if (!r.stats.rgb.empty() && (!newest || r.params.order > newest->params.order)) newest = &r;
+    if (newest) {
+      SavePhotoPng(std::move(newest->stats.rgb), newest->stats.rgb_width,
+                   newest->stats.rgb_height, newest->params.order, newest->stats.rgb_scale,
+                   newest->stats.rgb_src_factor[0], newest->stats.rgb_src_factor[1]);
+    } else {
+      REXLOG_WARN("PGR4 native photo: the save's lock read no image at the render scale "
+                  "({} resolve(s) written back): no PNG", requests.size());
+    }
+  }
+  mark_written();
+  // Development probe: what each write-back put into guest memory; EMPTY when every texel was
+  // all zeros or all ones (the black or white picture of issue #41).
+  if (g_pgr4_dev.load(std::memory_order_relaxed)) {
+    for (const Queue::LockRequest& r : requests) {
+      const ReadBackStats& s = r.stats;
+      const double n = std::max<double>(s.written, 1);
+      const bool empty = !s.written || s.zero == s.written || s.full == s.written;
+      REXLOG_INFO("PGR4 native lock: texture {:08X} {}x{} fmt{} level {} flags {:X}: resolve "
+                  "{:08X} {}x{} format {} (order {}) written back, {} texels, mean per byte "
+                  "{:.1f} {:.1f} {:.1f} {:.1f}, {} zero, {} all ones, {:.2f} ms{}",
+                  base_start, key.width, key.height, uint32_t(key.format), level, flags,
+                  r.params.dest_base, s.width, s.height, r.params.dest_format, r.params.order,
+                  s.written, s.sum[0] / n, s.sum[1] / n, s.sum[2] / n, s.sum[3] / n, s.zero,
+                  s.full, waited / 1e6, empty ? " EMPTY" : "");
+    }
+  }
 }
 
 void NativeRenderer::QueueSwap(uint8_t* base, const HookArgs& args) {
@@ -1448,6 +1714,26 @@ void NativeRenderer::QueueSwap(uint8_t* base, const HookArgs& args) {
     return HandOver(base, args.device);
   const uint64_t t0 = NowNs();
   Queue& q = *queue_;
+  // Local change (02/12/2026): the thread that queues the frames (BeforeTextureLock publishes
+  // its batch), and the lock probe's summary every 2 s (development).
+  if (locks_) {
+    LockState& ls = *locks_;
+    ls.producer.store(std::this_thread::get_id(), std::memory_order_relaxed);
+    if (g_pgr4_dev.load(std::memory_order_relaxed) && t0 - ls.probe_ns >= 2'000'000'000ull) {
+      ls.probe_ns = t0;
+      const uint64_t superseded = textures_->TakeSuperseded();
+      const uint64_t confirmed = textures_->TakeConfirmed();
+      const uint64_t locks = ls.locks.exchange(0, std::memory_order_relaxed);
+      const uint64_t on = ls.on_resolve.exchange(0, std::memory_order_relaxed);
+      const uint64_t written = ls.written.exchange(0, std::memory_order_relaxed);
+      const uint64_t wait = ls.wait_ns.exchange(0, std::memory_order_relaxed);
+      if (locks || superseded || confirmed)
+        REXLOG_INFO("PGR4 native texture locks over 2 s: {}, {} on a resolve kept on the GPU, "
+                    "{} written back ({:.2f} ms waited); write locks the game's CPU then wrote "
+                    "into: {}; images left for that memory: {}",
+                    locks, on, written, wait / 1e6, confirmed, superseded);
+    }
+  }
   Queue::Batch& b = *q.current;
   Queue::SwapCmd& s = b.swaps.emplace_back();
   s.guest_begin_ns = q.begin_ns;
@@ -1539,6 +1825,7 @@ void NativeRenderer::OnResolve(const uint8_t* base, const HookArgs& args) {
     return;
   if (ResolveParams p; DecodeResolve(base, args, &p)) {
     p.readback = WantsReadBack(p);
+    NoteResolve(p);  // local change (02/12/2026)
     ExecuteResolve(p);
     if (p.readback) ReadBackResolve(p);
   }
@@ -2307,10 +2594,12 @@ void NativeRenderer::ExecuteSwap(const SwapCall& swap) {
         REXCVAR_GET(pgr4_native_fg_hud_mask) ? draw_->HudLayerToRead(list, frame_index_) : nullptr;
     const ResolveParams* front = nullptr;
     ID3D12Resource* image = nullptr;
-    if ((mask || flares || hud || mirrors) && generate) {
+    // Local change (02/12/2026): with pgr4_native_fg_match_mask, the pass runs without the others.
+    const bool match = REXCVAR_GET(pgr4_native_fg_match_mask);
+    if ((mask || flares || hud || mirrors || match) && generate) {
       image = fg->image();
       front = fg->front();
-    } else if ((mask || flares || hud || mirrors) && hudless_capture_ &&
+    } else if ((mask || flares || hud || mirrors || match) && hudless_capture_ &&
                streamline::FrameGenerationActive() &&
                hudless_capture_->shown()) {
       front = hudless_capture_->front();
@@ -2344,7 +2633,9 @@ void NativeRenderer::ExecuteSwap(const SwapCall& swap) {
                          float(REXCVAR_GET(pgr4_native_fg_flare_mask_min)),
                          REXCVAR_GET(pgr4_native_fg_light_mask_sun), hud,
                          float(REXCVAR_GET(pgr4_native_fg_hud_mask_min)), mirrors, mirrors_w,
-                         mirrors_h);
+                         mirrors_h,
+                         // One step of the back buffer's format (HDR10: 10 bits; else 8).
+                         match ? (d.hdr() ? 1.0f / 1023.0f : 1.0f / 255.0f) : 0.0f);
       light_mask_mirrors_ += mirrors != nullptr;
       draw_->InvalidateListState();
       ++(generate ? light_mask_fsr_ : light_mask_dlssg_);
@@ -2367,6 +2658,30 @@ void NativeRenderer::ExecuteSwap(const SwapCall& swap) {
                     "mirror draws, {} drawn again, {} missed{}",
                     light_mask_mirrors_, mdraws, mdrawn, mskipped, mskipped ? " MISSED" : "");
         light_mask_mirrors_ = 0;
+        // Local change (02/12/2026): the crowd's photo flashes, a missed one told (MISSED: drawn
+        // only where the flare layer is not, the scene before the upscale).
+        uint64_t flash_front = 0, flash_other = 0;
+        draw_->FlashCounts(flash_front, flash_other);
+        if (flash_front || flash_other)
+          REXLOG_INFO("PGR4 native frame generation flash mask over 2 s: {} photo flash draws "
+                      "into the front target (in the flare layer: {}), {} elsewhere{}",
+                      flash_front, REXCVAR_GET(pgr4_native_fg_flash_mask) ? "yes" : "no (off)",
+                      flash_other, flash_other ? " MISSED" : "");
+        // Local change (02/12/2026): why the flare and HUD layers missed draws.
+        REXLOG_INFO("PGR4 native frame generation masks over 2 s: {}", draw_->MaskMisses());
+        // Local change (02/12/2026): the falling rain and snow, likewise, and how many were drawn
+        // again into the flare layer.
+        uint64_t rain_front = 0, rain_other = 0, rain_drawn = 0;
+        draw_->RainCounts(rain_front, rain_other, rain_drawn);
+        if (rain_front || rain_other)
+          REXLOG_INFO("PGR4 native frame generation rain mask over 2 s: {} rain or snow draws "
+                      "into the front target (in the flare layer: {}, {} drawn again{}), {} "
+                      "elsewhere{}",
+                      rain_front, REXCVAR_GET(pgr4_native_fg_rain_mask) ? "yes" : "no (off)",
+                      rain_drawn,
+                      REXCVAR_GET(pgr4_native_fg_rain_mask) && rain_drawn < rain_front ? " MISSED"
+                                                                                       : "",
+                      rain_other, rain_other ? " MISSED" : "");
         REXLOG_INFO("PGR4 native frame generation light mask over 2 s: FSR {} frames, DLSS-G {}, "
                     "without the mask {} (no volumetric light nor flare this frame, or no "
                     "generation); with the flares {} ({} flare draws, {} drawn again, {} missed{}); "
@@ -2765,3 +3080,11 @@ void NativeRenderer::ResetFrameCounters() {
   }
 }
 }  // namespace pgr4::native
+
+// Local change (02/12/2026, GitHub issue #41): the game's texture lock (sub_826C7D50, src/pgr4_hooks.cpp),
+// before it runs: r3 the texture, r4 the level, r6 the flags.
+void Pgr4NativeBeforeTextureLock(const uint8_t* base, uint32_t texture, uint32_t level,
+                                 uint32_t flags) {
+  if (pgr4::native::NativeRenderer* r = pgr4::native::NativeRenderer::Live())
+    r->BeforeTextureLock(base, texture, level, flags);
+}

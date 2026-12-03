@@ -990,10 +990,10 @@ bool Resolver::RecordReadBack(ID3D12GraphicsCommandList* list, const ResolvePara
   return true;
 }
 
-void Resolver::WriteReadBack(const ResolveParams& p) {
+ReadBackStats Resolver::WriteReadBack(const ResolveParams& p, bool full_rgb) {
   void* mapped = nullptr;
   const D3D12_RANGE read = {0, SIZE_T(readback_bytes_)};
-  if (Failed(readback_->Map(0, &read, &mapped), "resolve readback map")) return;
+  if (Failed(readback_->Map(0, &read, &mapped), "resolve readback map")) return {};
   const uint8_t* src = static_cast<const uint8_t*>(mapped) + readback_footprint_.Offset;
   const uint32_t row_pitch = readback_footprint_.Footprint.RowPitch, s = readback_scale_;
   uint8_t* dst = rex::system::kernel_memory()->TranslatePhysical(p.dest_base);
@@ -1016,6 +1016,7 @@ void Resolver::WriteReadBack(const ResolveParams& p) {
     }
   }
   const auto endian = xenos::Endian(p.dest_endian);
+  ReadBackStats stats;  // local change (02/12/2026): the lock write-back's probe
   // 32-bit formats: the image holds the Xenos texel bits as they are (no load conversion).
   if (DestBppLog2(p.dest_format) == 2) {
     for (uint32_t y = 0; y < readback_height_; ++y) {
@@ -1023,6 +1024,9 @@ void Resolver::WriteReadBack(const ResolveParams& p) {
       for (uint32_t x = 0; x < readback_width_; ++x) {
         uint32_t v;
         std::memcpy(&v, row + size_t(x * s + s / 2) * 4, 4);
+        for (int c = 0; c < 4; ++c) stats.sum[c] += (v >> (8 * c)) & 0xFF;
+        stats.zero += v == 0;
+        stats.full += v == 0xFFFFFFFFu;
         const uint32_t offset =
             p.dest_tiled ? uint32_t(texture_util::GetTiledOffset2D(int32_t(x), int32_t(y),
                                                                    p.dest_pitch_blocks, 2))
@@ -1044,6 +1048,10 @@ void Resolver::WriteReadBack(const ResolveParams& p) {
     for (uint32_t x = 0; x < readback_width_; ++x) {
       uint16_t v;
       std::memcpy(&v, row + size_t(x * s + s / 2) * 2, 2);
+      stats.sum[0] += v & 0xFF;
+      stats.sum[1] += v >> 8;
+      stats.zero += v == 0;
+      stats.full += v == 0xFFFF;
       // The texture cache's load conversions (texture_layout.cpp), inverted.
       if (p.dest_format == uint32_t(xenos::TextureFormat::k_5_6_5))
         v = uint16_t((v & 0x07E0) | ((v & 0x001F) << 11) | ((v & 0xF800) >> 11));
@@ -1062,6 +1070,33 @@ void Resolver::WriteReadBack(const ResolveParams& p) {
       ++written;
     }
   }
+  // Local change (02/12/2026, Tazz: the photo saved at the render scale too): every texel of the
+  // image at its scale, not only the centre of each block, as 8-bit RGB. The image holds the
+  // render target's red in bits 0-7 and blue in 16-23, swapped when the destination's swizzle
+  // does (dest_swap: Convert's bgra in the copy shader).
+  if (full_rgb && p.dest_format == uint32_t(xenos::TextureFormat::k_8_8_8_8)) {
+    const uint32_t w = readback_width_ * s, h = readback_height_ * s;
+    stats.rgb.resize(size_t(w) * h * 3);
+    const int r_shift = p.dest_swap ? 16 : 0, b_shift = p.dest_swap ? 0 : 16;
+    for (uint32_t y = 0; y < h; ++y) {
+      const uint8_t* row = src + size_t(y) * row_pitch;
+      uint8_t* out = &stats.rgb[size_t(y) * w * 3];
+      for (uint32_t x = 0; x < w; ++x) {
+        uint32_t v;
+        std::memcpy(&v, row + size_t(x) * 4, 4);
+        out[x * 3 + 0] = uint8_t(v >> r_shift);
+        out[x * 3 + 1] = uint8_t(v >> 8);
+        out[x * 3 + 2] = uint8_t(v >> b_shift);
+      }
+    }
+    stats.rgb_width = w;
+    stats.rgb_height = h;
+    stats.rgb_scale = s;
+    if (const ResolvedImage* view = Find(p.dest_base)) {
+      stats.rgb_src_factor[0] = view->src_factor[0];
+      stats.rgb_src_factor[1] = view->src_factor[1];
+    }
+  }
   const D3D12_RANGE none = {0, 0};
   readback_->Unmap(0, &none);
   PGR4_LOG_FIRST(8, INFO,
@@ -1069,6 +1104,10 @@ void Resolver::WriteReadBack(const ResolveParams& p) {
                  "{} texels",
                  p.dest_base, p.dest_format, readback_width_, readback_height_, s,
                  p.dest_tiled ? "tiled" : "linear", p.dest_endian, written);
+  stats.written = written;
+  stats.width = readback_width_;
+  stats.height = readback_height_;
+  return stats;
 }
 
 Resolver::Image* Resolver::GetImage(const ResolveParams& p, Destination& dest, uint32_t scale) {
@@ -1504,6 +1543,9 @@ bool Resolver::Copy(ID3D12GraphicsCommandList* list, const ResolveParams& p, Ren
   img->view.width = std::max(img->view.width, uint32_t(dx) + w);
   img->view.height = std::max(img->view.height, uint32_t(dy) + h);
   img->view.seq = ++seq_;
+  img->view.order = p.order;
+  img->view.src_factor[0] = rt->scale.factor(0);  // local change (02/12/2026)
+  img->view.src_factor[1] = rt->scale.factor(1);
   dest.current = img;
   if (&dest == &own_) return true;
   if (changed_) changed_(p.dest_base);

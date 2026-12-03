@@ -3562,15 +3562,10 @@ void WriteTomlSettingTo(const std::filesystem::path& path, const std::string& ke
 void WriteTomlSetting(const std::string& key, const std::string& value) {
   wchar_t exe[MAX_PATH] = {};
   GetModuleFileNameW(nullptr, exe, MAX_PATH);
-  std::vector<std::filesystem::path> paths = {std::filesystem::path(exe).parent_path() /
-                                              "pgr4.toml"};
-#ifdef PGR4_SOURCE_TOML
-  // Local change (31/10/2026): only from the build folder. A copy elsewhere (the desktop
-  // release) wrote its own folders into the project's, which the next build copied back.
-  if (std::error_code ec; std::filesystem::exists(PGR4_SOURCE_TOML) &&
-      std::filesystem::equivalent(paths.front().parent_path(), PGR4_BUILD_DIR, ec))
-    paths.push_back(PGR4_SOURCE_TOML);
-#endif
+  // Local change (03/12/2026, issue 40): pgr4.toml beside the executable only (the project's copy
+  // was tested too, without an error code: a player's D: with an error stopped the game).
+  const std::vector<std::filesystem::path> paths = {std::filesystem::path(exe).parent_path() /
+                                                    "pgr4.toml"};
   for (const std::filesystem::path& path : paths) WriteTomlSettingTo(path, key, value);
 }
 void WriteTomlSettingTo(const std::filesystem::path& path, const std::string& key,
@@ -4983,6 +4978,23 @@ REX_HOOK_RAW(sub_827D2400) {
     g_cadence_calls[111].fetch_add(1, std::memory_order_relaxed);
   g_photo_camera_frame.store(std::max<uint64_t>(g_frame_no, 1), std::memory_order_relaxed);
   __imp__sub_827D2400(ctx, base);
+}
+
+// --- The game's texture lock (local change, 02/12/2026, GitHub issue #41: the saved photos'
+// JPEG black, their thumbnails white). sub_826C7D50 is the D3D's common lock under LockRect
+// (sub_826C8CD8 through sub_826C7E18), sub_826C7EA8 and sub_826C84C8: r3 the texture, r4 the
+// level, r5 the face, r6 the flags (0x10 read only), r7-r10 its outputs; it waits for the GPU
+// on the texture (sub_826C7890) and returns the texels' address. The photo's save
+// (sub_825DE528) locks the photo's texture (*0x82AB413C) read only and encodes it as JPEG
+// (sub_827D8D50); its load (sub_825DE820) decodes into it. pgr4-native keeps resolves on the
+// GPU: for the photo's texture only, its resolve is written into its memory before the lock
+// (Pgr4NativeBeforeTextureLock, renderer.cpp; pgr4_native_lock_writeback).
+void Pgr4NativeBeforeTextureLock(const uint8_t* base, uint32_t texture, uint32_t level,
+                                 uint32_t flags);  // pgr4-native renderer.cpp
+REX_EXTERN(__imp__sub_826C7D50);
+REX_HOOK_RAW(sub_826C7D50) {
+  Pgr4NativeBeforeTextureLock(base, ctx.r3.u32, ctx.r4.u32, ctx.r6.u32);
+  __imp__sub_826C7D50(ctx, base);
 }
 
 // --- The photo mode's focus (local change, 19/11/2026, Tazz: « le mode focus du mode photo est

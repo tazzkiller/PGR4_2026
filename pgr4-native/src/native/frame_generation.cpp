@@ -15,6 +15,7 @@
 
 #include <cstdio>
 #include <string>
+#include <algorithm>
 #include <utility>
 #include <vector>
 
@@ -24,6 +25,13 @@ REXCVAR_DEFINE_BOOL(pgr4_native_frame_generation, false, "PGR4 native",
                     "OptiScaler puts behind it) before each frame, from the upscaler's depth and "
                     "motion, at half the display's refresh rate: with --pgr4_native_upscaler "
                     "(bind_upscaler, F7) and the frame pacer (--pgr4_native_primary)");
+// Local change (02/12/2026, Tazz: « mets en place la position de caméra qu'on ne donnait pas au
+// FSR »): the camera's position and axes given to the generation (ffxDispatchDescFrameGeneration-
+// PrepareV2's cameraPosition, Up, Right, Forward, which AMD's API asks for; zero up to v1.70), as
+// DLSS-G gets them (upscaler.cpp, UpdateCamera, sl::Constants). Read at each frame.
+REXCVAR_DEFINE_BOOL(pgr4_native_frame_generation_camera, true, "PGR4 native",
+                    "Frame generation (FSR): the camera's position and axes given (off: zero, as "
+                    "up to v1.70)");
 REXCVAR_DEFINE_INT32(pgr4_native_frame_generation_debug, 0, "PGR4 native",
                      "Frame generation: 1 draws FidelityFX's tear lines and reset indicators, 2 "
                      "also shows only the generated frames, 3 shows FidelityFX's debug view of "
@@ -281,7 +289,7 @@ void FrameGeneration::Prepare(uint64_t frame, ID3D12GraphicsCommandList* list,
                               const FfxApiResource& depth, const FfxApiResource& motion,
                               FfxApiDimensions2D render_size, FfxApiFloatCoords2D jitter,
                               FfxApiFloatCoords2D motion_scale, const FfxCamera& camera,
-                              float frame_ms, bool reset) {
+                              float frame_ms, bool reset, const float* pose) {
   if (!device_.has_swapchain() || !Resize(device_.width(), device_.height(), device_.hdr())) return;
   ffxDispatchDescFrameGenerationPrepareV2 d = {};
   d.header.type = FFX_API_DISPATCH_DESC_TYPE_FRAMEGENERATION_PREPARE_V2;
@@ -298,6 +306,13 @@ void FrameGeneration::Prepare(uint64_t frame, ID3D12GraphicsCommandList* list,
   d.viewSpaceToMetersFactor = 1.0f;
   d.depth = depth;
   d.motionVectors = motion;
+  // Local change (02/12/2026, pgr4_native_frame_generation_camera): the camera's pose.
+  if (pose && REXCVAR_GET(pgr4_native_frame_generation_camera)) {
+    std::copy(pose, pose + 3, d.cameraPosition);
+    std::copy(pose + 3, pose + 6, d.cameraUp);
+    std::copy(pose + 6, pose + 9, d.cameraRight);
+    std::copy(pose + 9, pose + 12, d.cameraForward);
+  }
   if (const ffxReturnCode_t rc = api_->dispatch(&context_, &d.header); rc != FFX_API_RETURN_OK) {
     // Local change (29/11/2026, issue 36): what was given, to see which value is refused.
     PGR4_WARN_ONCE(

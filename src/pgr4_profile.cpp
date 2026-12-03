@@ -97,15 +97,10 @@ std::string SecondPlayerName(std::string first) {
 void SaveSetting(const std::string& key, const std::string& value, const char* comment) {
   wchar_t exe[MAX_PATH] = {};
   GetModuleFileNameW(nullptr, exe, MAX_PATH);
-  std::vector<std::filesystem::path> paths = {std::filesystem::path(exe).parent_path() /
-                                              "pgr4.toml"};
-#ifdef PGR4_SOURCE_TOML
-  // Local change (31/10/2026): only from the build folder. A copy elsewhere (the desktop
-  // release) wrote its own folders into the project's, which the next build copied back.
-  if (std::error_code ec; std::filesystem::exists(PGR4_SOURCE_TOML) &&
-      std::filesystem::equivalent(paths.front().parent_path(), PGR4_BUILD_DIR, ec))
-    paths.push_back(PGR4_SOURCE_TOML);
-#endif
+  // Local change (03/12/2026, issue 40): pgr4.toml beside the executable only (the project's copy
+  // was tested too, without an error code: a player's D: with an error stopped the game).
+  const std::vector<std::filesystem::path> paths = {std::filesystem::path(exe).parent_path() /
+                                                    "pgr4.toml"};
   for (const auto& path : paths) {
     std::vector<std::string> file;
     {

@@ -145,6 +145,18 @@ class TextureCache {
   // (Resolver::SetChangedCallback): textures with a subresource there recheck it at their next
   // Get.
   void OnResolved(uint32_t guest_physical);
+  // Local change (02/12/2026, GitHub issue #41: the saved photos white in the game's viewer). The
+  // game locked a texture holding a resolve destination without D3DLOCK_READONLY
+  // (NativeRenderer::BeforeTextureLock), as LoadPhoto (sub_825DE820) does before it decodes the
+  // JPEG into the photo's texture over the white of BlankPhoto's resolve. Such a lock alone proves
+  // nothing (games lock without the flag to read too: the race loading screen's 256x256 picture
+  // went empty, 02/12 05:18-05:21); a write fault of the game's CPU in [dest_base, + extent)
+  // afterwards (InvalidationThunk) confirms it: the resolves there up to `order`
+  // (g_resolve_order) are then no longer bound or copied in place of the memory (ResolvedSource),
+  // until the next resolve. pgr4_native_cpu_write_wins, read at each lookup. Any thread.
+  void MarkWriteLock(uint32_t dest_base, uint32_t extent_bytes, uint64_t order);
+  uint64_t TakeSuperseded() { return superseded_.exchange(0, std::memory_order_relaxed); }
+  uint64_t TakeConfirmed() { return confirmed_.exchange(0, std::memory_order_relaxed); }
 
   // Capture order. With the render thread, Get runs up to a frame after the game captured the
   // draw, and in primary mode the game may rewrite texture memory (update a dynamic texture or
@@ -301,6 +313,11 @@ class TextureCache {
   void ResetResolved(Texture& t);
   // Moves t to the end of the LRU list, once per frame.
   void MarkUsed(Texture& t, uint64_t frame_fence);
+  // Development probe (02/12/2026): a texture's first use in a frame on a menu screen (not a
+  // race's, garage's, replay's or photo's): what it shows (its memory upload, its HD version
+  // bound or waiting, a resolve), logged at its first use and at each change; its memory against
+  // the last upload's every 8 frames, STALE when it changed and the texture was not reloaded.
+  void ProbeMenuUse(Texture& t);
   void EvictOverBudget(uint64_t completed_fence);
   // Unlinks t from every structure that refers to it, frees its memory and its slot.
   void Created(Texture& t);
@@ -433,7 +450,8 @@ class TextureCache {
   void PreloadArea(uint64_t hash);
   // Frees HD versions no texture holds, least recently used first; returns the bytes freed.
   // Only those last used before retire `before` (a preload does not free what it has just made).
-  uint64_t FreeHd(uint64_t bytes, uint64_t before = ~0ull);
+  // Local change (02/12/2026): `keep_area` (HdFiles area index, -1 none): its HD versions kept.
+  uint64_t FreeHd(uint64_t bytes, uint64_t before = ~0ull, int32_t keep_area = -1);
   std::vector<uint64_t> preload_list_;
   size_t preload_next_ = 0;
   std::vector<uint64_t> preload_asked_;
@@ -456,6 +474,9 @@ class TextureCache {
   static constexpr uint64_t kPurgeUnusedMs = 3000;
   bool purge_armed_ = false, purge_race_ = false;
   uint64_t purge_start_ms_ = 0, purge_textures_ = 0, purge_texture_bytes_ = 0, purge_hd_bytes_ = 0;
+  // Local change (02/12/2026): the area whose HD preload runs during the purge (the next race's,
+  // kept by it), -1 none.
+  int32_t purge_keep_area_ = -1;
   // Local change (pgr4 project): HD versions freed together are destroyed on this thread: on the render
   // thread hundreds of them held a frame for 50 to 70 ms (06/11/2026).
   void ReleaseMain();
@@ -566,6 +587,20 @@ class TextureCache {
   std::vector<std::vector<Watch>> watch_buckets_{kWatchBucketCount};
   // Guest physical address of every subresource CopyResolved looks up -> the textures there.
   std::unordered_map<uint32_t, std::vector<Texture*>> resolve_targets_;
+  // Local change (02/12/2026): resolve destination -> g_resolve_order at the game's last lock
+  // for writing confirmed by a write fault (MarkWriteLock); MemoryNewer: the image's resolve is
+  // not after it. write_locks_: the locks not confirmed yet, by destination.
+  mutable std::mutex cpu_written_mutex_;
+  std::unordered_map<uint32_t, uint64_t> cpu_written_;
+  struct WriteLock {
+    uint32_t start = 0, end = 0;
+    uint64_t order = 0;
+  };
+  std::unordered_map<uint32_t, WriteLock> write_locks_;
+  std::atomic<size_t> write_lock_count_{0};
+  std::atomic<uint64_t> confirmed_{0};  // probe
+  bool MemoryNewer(const ResolvedImage& image) const;
+  mutable std::atomic<uint64_t> superseded_{0};  // images left for newer memory (probe)
   UploadPool upload_{32u << 20};  // untiled data, the copies' source
   // One per untile worker, or one for the inline untiles offline; sized before the workers start.
   std::vector<UploadList> upload_lists_;

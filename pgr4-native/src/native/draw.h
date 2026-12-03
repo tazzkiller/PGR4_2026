@@ -233,6 +233,15 @@ class DrawRenderer {
   void SetFlareLayer(bool on);
   ID3D12Resource* FlareLayerToRead(ID3D12GraphicsCommandList* list, uint64_t frame);
   void FlareLayerCounts(uint64_t& draws, uint64_t& drawn, uint64_t& skipped);
+  // Local change (02/12/2026): the crowd's photo flash draws since the last call, into the front
+  // target while a generation runs (in the flare layer) and elsewhere.
+  void FlashCounts(uint64_t& front, uint64_t& other);
+  // Local change (02/12/2026): the falling rain's and snow's draws since the last call, likewise,
+  // and those drawn again into the flare layer.
+  void RainCounts(uint64_t& front, uint64_t& other, uint64_t& drawn);
+  // Local change (02/12/2026): the flare and HUD layers' missed draws by reason since the last
+  // call.
+  std::string MaskMisses();
   // Local change (28/11/2026, pgr4_native_fg_hud_mask): the HUD's coverage for the frame
   // generation (R8G8B8A8, its alpha; the front buffer's target size and pixels). SetHudLayer before
   // each draw: the renderer's generation (counted up at each opaque composite into the front

@@ -881,6 +881,8 @@ REXCVAR_DECLARE(bool, pgr4_native_water_live);       // shader_replace.cpp
 REXCVAR_DECLARE(bool, pgr4_native_volumetric);       // volumetrics.cpp (its fog probe, below)
 REXCVAR_DECLARE(bool, pgr4_native_volumetric_effects);  // volumetrics.cpp: the launcher's choice
 REXCVAR_DECLARE(bool, pgr4_native_tune_flare_car_apart);  // shader_replace.cpp (the flare probe)
+REXCVAR_DECLARE(bool, pgr4_native_fg_flash_mask);  // renderer.cpp (the flare layer)
+REXCVAR_DECLARE(bool, pgr4_native_fg_rain_mask);   // renderer.cpp (the flare layer)
 // Local change (21/11/2026): the volumetric fog's copy of the game's fog, from the draws whose
 // shader's fog code was read (FogScaleConstant, below) only. Its exponent's scale is a literal of each
 // shader, wherever its compiler put it (c254.y in one, c255.y, c253.w... in others), and the others'
@@ -1970,6 +1972,7 @@ struct DrawRenderer::Impl {
     uint64_t touched = 0;  // the frame fence its textures were last marked used with
     uint32_t bound = 0;    // textures bound, in order: their cache entries and signs[] writes
     uint32_t textures = 0;
+    bool flash = false;  // the photo flash's texture bound (TextureBindContext::flash)
     // The shader's fetch constants in ShaderSlots::mask order (count x 6 dwords), then its
     // descriptor table (n), then one signs[] write per bound texture (slot | value << 8).
     uint32_t data[kMaxSlots * 6 + kMaxIndices + kMaxBound];
@@ -2623,6 +2626,9 @@ struct DrawRenderer::Impl {
     // Bit per fetch constant bound to a resolved image at a draw resolution scale above 1
     // (SystemConstants::textures_resolution_scaled). Local change (pgr4 project).
     uint32_t* resolution_scaled;
+    // Local change (02/12/2026, pgr4_native_fg_flash_mask): set when the shader is the crowd's
+    // photo flash one (12B60F7C8E0D1843) with the flash's texture (C391D9F65103F49E) bound.
+    bool* flash = nullptr;
   };
   // The shader's descriptor table into `indices`; returns its entry count.
   uint32_t BindTextures(const TextureBindContext& ctx, const DxbcShader& shader, uint32_t* indices);
@@ -2715,8 +2721,9 @@ struct DrawRenderer::Impl {
   // once (a few pipelines; the background queue holds tens of thousands after a new build).
   struct EncodePacket;
   void FlareLayerDraw(EncodePacket& pk, const PipelineKey& key, const DxbcShader::Translation& vs,
-                      const DxbcShader::Translation* ps, const RenderTarget* target,
-                      ID3D12GraphicsCommandList* list, uint64_t frame);
+                      const DxbcShader::Translation* ps, uint32_t gs_key,
+                      const RenderTarget* target, ID3D12GraphicsCommandList* list,
+                      uint64_t frame);
   bool flare_mark = false;            // the renderer's mark for the next draw (the front buffer's)
   uint64_t flare_frame = UINT64_MAX;  // the frame the layer holds
   ComPtr<ID3D12Resource> flare_layer, flare_layer_old[2];
@@ -2724,6 +2731,14 @@ struct DrawRenderer::Impl {
   D3D12_RESOURCE_STATES flare_state = D3D12_RESOURCE_STATE_RENDER_TARGET;
   uint32_t flare_width = 0, flare_height = 0;
   uint64_t flare_draws = 0, flare_drawn = 0, flare_skipped = 0;  // the probe's counts
+  // Local change (02/12/2026): the crowd's photo flash draws, into the front target while a
+  // generation runs (flare_mark) or elsewhere (the probe's counts).
+  uint64_t flash_front = 0, flash_other = 0;
+  // Local change (02/12/2026): the falling rain's and snow's draws (kRainShader), likewise.
+  uint64_t rain_front = 0, rain_other = 0, rain_drawn = 0;  // ... drawn again (the flare layer)
+  // Local change (02/12/2026): why the flare and HUD layers missed draws (the probe's): their
+  // target, motion vectors written, generic shaders, their pipeline compiling.
+  uint64_t flare_why[4] = {}, hud_why[4] = {};
   // Local change (28/11/2026, pgr4_native_fg_hud_mask): the HUD's coverage. The draws the renderer
   // marks (SetHudLayer: blended into the front buffer after the frame's last opaque composite, the
   // tone map) drawn again into a layer of the front buffer's target size (R8G8B8A8), their alpha
@@ -6620,6 +6635,21 @@ void DrawRenderer::Impl::LogDraw(const DrawState& s, const RegisterFile& regs, u
           std::fprintf(draw_log, " (%g,%g,%g,%g)", f[0], f[1], f[2], f[3]);
         }
       }
+      // Local change (04/12/2026), development: the menus' quads' whole 44-byte vertices (the
+      // position, then the words after it, each as a float and as its bits), up to 64 vertices
+      // whatever the batch's size: the texture coordinates the game wrote for each corner
+      // (the achievements' icons read twice their width in the photos' texture).
+      if (stride == 44 && index == 95 && membase) {
+        for (uint32_t v = 0; (v + 1) * stride <= (vf.size << 2) && v < 64; ++v) {
+          const uint8_t* p = membase + (vf.address << 2) + v * stride;
+          std::fprintf(draw_log, "\n    v%u", v);
+          for (uint32_t k = 0; k < stride / 4; ++k) {
+            const uint32_t w = __builtin_bswap32(*reinterpret_cast<const uint32_t*>(p + 4 * k));
+            std::fprintf(draw_log, " %g[%08X]", std::bit_cast<float>(w), w);
+          }
+        }
+        std::fprintf(draw_log, "\n   ");
+      }
     }
   auto float_hash = [&](const Shader* shader, uint32_t base) {
     uint64_t h = 0;
@@ -6652,13 +6682,20 @@ void DrawRenderer::Impl::LogDraw(const DrawState& s, const RegisterFile& regs, u
 
 void DrawRenderer::Impl::FlareLayerDraw(EncodePacket& pk, const PipelineKey& key,
                                         const DxbcShader::Translation& vs,
-                                        const DxbcShader::Translation* ps,
+                                        const DxbcShader::Translation* ps, uint32_t gs_key,
                                         const RenderTarget* target,
                                         ID3D12GraphicsCommandList* list, uint64_t frame) {
   ++flare_draws;
+  // Local change (02/12/2026, Tazz: « corrige le masque de la pluie »): a draw that writes motion
+  // vectors is drawn with its shaders' translations without them (`vs`, `ps`, `gs_key`: the
+  // caller's), its pipeline then without a motion target. Before, such draws were missed: 80 to
+  // 100 % of the flares and all the rain (02/12 14:37-14:40: « 20040 flare draws, 2300 drawn
+  // again », « rain [...] 0 drawn again MISSED », flares missed for motion).
   if (!target || !target->resource || target->samples != 1 || key.num_rts == 0 ||
-      !key.rt[0].mask || pk.motion || !pk.shaders_selected) {
+      !key.rt[0].mask || !pk.shaders_selected) {
     ++flare_skipped;
+    // Local change (02/12/2026): why (the probe's): target, generic shaders.
+    ++flare_why[!pk.shaders_selected ? 2 : 0];
     return;
   }
   const D3D12_RESOURCE_DESC td = target->resource->GetDesc();
@@ -6704,6 +6741,9 @@ void DrawRenderer::Impl::FlareLayerDraw(EncodePacket& pk, const PipelineKey& key
   }
   // The flare's pipeline with that target: its red added, no depth.
   PipelineKey c = key;
+  c.vs = &vs;
+  c.ps = ps;
+  c.gs_key = gs_key;
   c.num_rts = 1;
   c.rtv[0] = DXGI_FORMAT_R16_FLOAT;
   for (int i = 1; i < 4; ++i) c.rtv[i] = DXGI_FORMAT_UNKNOWN;
@@ -6726,6 +6766,7 @@ void DrawRenderer::Impl::FlareLayerDraw(EncodePacket& pk, const PipelineKey& key
       p->state.load(std::memory_order_acquire) == kReady ? p->pso.Get() : nullptr;
   if (!pso) {
     ++flare_skipped;
+    ++flare_why[3];  // its pipeline compiling
     return;
   }
   pk.flare_pso = pso;
@@ -6867,6 +6908,7 @@ void DrawRenderer::Impl::HudLayerDraw(EncodePacket& pk, const PipelineKey& key,
   ++hud_draws;
   if (!target || !target->resource || target->samples != 1) {
     ++hud_skipped;
+    ++hud_why[0];  // local change (02/12/2026): why, the probe's
     return;
   }
   const D3D12_RESOURCE_DESC td = target->resource->GetDesc();
@@ -6921,6 +6963,7 @@ void DrawRenderer::Impl::HudLayerDraw(EncodePacket& pk, const PipelineKey& key,
   }
   if (pk.motion || !pk.shaders_selected) {
     ++hud_skipped;
+    ++hud_why[pk.motion ? 1 : 2];  // local change (02/12/2026): why, the probe's
     return;
   }
   // The draw's pipeline with that target: its alpha as the source over, no depth.
@@ -6951,6 +6994,7 @@ void DrawRenderer::Impl::HudLayerDraw(EncodePacket& pk, const PipelineKey& key,
       p->state.load(std::memory_order_acquire) == kReady ? p->pso.Get() : nullptr;
   if (!pso) {  // compiling: this frame's layer misses the draw
     ++hud_skipped;
+    ++hud_why[3];
     return;
   }
   pk.hud_pso = pso;
@@ -7314,6 +7358,7 @@ uint32_t DrawRenderer::Impl::BindTextures(const TextureBindContext& ctx, const D
           if (stored[i] >> 16 & 1) *ctx.resolution_scaled |= 1u << (stored[i] & 31);
         }
         stats.textures += bm->textures;
+        if (bm->flash && ctx.flash) *ctx.flash = true;
         ++stats.bind_memo_hits;
         profile::Count(profile::kBindHit);
         return n;
@@ -7326,6 +7371,11 @@ uint32_t DrawRenderer::Impl::BindTextures(const TextureBindContext& ctx, const D
   ++stats.bind_memo_misses;
   std::fill(indices, indices + n, 0u);
   uint32_t bound = 0, textures = 0, missing = 0, stale = 0;
+  // Local change (02/12/2026): the crowd's photo flash (its shader also draws another effect, with
+  // the texture 8629551FF6E35AAF: told by the texture). Its content hash is made for the 128 x 128
+  // textures with or without an HD pack (TextureCache::ApplyHd).
+  const bool flash_shader = shader.ucode_data_hash() == 0x12B60F7C8E0D1843ull;
+  bool flash = false;
   for (const auto& tb : tex) {
     ++textures;
     TextureBinding b;
@@ -7352,12 +7402,15 @@ uint32_t DrawRenderer::Impl::BindTextures(const TextureBindContext& ctx, const D
     if (draw_log)
       std::fprintf(draw_log,
                    "  tf%u %08X fmt=%u %ux%ux%u dim=%u tiled=%u mips=%u%s%s mip_page=%08X "
-                   "packed=%u\n",
+                   "packed=%u swizzle=%03o\n",
                    tb.fetch_constant, b.key.base_page << 12, uint32_t(b.key.format), b.key.width,
                    b.key.height, b.key.depth_or_array_size, uint32_t(b.key.dimension),
                    uint32_t(b.key.tiled), b.key.mip_levels(), got ? "" : " missing",
                    got && b.aliased ? " alias" : "", b.key.mip_page << 12,
-                   uint32_t(b.key.packed_mips));  // development: the mips' address (18/11/2026)
+                   uint32_t(b.key.packed_mips),  // development: the mips' address (18/11/2026)
+                   // Development (04/12/2026): the fetch's swizzle, an octal digit a component
+                   // read w z y x (0-3 a channel, 4 zero, 5 one): the achievements' icons' alpha.
+                   (fetch[3] >> 1) & 0xFFFu);
     if (got) {
       profile::Scope srv_scope(profile::kTexSrv);
       stale += b.stale;
@@ -7380,6 +7433,7 @@ uint32_t DrawRenderer::Impl::BindTextures(const TextureBindContext& ctx, const D
         m.index = index;
       }
       signs[tb.fetch_constant] = b.swizzled_signs;
+      if (flash_shader && b.content == 0xC391D9F65103F49Eull) flash = true;
       const bool scaled = b.aliased && DrawResolutionScale() > 1;
       if (scaled) *ctx.resolution_scaled |= 1u << (tb.fetch_constant & 31);
       if (bm) {
@@ -7422,7 +7476,9 @@ uint32_t DrawRenderer::Impl::BindTextures(const TextureBindContext& ctx, const D
   stats.textures += textures;
   stats.textures_missing += missing;
   stats.textures_stale += stale;
+  if (flash && ctx.flash) *ctx.flash = true;
   if (bm && !missing && !stale) {
+    bm->flash = flash;
     bm->shader = &shader;
     bm->lod_bias = ctx.lod_bias;
     bm->epoch = epoch;
@@ -9236,6 +9292,7 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
   uint32_t desc_vs[64], desc_ps[64];
   uint8_t signs[32] = {};
   uint32_t resolution_scaled = 0;
+  bool flash_texture = false;  // local change (02/12/2026): the crowd's photo flash
   const TextureBindContext bind = {s,
                                    regs,
                                    list,
@@ -9247,7 +9304,8 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
                                                   : Upscaler::IsScene(sdr.rb_surface_info)
                                                       ? MsaaSoftenQuarters() << 4
                                                       : 0,
-                                   &resolution_scaled};
+                                   &resolution_scaled,
+                                   &flash_texture};
   const uint64_t downsample_passes = r.resolver().compute_passes();
   HangStep(1000 + 7);  // local change: the freeze probe's step
   const uint32_t n_desc_vs = BindTextures(bind, *vs, desc_vs);
@@ -10649,8 +10707,48 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
   pk.shaders_selected = vs == vs_selected && ps == ps_selected;
   pk.cover = nullptr;
   pk.flare_pso = nullptr;
-  if (flare_mark && ps_generic && ps_generic->ucode_data_hash() == 0xAB2BD72DF7FE8E7Aull)
-    FlareLayerDraw(pk, key, *vst, pst, targets.color[0], list, r.frame_index());
+  // Local change (02/12/2026, Tazz: « ajoute-les »): the crowd's photo flashes too, drawn by the
+  // game's second pass after the upscale into the same target as the flares: their red into the
+  // flare layer, the generated frame taking the frame's own pixels there (only a mask: no light
+  // of ours). Counted for the probe: drawn there, or only elsewhere (the scene before the upscale).
+  const bool flash_draw = flash_texture && ps_generic &&
+                          ps_generic->ucode_data_hash() == 0x12B60F7C8E0D1843ull;
+  if (flash_draw) ++(flare_mark ? flash_front : flash_other);
+  // Local change (02/12/2026, Tazz: « pluie et neige du coup ! », kept: « tu peux ajouter la pluie
+  // et la neige au masque »): the falling rain and snow (one shader, kRainShader, added ONE/ONE into
+  // the front target after the HUD-less copy: draw log draws_orage.txt 4204, blend=1:1/1/0,
+  // si=14000500) into the flare layer too: the copy has none, and the generation broke their
+  // streaks into white dots (fg_check, storm 02/12 12:11:41, frame 47403). Counted like the flashes.
+  const bool rain_draw = ps_generic && ps_generic->ucode_data_hash() == kRainShader;
+  if (rain_draw) ++(flare_mark ? rain_front : rain_other);
+  if (flare_mark && ps_generic &&
+      (ps_generic->ucode_data_hash() == 0xAB2BD72DF7FE8E7Aull ||
+       (flash_draw && REXCVAR_GET(pgr4_native_fg_flash_mask)) ||
+       (rain_draw && REXCVAR_GET(pgr4_native_fg_rain_mask)))) {
+    // Local change (02/12/2026): one that writes motion vectors with its translations without
+    // them (the draw's modifications less motion_vectors, shader_translate.h WithMotionVectors),
+    // so that the layer's pipeline has no motion target and the scene's motion is left alone.
+    const DxbcShader::Translation* layer_vs = vst;
+    const DxbcShader::Translation* layer_ps = pst;
+    uint32_t layer_gs = key.gs_key;
+    if (motion) {
+      DxbcShaderTranslator::Modification vm(mods.vertex), pm(mods.pixel);
+      vm.vertex.motion_vectors = 0;
+      pm.pixel.motion_vectors = 0;
+      layer_vs = Translated(*vs, vm.value);
+      layer_ps = ps ? Translated(*ps, pm.value) : nullptr;
+      layer_gs = GeometryShaderKeyFor(prim, vm.value, layer_ps ? pm.value : 0);
+    }
+    if (layer_vs && (!ps || layer_ps)) {
+      FlareLayerDraw(pk, key, *layer_vs, layer_ps, layer_gs, targets.color[0], list,
+                     r.frame_index());
+    } else {
+      ++flare_draws;
+      ++flare_skipped;
+      ++flare_why[1];  // no translation without motion vectors
+    }
+    if (rain_draw && pk.flare_pso) ++rain_drawn;
+  }
   pk.hud_pso = nullptr;
   if (hud_mark) HudLayerDraw(pk, key, *vst, pst, targets.color[0], list, r.frame_index());
   pk.mirror_pso = nullptr;
@@ -11529,6 +11627,36 @@ void DrawRenderer::FlareLayerCounts(uint64_t& draws, uint64_t& drawn, uint64_t& 
   draws = std::exchange(m.flare_draws, 0);
   drawn = std::exchange(m.flare_drawn, 0);
   skipped = std::exchange(m.flare_skipped, 0);
+}
+
+void DrawRenderer::FlashCounts(uint64_t& front, uint64_t& other) {
+  Impl& m = *impl_;
+  front = std::exchange(m.flash_front, 0);
+  other = std::exchange(m.flash_other, 0);
+}
+
+std::string DrawRenderer::MaskMisses() {
+  Impl& m = *impl_;
+  auto why = [](uint64_t (&w)[4]) {
+    std::string s = fmt::format("target {}, motion {}, generic shaders {}, pipeline compiling {}",
+                                w[0], w[1], w[2], w[3]);
+    std::fill(std::begin(w), std::end(w), 0);
+    return s;
+  };
+  // The flares' reason 1 is no translation without motion vectors (FlareLayerDraw draws the others
+  // with them, 02/12/2026); the HUD's, motion vectors written.
+  std::string flares = fmt::format("target {}, no translation without motion {}, generic shaders "
+                                   "{}, pipeline compiling {}",
+                                   m.flare_why[0], m.flare_why[1], m.flare_why[2], m.flare_why[3]);
+  std::fill(std::begin(m.flare_why), std::end(m.flare_why), 0);
+  return "flares missed: " + flares + "; HUD missed: " + why(m.hud_why);
+}
+
+void DrawRenderer::RainCounts(uint64_t& front, uint64_t& other, uint64_t& drawn) {
+  Impl& m = *impl_;
+  front = std::exchange(m.rain_front, 0);
+  other = std::exchange(m.rain_other, 0);
+  drawn = std::exchange(m.rain_drawn, 0);
 }
 
 void DrawRenderer::Impl::WriteCatalog() {

@@ -12869,6 +12869,82 @@ index 9822f3b..de5a355 100644
        e.set_handled(true);
        return true;
      }
+diff --git a/src/ui/overlay/achievement_toast.cpp b/src/ui/overlay/achievement_toast.cpp
+index 53b8c0b..7fd3e93 100644
+--- a/src/ui/overlay/achievement_toast.cpp
++++ b/src/ui/overlay/achievement_toast.cpp
+@@ -13,8 +13,11 @@
+ 
+ #include <algorithm>
+ 
++#include <rex/cvar.h>
+ #include <rex/ui/immediate_drawer.h>
+ 
++REXCVAR_DECLARE(bool, achievements_hide_gamerscore);  // achievements_overlay.cpp
++
+ namespace rex::ui {
+ 
+ AchievementToastDialog::AchievementToastDialog(ImGuiDrawer* drawer,
+@@ -88,8 +91,10 @@ void AchievementToastDialog::OnDraw(ImGuiIO& io) {
+     ImGui::TextUnformatted("Achievement Unlocked");
+     ImGui::PopStyleColor();
+     ImGui::TextUnformatted(toast.event.achievement.label.c_str());
+-    ImGui::SameLine();
+-    ImGui::TextDisabled(" (%dG)", static_cast<int>(toast.event.achievement.gamerscore));
++    if (!REXCVAR_GET(achievements_hide_gamerscore)) {
++      ImGui::SameLine();
++      ImGui::TextDisabled(" (%dG)", static_cast<int>(toast.event.achievement.gamerscore));
++    }
+     ImGui::EndGroup();
+   }
+   ImGui::End();
+diff --git a/src/ui/overlay/achievements_overlay.cpp b/src/ui/overlay/achievements_overlay.cpp
+index e886a88..13d9493 100644
+--- a/src/ui/overlay/achievements_overlay.cpp
++++ b/src/ui/overlay/achievements_overlay.cpp
+@@ -12,9 +12,16 @@
+ 
+ #include <imgui.h>
+ 
++#include <rex/cvar.h>
+ #include <rex/runtime.h>
+ #include <rex/ui/immediate_drawer.h>
+ 
++// PGR4 (Tazz, 04/12/2026): Xbox points mean nothing in the port, so neither the F7 overlay nor
++// the unlock toast (achievement_toast.cpp) shows them.
++REXCVAR_DEFINE_BOOL(achievements_hide_gamerscore, true, "UI/Achievements",
++                    "Hide the gamerscore (G) in the achievements overlay and the unlock toast "
++                    "(off: shown as on the console)");
++
+ namespace rex::ui {
+ 
+ AchievementsOverlayDialog::AchievementsOverlayDialog(ImGuiDrawer* imgui_drawer,
+@@ -62,8 +69,10 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
+     ImGui::PushStyleColor(ImGuiCol_Text, style.header_text);
+     ImGui::Text("%d / %d unlocked", unlocked_count, total_count);
+     ImGui::PopStyleColor();
+-    ImGui::SameLine();
+-    ImGui::TextColored(style.badge_gamerscore, "%dG / %dG", earned_gs, total_gs);
++    if (!REXCVAR_GET(achievements_hide_gamerscore)) {
++      ImGui::SameLine();
++      ImGui::TextColored(style.badge_gamerscore, "%dG / %dG", earned_gs, total_gs);
++    }
+ 
+     float frac = total_count > 0 ? static_cast<float>(unlocked_count) / total_count : 0.0f;
+     ImGui::PushStyleColor(ImGuiCol_PlotHistogram, style.progress_bar);
+@@ -110,8 +119,10 @@ void AchievementsOverlayDialog::OnDraw(ImGuiIO& io) {
+       const char* marker = is_unlocked ? "[*]" : "[ ]";
+       const ImVec4& title_color = is_unlocked ? style.unlocked_title : style.locked_title;
+       ImGui::TextColored(title_color, "%s", marker);
+-      ImGui::SameLine();
+-      ImGui::TextColored(style.badge_gamerscore, "%dG", static_cast<int>(a.gamerscore));
++      if (!REXCVAR_GET(achievements_hide_gamerscore)) {
++        ImGui::SameLine();
++        ImGui::TextColored(style.badge_gamerscore, "%dG", static_cast<int>(a.gamerscore));
++      }
+       ImGui::SameLine();
+       ImGui::TextColored(title_color, "%s", a.label.c_str());
+ 
 diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
 index 7360ed9..ad0b781 100644
 --- a/src/ui/presenter.cpp

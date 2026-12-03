@@ -62,8 +62,9 @@ target_include_directories(pgr4 SYSTEM PRIVATE
 # The Xenos plugin still runs fences and interrupts (and is the fallback, F9).
 rexglue_setup_target(pgr4 GPU_PLUGINS xenos)
 target_link_libraries(pgr4 PRIVATE d3d12 dxgi dxguid d3dcompiler cabinet)  # cabinet: the HD pack's Decompressor
-# The overlay's "Save" writes pgr4.toml beside the executable and here, so the POST_BUILD copy
-# below does not undo it (native/overlay.cpp).
+# The project's folder (its pgr4.toml's) and the build folder: only for the base pipelines the
+# development build's precompile writes back into the project (native/draw.cpp, with error codes).
+# Local change (03/12/2026, issue 40): no longer for pgr4.toml, kept beside the executable only.
 target_compile_definitions(pgr4 PRIVATE PGR4_SOURCE_TOML="${CMAKE_CURRENT_SOURCE_DIR}/pgr4.toml"
     PGR4_BUILD_DIR="${CMAKE_CURRENT_BINARY_DIR}")
 # Intel's XeGTAO (MIT, local addition 16/11/2026, native/scene_effects.cpp): the menu's second
@@ -106,16 +107,12 @@ add_custom_command(TARGET pgr4 POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_directory
         "${CMAKE_CURRENT_SOURCE_DIR}/shaders" "$<TARGET_FILE_DIR:pgr4>/shaders")
 
-# A fresh clone has no pgr4.toml (each install has its own, not versioned): made from the defaults.
-if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/pgr4.toml")
-    file(COPY_FILE "${CMAKE_CURRENT_SOURCE_DIR}/pgr4.default.toml"
-        "${CMAKE_CURRENT_SOURCE_DIR}/pgr4.toml")
-endif()
-
-# Runtime settings and AMD's signed FidelityFX DLLs, beside the executable.
+# The base pipelines and AMD's signed FidelityFX DLLs, beside the executable.
+# Local change (03/12/2026, issue 40): pgr4.toml no longer copied from the project: the one
+# beside the executable is the only one (written by the launcher from pgr4.default.toml when
+# missing, saved there by the game and the overlay).
 add_custom_command(TARGET pgr4 POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
-        "${CMAKE_CURRENT_SOURCE_DIR}/pgr4.toml"
         "${CMAKE_CURRENT_SOURCE_DIR}/pipelines_base.bin"
         "${PGR4_FIDELITYFX_SDK}/Kits/FidelityFX/signedbin/amd_fidelityfx_loader_dx12.dll"
         "${PGR4_FIDELITYFX_SDK}/Kits/FidelityFX/signedbin/amd_fidelityfx_upscaler_dx12.dll"
@@ -160,9 +157,9 @@ add_executable(pgr4_launcher WIN32 src/launcher/launcher.cpp res/pgr4.rc)
 set_target_properties(pgr4_launcher PROPERTIES OUTPUT_NAME "PGR4Launcher"
     MSVC_RUNTIME_LIBRARY "MultiThreaded")
 # pgr4.default.toml built in (#embed): written beside the executables when pgr4.toml is missing.
+# Local change (03/12/2026, issue 40): no development path any more (PGR4_SOURCE_TOML,
+# PGR4_BUILD_DIR): the launcher's pgr4.toml is the one beside it.
 target_compile_definitions(pgr4_launcher PRIVATE UNICODE _UNICODE
-    PGR4_SOURCE_TOML="${CMAKE_CURRENT_SOURCE_DIR}/pgr4.toml"
-    PGR4_BUILD_DIR="${CMAKE_CURRENT_BINARY_DIR}"
     PGR4_DEFAULT_TOML="${CMAKE_CURRENT_SOURCE_DIR}/pgr4.default.toml")
 target_compile_options(pgr4_launcher PRIVATE -Wno-c23-extensions)
 target_link_libraries(pgr4_launcher PRIVATE d2d1 d3d12 dwrite dxgi ole32 shell32 xinput iphlpapi

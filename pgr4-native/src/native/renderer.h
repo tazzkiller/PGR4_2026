@@ -71,6 +71,7 @@ struct ClearCall;
 struct DrawPrep;
 struct DrawState;
 struct ResolveParams;
+struct ReadBackStats;
 struct SwapCall;
 
 // Per-frame counters of the native path (also the frame CSV's columns).
@@ -129,6 +130,16 @@ class NativeRenderer {
   void OnClear(const uint8_t* base, const HookArgs& args);
   void OnResolve(const uint8_t* base, const HookArgs& args);
   void OnSwap(uint8_t* base, const HookArgs& args);
+  // Local change (02/12/2026, GitHub issue #41: the saved photos' JPEG black). The game's texture
+  // lock (sub_826C7D50, under LockRect and the other locks: r3 the texture, r4 the level, r6 the
+  // flags), where the console's CPU waits for the GPU before it reads or writes the texture's
+  // memory. For the photo's texture only (*0x82AB413C): its resolve, kept on the GPU, is written there first
+  // (Resolver::WriteReadBack), as the console's resolve writes it: the photo's JPEG
+  // (sub_827D8D50) encodes the picture taken. A lock for writing (no read-only flag) also makes
+  // that memory what the texture shows from then (TextureCache::MarkWriteLock, once its CPU writes there): the photo
+  // loaded over BlankPhoto's white. Any guest thread; the write-back in render thread mode only.
+  // pgr4_native_lock_writeback, read at each lock.
+  void BeforeTextureLock(const uint8_t* base, uint32_t texture, uint32_t level, uint32_t flags);
   // Occlusion queries (occlusion.h), primary mode: after QueryIssue returned, and at the entry
   // of GetData.
   void OnQueryIssue(const uint8_t* base, const HookArgs& args);
@@ -226,7 +237,15 @@ class NativeRenderer {
   // written into guest memory (Resolver::WriteReadBack). In render thread mode the guest thread
   // waits for it at the resolve.
   static bool WantsReadBack(const ResolveParams& p);
-  void ReadBackResolve(const ResolveParams& p);
+  ReadBackStats ReadBackResolve(const ResolveParams& p, bool full_rgb = false);
+  // Local change (02/12/2026): the photo at the render scale to screenshots (its own thread).
+  void SavePhotoPng(std::vector<uint8_t> rgb, uint32_t width, uint32_t height, uint64_t order,
+                    uint32_t scale, float src_x, float src_y);
+  // Local change (02/12/2026): every resolve the guest issues, numbered (g_resolve_order) and
+  // kept for BeforeTextureLock. Guest thread.
+  void NoteResolve(ResolveParams& p);
+  struct LockState;  // renderer.cpp
+  std::unique_ptr<LockState> locks_;
   void ExecuteSwap(const SwapCall& swap);
   struct QueryCall {
     uint32_t query;
@@ -288,7 +307,6 @@ class NativeRenderer {
   std::atomic<bool> upscaler_switch_requested_{false}, upscaler_debug_requested_{false};
   // Local change (pgr4 project): bind_screenshot (F1), handled at the next frame's begin.
   std::atomic<bool> screenshot_requested_{false};
-  uint32_t clean_shots_handled_ = 0;  // local change: the photo mode's screenshots taken
   void TakeScreenshot();
   bool upscaler_bound_ = false;  // primary mode
   // Local change: the in-game settings overlay (overlay.h, bind_overlay) and its request to make

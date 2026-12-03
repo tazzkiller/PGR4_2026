@@ -1057,17 +1057,12 @@ std::string Narrow(const std::wstring& w) {
   return s;
 }
 
-std::vector<fs::path> TomlPaths() {
-  std::vector<fs::path> paths = {g_dir / "pgr4.toml"};
-#ifdef PGR4_SOURCE_TOML
-  // The project's copy too: the build copies it beside the executables.
-  // Local change (31/10/2026): only from the build folder. A copy elsewhere (the desktop
-  // release) wrote its own folders into the project's, which the next build copied back.
-  if (std::error_code ec; fs::exists(PGR4_SOURCE_TOML) && fs::equivalent(g_dir, PGR4_BUILD_DIR, ec))
-    paths.push_back(PGR4_SOURCE_TOML);
-#endif
-  return paths;
-}
+// Local change (03/12/2026, issue 40, Tazz: « le toml est tjs à côté de l'exe »): pgr4.toml beside
+// the executables only. The project's copy (PGR4_SOURCE_TOML, a path of the development machine
+// built into every executable) was also tested, without an error code: on a player's PC whose D:
+// answered with an error (a drive not ready...) std::filesystem::exists threw and the launcher
+// stopped right after writing pgr4.toml (0xc0000409).
+std::vector<fs::path> TomlPaths() { return {g_dir / "pgr4.toml"}; }
 
 std::string ReadSetting(const std::string& key) {
   std::ifstream in(g_dir / "pgr4.toml");

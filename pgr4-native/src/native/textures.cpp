@@ -32,6 +32,21 @@ REXCVAR_DEFINE_BOOL(pgr4_native_texture_purge_at_load, true, "PGR4 native",
                     "A race or replay left (a loading screen or the menus): the textures and HD "
                     "versions unused for 3 s freed until the next race, as the game unloads its "
                     "track (the cars' common HD textures kept)");
+// Local change (02/12/2026, Tazz: « ok fais-le », « ok corrige »; GitHub issue #38's logs): the
+// purge ran on through the next race's loading, where the HD preload of its area starts (1.5 to
+// 2.5 s after the race left), and every 30 frames freed every HD version no texture held yet: that
+// preload, made again during the race (run3.log: 347 freed 0.4 s before the start, 629 made
+// after). The game itself frees the old track only at the next race's load (sub_824C8860
+// resetting its pools, sub_822B5780) and loads the new one into them. Now the purge keeps every HD
+// version of one area (purge_keep_area_): from its start the race left's (or a preload already
+// under way: Las Vegas lost on 02/12 10:43 its versions made before the purge, 299 in video memory
+// then 100), then the area whose preload starts next (another city, or the menus'). The same city
+// again (another route: the player's run2.log, Shanghai three times, 236 then 132 of 773 left)
+// keeps all of it; another area frees the race left's from its preload on. That area's preload is
+// not started again by the purge. Read at each purge pass.
+REXCVAR_DEFINE_BOOL(pgr4_native_texture_purge_keep_next_area, true, "PGR4 native",
+                    "While a race left is purged, the HD versions of the area being preloaded (the "
+                    "next race's) are kept (off: every HD version no texture holds is freed)");
 REXCVAR_DEFINE_STRING(pgr4_native_texture_trace, "", "PGR4 native",
                       "Log every TextureCache::Get of the texture at this guest physical address "
                       "(hex): dirty upload, resolved image seq, copy");
@@ -85,6 +100,24 @@ REXCVAR_DEFINE_BOOL(pgr4_native_test_no_unaligned_bc, false, "PGR4 native",
 REXCVAR_DEFINE_BOOL(pgr4_native_scaled_cube, true, "PGR4 native",
                     "Cube maps the game renders (the cars' surroundings) bound at the draw "
                     "resolution scale, not shrunk to the game's size (local change)");
+
+// Local change (02/12/2026, GitHub issue #41): after the game locks a texture for writing, its
+// memory shown, once its CPU writes there, rather than an older resolve (MarkWriteLock). Read at each
+// lookup.
+REXCVAR_DEFINE_BOOL(pgr4_native_cpu_write_wins, true, "PGR4 native",
+                    "After the game locks a texture to write it (a photo loaded over the white of "
+                    "its clear), the texture shows that memory, not the older resolve there");
+// Local change (02/12/2026, Tazz: the photo viewer's first photo white until another is chosen):
+// the confirming write fault needs the locked range watched, which it was not when the texture
+// had never been uploaded (no watch armed yet) or the lock's write-back had just faulted the watch
+// away. Read at each write lock.
+REXCVAR_DEFINE_BOOL(pgr4_native_lock_watch, true, "PGR4 native",
+                    "A texture locked for writing has its memory watched from the lock, so the "
+                    "game's first write there is seen (the photo viewer's first photo shown, not "
+                    "white)");
+#ifndef PGR4_TEXTURES_OFFLINE
+extern std::atomic<bool> g_pgr4_dev;  // draw.cpp: development (the capture dir set), never in the release
+#endif
 
 
 REXCVAR_DECLARE(bool, pgr4_native_dred);
@@ -148,6 +181,13 @@ struct TextureCache::Texture {
   // Local change (pgr4 project): a small uncompressed texture's base level as uploaded, checked
   // against guest memory once a frame (TextureCache::GuardMissed).
   uint64_t guard_hash = 0, guard_frame = ~0ull;
+  // Development probe (02/12/2026, the replay menu's city logos white then right once the menu is
+  // moved in): the menus' textures, their base level's hash at the last upload and what they
+  // showed when last seen (ProbeMenuUse).
+  uint64_t probe_upload_hash = 0, probe_upload_frame = 0, probe_stale_hash = 0;
+  uint32_t probe_state = ~0u;
+  bool probe_seen = false;
+  uint16_t probe_lines = 0;
   uint32_t slot = 0;
   uint64_t placed = kCommitted, bytes = 0;  // CreateTextureResource's placement and size
   uint64_t used_fence = 0, used_ms = 0;     // the last frame that bound it (MarkUsed)
@@ -942,7 +982,25 @@ void TextureCache::ArmWatches(const TextureKey& key, uint32_t base_bytes, uint32
 
 std::pair<uint32_t, uint32_t> TextureCache::InvalidationThunk(void* context, uint32_t start,
                                                               uint32_t length, bool exact) {
-  return static_cast<TextureCache*>(context)->Invalidate(start, length, exact);
+  auto& cache = *static_cast<TextureCache*>(context);
+  // Local change (02/12/2026, GitHub issue #41): the game's CPU wrote into a resolve
+  // destination it had locked for writing (MarkWriteLock): its memory is newer from that lock.
+  if (cache.write_lock_count_.load(std::memory_order_acquire)) {
+    std::lock_guard<std::mutex> lock(cache.cpu_written_mutex_);
+    const uint64_t end = uint64_t(start) + length;
+    for (auto it = cache.write_locks_.begin(); it != cache.write_locks_.end();) {
+      if (it->second.start < end && start < it->second.end) {
+        uint64_t& o = cache.cpu_written_[it->first];
+        o = std::max(o, it->second.order);
+        cache.confirmed_.fetch_add(1, std::memory_order_relaxed);
+        it = cache.write_locks_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    cache.write_lock_count_.store(cache.write_locks_.size(), std::memory_order_release);
+  }
+  return cache.Invalidate(start, length, exact);
 }
 
 std::pair<uint32_t, uint32_t> TextureCache::Invalidate(uint32_t start, uint32_t length,
@@ -1003,6 +1061,35 @@ void TextureCache::OnResolved(uint32_t guest_physical) {
   if (it == resolve_targets_.end()) return;
   for (Texture* t : it->second) t->resolve_pending = true;
   change_epoch_.fetch_add(1, std::memory_order_acq_rel);
+}
+
+void TextureCache::MarkWriteLock(uint32_t dest_base, uint32_t extent_bytes, uint64_t order) {
+  if (!extent_bytes) return;
+  {
+    std::lock_guard<std::mutex> lock(cpu_written_mutex_);
+    write_locks_[dest_base] = {dest_base, dest_base + extent_bytes, order};
+    write_lock_count_.store(write_locks_.size(), std::memory_order_release);
+  }
+#ifndef PGR4_TEXTURES_OFFLINE
+  // The range watched now (as ArmWatches does for an upload), after the lock's write-back: the
+  // game's next write there faults and confirms the lock (InvalidationThunk).
+  if (memory_ && REXCVAR_GET(pgr4_native_lock_watch)) {
+    memory_->EnablePhysicalMemoryAccessCallbacks(dest_base, extent_bytes, true, false);
+    if (g_pgr4_dev.load(std::memory_order_relaxed))
+      PGR4_LOG_FIRST(64, INFO,
+                     "PGR4 native lock watch: {:08X} + {} bytes watched from the write lock "
+                     "(order {}); the game's write there confirms it",
+                     dest_base, extent_bytes, order);
+  }
+#endif
+}
+
+bool TextureCache::MemoryNewer(const ResolvedImage& image) const {
+  if (!REXCVAR_GET(pgr4_native_cpu_write_wins)) return false;
+  std::lock_guard<std::mutex> lock(cpu_written_mutex_);
+  auto it = cpu_written_.find(image.guest_base);
+  // The lock came after the resolve that made the image (a later resolve has a higher order).
+  return it != cpu_written_.end() && image.order <= it->second;
 }
 
 // Local change (pgr4 project): the small uncompressed textures the game's CPU writes (the cars'
@@ -1143,6 +1230,10 @@ void TextureCache::MarkUsed(Texture& t, uint64_t frame_fence) {
   if (t.used_fence == frame_fence) return;
   t.used_fence = frame_fence;
   t.used_ms = now_ms_;
+#ifndef PGR4_TEXTURES_OFFLINE
+  if (!g_pgr4_race_screen && g_pgr4_dev.load(std::memory_order_relaxed)) [[unlikely]]
+    ProbeMenuUse(t);
+#endif
   if (lru_last_ == &t) return;
   if (t.lru_prev || lru_first_ == &t) {
     (t.lru_prev ? t.lru_prev->lru_next : lru_first_) = t.lru_next;
@@ -1152,6 +1243,77 @@ void TextureCache::MarkUsed(Texture& t, uint64_t frame_fence) {
   t.lru_next = nullptr;
   (lru_last_ ? lru_last_->lru_next : lru_first_) = &t;
   lru_last_ = &t;
+}
+
+void TextureCache::ProbeMenuUse(Texture& t) {
+#ifndef PGR4_TEXTURES_OFFLINE
+  // Render thread. At most 20000 lines a session and 12 a texture: the 4000 of the first test went
+  // in a minute, on textures uploaded at every frame, before the race loading screens.
+  static uint32_t lines = 0;
+  if (lines >= 20000 || t.probe_lines >= 12 || t.failed || !t.key.base_page) return;
+  const uint32_t address = t.key.base_page << 12;
+  // What the draws read: 0 its memory upload, 1 its HD version, 2 a resolved image (or a cube).
+  const uint32_t source = !t.alias ? 0u : BoundToHd(t) ? 1u : 2u;
+  const uint32_t state = source | (t.hd_pending ? 4u : 0u) | (t.hd_current ? 8u : 0u) |
+                         (t.dirty.load(std::memory_order_acquire) ? 16u : 0u) |
+                         (std::min(t.uploads, 0xFFFFu) << 8);
+  // The base level's first 64 KB: mean byte, share of 0x00 and 0xFF bytes (white or empty data).
+  auto stats = [&] {
+    const uint8_t* m = membase_ + address;
+    const uint32_t n = std::min<uint32_t>(t.base_bytes, 64u << 10);
+    uint64_t sum = 0;
+    uint32_t zero = 0, full = 0;
+    for (uint32_t i = 0; i < n; ++i) {
+      sum += m[i];
+      zero += m[i] == 0;
+      full += m[i] == 0xFF;
+    }
+    const double d = std::max<double>(n, 1);
+    return fmt::format("memory mean {:.1f}, {:.0f}% 00, {:.0f}% FF", sum / d, zero * 100.0 / d,
+                       full * 100.0 / d);
+  };
+  static const char* const kSource[] = {"memory", "HD", "resolve"};
+  if (!t.probe_seen || state != t.probe_state) {
+    std::string others;
+    if (!t.probe_seen) {
+      // Other textures over the same memory (another size or format of it).
+      if (auto it = resolve_targets_.find(address); it != resolve_targets_.end())
+        for (const Texture* o : it->second)
+          if (o != &t)
+            others += fmt::format(" {}x{} fmt{}{}", o->key.width, o->key.height,
+                                  uint32_t(o->key.format), o->used_fence == t.used_fence ? " (drawn)" : "");
+    }
+    ++lines;
+    ++t.probe_lines;
+    REXLOG_INFO("PGR4 menu texture {}: {:08X} {}x{} fmt{} HD {:016X}: {} (uploads {}, HD {}{}, "
+                "{}), {} frames since the upload; {}{}{}",
+                t.probe_seen ? "change" : "first drawn", address, t.key.width, t.key.height,
+                uint32_t(t.key.format), t.hd_hash, kSource[source], t.uploads,
+                t.hd_current ? "made" : "none", t.hd_pending ? ", waiting" : "",
+                t.dirty.load(std::memory_order_acquire) ? "dirty" : "clean",
+                retire_count_ - t.probe_upload_frame, stats(),
+                others.empty() ? "" : "; same memory:", others);
+    t.probe_seen = true;
+    t.probe_state = state;
+  }
+  // Every 8 frames (staggered): the memory against the last upload's. Not for resolve
+  // destinations, whose memory the renderer does not write.
+  if (((retire_count_ + t.slot) & 7) || !t.uploads || !t.probe_upload_hash ||
+      t.dirty.load(std::memory_order_acquire) || source == 2 ||
+      !(t.resolved_seq.empty() || t.resolved_seq[0] == 0) || t.base_bytes > (8u << 20))
+    return;
+  const uint64_t h = XXH3_64bits(membase_ + address, t.base_bytes);
+  if (h == t.probe_upload_hash || h == t.probe_stale_hash) return;
+  t.probe_stale_hash = h;
+  ++lines;
+  ++t.probe_lines;
+  REXLOG_WARN("PGR4 menu texture STALE: {:08X} {}x{} fmt{} shows {} of the upload {} frames ago "
+              "(uploads {}), its memory changed since and the cache did not see it; {}",
+              address, t.key.width, t.key.height, uint32_t(t.key.format), kSource[source],
+              retire_count_ - t.probe_upload_frame, t.uploads, stats());
+#else
+  (void)t;
+#endif
 }
 
 void TextureCache::WatchRange(Texture& t, uint32_t start, uint32_t length) {
@@ -1521,6 +1683,14 @@ bool TextureCache::Upload(Texture& t, ID3D12GraphicsCommandList* list, uint64_t 
   UploadPool::Alloc a;
   if (!upload_.Allocate(size, D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT, frame_fence, &a))
     return false;
+#ifndef PGR4_TEXTURES_OFFLINE
+  // Development probe (ProbeMenuUse): the base level as this upload reads it, on menu screens.
+  if (!g_pgr4_race_screen && g_pgr4_dev.load(std::memory_order_relaxed) && key.base_page &&
+      t.base_bytes && t.base_bytes <= (8u << 20)) [[unlikely]] {
+    t.probe_upload_hash = XXH3_64bits(membase_ + (key.base_page << 12), t.base_bytes);
+    t.probe_upload_frame = retire_count_;
+  }
+#endif
 
   // ClearDirty's order, with the watches armed by the untile job just before it reads: their
   // protection changes (about 20 µs each under Wine) run off the render thread.
@@ -1593,6 +1763,27 @@ bool TextureCache::Upload(Texture& t, ID3D12GraphicsCommandList* list, uint64_t 
 }
 
 ID3D12Resource* TextureCache::ResolvedSource(const Texture& t, const ResolvedImage& image) const {
+  // Local change (02/12/2026, GitHub issue #41): the game locked this memory for writing after
+  // the resolve (a photo decoded over the white of BlankPhoto's clear): the memory copy is shown.
+  if (MemoryNewer(image)) {
+    superseded_.fetch_add(1, std::memory_order_relaxed);
+#ifndef PGR4_TEXTURES_OFFLINE
+    if (g_pgr4_dev.load(std::memory_order_relaxed)) {
+      // Development probe: the memory's first 4 KB, mean per byte of each 32-bit word.
+      uint64_t sum[4] = {};
+      const uint8_t* m = membase_ + image.guest_base;
+      for (uint32_t i = 0; i < 4096; ++i) sum[i & 3] += m[i];
+      PGR4_LOG_FIRST(64, INFO,
+                     "PGR4 native textures: resolve {}x{} at {:08X} (order {}) older than the "
+                     "game's lock for writing: memory shown for the {}x{} fmt{} texture (memory's "
+                     "first 4 KB, mean per byte {:.1f} {:.1f} {:.1f} {:.1f})",
+                     image.width, image.height, image.guest_base, image.order, t.key.width,
+                     t.key.height, uint32_t(t.key.format), sum[0] / 1024.0, sum[1] / 1024.0,
+                     sum[2] / 1024.0, sum[3] / 1024.0);
+    }
+#endif
+    return nullptr;
+  }
   // Local change (pgr4 project): a much larger image at the same address is not this texture's: the game
   // reused the memory. The number plate drawn on the GPU (256x256 at 0FDCA000) went into the 8x6 grid a car's
   // vertex shaders read for its dents, and that car stayed crumpled from the race's start (06/11/2026).
@@ -2608,8 +2799,19 @@ void TextureCache::PreloadArea(uint64_t hash) {
     // Once for an area, until another one comes: tried again while textures were missing, in a tight
     // video memory it freed what it had made and made it again, for the whole race (some 900 textures
     // every 20 s). What is still missing comes when a draw binds it (TakeHd).
+    // Local change (02/12/2026): the area the purge keeps (the preload under way, or the race left's
+    // again): not preloaded again.
     if (area == preload_last_area_) continue;
+    if (area == purge_keep_area_) {
+      preload_last_area_ = area;
+      continue;
+    }
     preload_last_area_ = area;
+    if (purge_armed_) {
+      purge_keep_area_ = area;
+      REXLOG_INFO("PGR4 native textures: the purge keeps {}'s HD versions (the next race's)",
+                  hd.area_names[area]);
+    }
     at->second = retire_count_;
     if (!preload_start_ns_) preload_start_retire_ = retire_count_;
     size_t n = 0;
@@ -2700,14 +2902,24 @@ void TextureCache::PollVideoMemory() {
   video_usage_ = info.CurrentUsage;
 }
 
-uint64_t TextureCache::FreeHd(uint64_t bytes, uint64_t before) {
+uint64_t TextureCache::FreeHd(uint64_t bytes, uint64_t before, int32_t keep_area) {
   // The HD versions no texture holds (the cache's reference the only one), unused for 3 Retires
   // or more (no frame in flight binds them), least recently used first, until `bytes` are freed.
   std::vector<std::pair<uint64_t, uint64_t>> free;  // (used, hash)
   HdFiles& hd = Hd();
   std::unique_lock<std::mutex> lock(hd.mutex);  // HdFiles::always
+  uint32_t area_kept = 0;  // local change (02/12/2026): kept for `keep_area`
   for (const auto& [hash, c] : hd_cache_) {
     if (hd.always_set.count(hash)) continue;  // the '*' groups': kept
+    // Local change (02/12/2026): the area kept (the purge's, the next race's preload).
+    if (keep_area >= 0) {
+      const auto a = hd.texture_areas.find(hash);
+      if (a != hd.texture_areas.end() &&
+          std::find(a->second.begin(), a->second.end(), uint16_t(keep_area)) != a->second.end()) {
+        ++area_kept;
+        continue;
+      }
+    }
     c.resource->AddRef();
     if (c.resource->Release() == 1 && retire_count_ - c.used > 3 && c.used < before)
       free.push_back({c.used, hash});
@@ -2740,10 +2952,10 @@ uint64_t TextureCache::FreeHd(uint64_t bytes, uint64_t before) {
   }
   if (n)
     PGR4_LOG_FIRST(16, INFO,
-                   "PGR4 native textures: {} unused HD versions freed ({} MB), {} kept ({} MB); "
-                   "video memory {} of {} MB",
-                   n, freed >> 20, hd_cache_.size(), hd_cache_bytes_ >> 20, video_usage_ >> 20,
-                   video_budget_ >> 20);
+                   "PGR4 native textures: {} unused HD versions freed ({} MB), {} kept ({} MB, {} "
+                   "of them the next race's area); video memory {} of {} MB",
+                   n, freed >> 20, hd_cache_.size(), hd_cache_bytes_ >> 20, area_kept,
+                   video_usage_ >> 20, video_budget_ >> 20);
   return freed;
 }
 
@@ -2757,6 +2969,7 @@ void TextureCache::UpdatePurge() {
   const bool on = REXCVAR_GET(pgr4_native_texture_purge_at_load);
   if (purge_armed_ && (race || !on)) {
     purge_armed_ = false;
+    purge_keep_area_ = -1;
     REXLOG_INFO("PGR4 native textures: race left, after {:.1f} s: {} textures freed ({} MB), HD "
                 "versions {} MB; now textures {} MB, HD versions {} MB, video memory {} of {} MB",
                 double(now_ms_ - purge_start_ms_) / 1000.0, purge_textures_,
@@ -2765,6 +2978,18 @@ void TextureCache::UpdatePurge() {
   } else if (on && purge_race_ && !race && !purge_armed_) {
     purge_armed_ = true;
     purge_start_ms_ = now_ms_;
+    // The last area preloaded: the race left's, or the next one's when its preload is already
+    // under way (started as the race was left). Kept until another area's preload starts.
+    purge_keep_area_ = preload_last_area_;
+    if (purge_keep_area_ >= 0) {
+      HdFiles& hd = Hd();
+      std::lock_guard<std::mutex> lock(hd.mutex);
+      if (size_t(purge_keep_area_) < hd.area_names.size())
+        REXLOG_INFO("PGR4 native textures: the purge keeps {}'s HD versions ({})",
+                    hd.area_names[purge_keep_area_],
+                    preload_list_.empty() ? "the race left's, until another area's preload"
+                                          : "its preload under way");
+    }
     purge_textures_ = purge_texture_bytes_ = purge_hd_bytes_ = 0;
     preload_last_area_ = -1;  // the area's HD versions preloaded again at its next race
     REXLOG_INFO("PGR4 native textures: race left: the textures and HD versions unused for {} s "
@@ -2799,7 +3024,10 @@ void TextureCache::Retire(uint64_t completed_fence) {
     PollVideoMemory();
     TrimHdCache();
     // A race left: every HD version no texture holds any more (the cars' common ones kept).
-    if (purge_armed_) purge_hd_bytes_ += FreeHd(~0ull);
+    if (purge_armed_)
+      purge_hd_bytes_ += FreeHd(
+          ~0ull, ~0ull,
+          REXCVAR_GET(pgr4_native_texture_purge_keep_next_area) ? purge_keep_area_ : -1);
   }
   EvictOverBudget(completed_fence);
   hd_frame_bytes_.store(0, std::memory_order_relaxed);

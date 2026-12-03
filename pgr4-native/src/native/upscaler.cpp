@@ -1262,6 +1262,11 @@ RenderTarget* Upscaler::Upscale(ID3D12GraphicsCommandList* list, RenderTargets& 
   // Local change (pgr4 project): no frame generation while the game plays a video (Bink, its
   // frames are not the scene's); the frame is presented alone.
   if (frame_generation_ && rex::system::XFile::OpenMovies() == 0) {
+    // Local change (02/12/2026, pgr4_native_frame_generation_camera): the camera's pose as DLSS-G
+    // gets it (UpdateCamera, at the start of Upscale).
+    const float pose[12] = {camera_pos_[0],   camera_pos_[1],   camera_pos_[2],   camera_up_[0],
+                            camera_up_[1],    camera_up_[2],    camera_right_[0], camera_right_[1],
+                            camera_right_[2], camera_fwd_[0],   camera_fwd_[1],   camera_fwd_[2]};
     // Local change (pgr4 project): a render size above the screen's (a draw resolution scale
     // past it) reduced to one within it first, which the frame generation is made for.
     const uint32_t dw = frame_generation_->display_width(),
@@ -1279,10 +1284,11 @@ RenderTarget* Upscaler::Upscale(ID3D12GraphicsCommandList* list, RenderTargets& 
           frame_, list, fd, fm, {fw, fh},
           {d.jitterOffset.x * float(fw) / float(render_width_),
            d.jitterOffset.y * float(fh) / float(render_height_)},
-          {float(fw), float(fh)}, *camera_, frame_ms_, reset_);
+          {float(fw), float(fh)}, *camera_, frame_ms_, reset_, pose);
     } else {
       frame_generation_->Prepare(frame_, list, d.depth, d.motionVectors, d.renderSize,
-                                 d.jitterOffset, d.motionVectorScale, *camera_, frame_ms_, reset_);
+                                 d.jitterOffset, d.motionVectorScale, *camera_, frame_ms_, reset_,
+                                 pose);
     }
   }
   }  // FSR

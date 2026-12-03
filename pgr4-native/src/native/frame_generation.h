@@ -64,7 +64,9 @@ class FrameGeneration {
   void Prepare(uint64_t frame, ID3D12GraphicsCommandList* list, const FfxApiResource& depth,
                const FfxApiResource& motion, FfxApiDimensions2D render_size,
                FfxApiFloatCoords2D jitter, FfxApiFloatCoords2D motion_scale,
-               const FfxCamera& camera, float frame_ms, bool reset);
+               const FfxCamera& camera, float frame_ms, bool reset,
+               const float* pose = nullptr);  // local change (02/12/2026): the camera's position,
+                                              // up, right and forward (world, 12 floats)
   // Local change (pgr4 project): the back buffers' size, the generation's display size.
   uint32_t display_width() const { return device_.width(); }
   uint32_t display_height() const { return device_.height(); }

@@ -39,7 +39,8 @@ class LightMaskPass {
              const int32_t rect[4], float threshold, ID3D12Resource* flares,
              const float to_flares[2], const int32_t flare_origin[2], float flare_threshold,
              bool use_sun, ID3D12Resource* hud = nullptr, float hud_threshold = 0.0f,
-             ID3D12Resource* mirrors = nullptr, uint32_t mirrors_w = 0, uint32_t mirrors_h = 0);
+             ID3D12Resource* mirrors = nullptr, uint32_t mirrors_w = 0, uint32_t mirrors_h = 0,
+             float match = 0.0f);  // local change (02/12/2026): pgr4_native_fg_match_mask
   // Local change (28/11/2026, pgr4_native_fg_mirror_mask): `mirrors` (or null), the wing mirrors
   // still visible at the end of the scene (MirrorMask, mirrors_w x mirrors_h, the scene's render
   // pixels mapped onto `rect` as the mask).
@@ -64,6 +65,9 @@ class LightMaskPass {
   D3D12Device& device_;
   Microsoft::WRL::ComPtr<ID3D12RootSignature> signature_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_;
+  // Local change (02/12/2026): the HUD-less image readable through its UAV (typed loads of
+  // R8G8B8A8_UNORM / R10G10B10A2_UNORM), for `match`; without, `match` is not used (logged).
+  bool typed_load_ = false;
   Microsoft::WRL::ComPtr<ID3D12DescriptorHeap> heap_;
   uint32_t stride_ = 0;
   static constexpr uint32_t kViews = 6;  // image, mask, flares, HUD, mirrors, the HUD-less image

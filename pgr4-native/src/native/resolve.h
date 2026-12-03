@@ -38,6 +38,7 @@
 
 #include <rex/graphics/xenos.h>
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -69,7 +70,20 @@ struct ResolvedImage {
   // size and state as `texture`; nullptr otherwise.
   ID3D12Resource* linear = nullptr;
   uint64_t seq = 0;  // increases with every write (global resolve counter)
+  // Local change (02/12/2026, GitHub issue #41): the guest order of the resolve that last wrote
+  // the image (ResolveParams::order), set when the guest queued it. The game's lock for writing
+  // after it, its CPU then writing there (TextureCache::MarkWriteLock), makes the memory newer.
+  uint64_t order = 0;
+  // Local change (02/12/2026, the photo's PNG): host pixels of the source target per guest pixel
+  // at the last write (RenderScale::factor): below `scale` when the upscaler's scene drew it at
+  // its input size, the image then filled from fewer pixels.
+  float src_factor[2] = {1.0f, 1.0f};
 };
+
+// Local change (02/12/2026, GitHub issue #41): resolves numbered in the guest's order, on the
+// guest thread that issues them (NativeRenderer::NoteResolve): the game's texture locks are
+// ordered against them (NativeRenderer::BeforeTextureLock).
+inline std::atomic<uint64_t> g_resolve_order{0};
 
 // One decoded Resolve call.
 struct ResolveParams {
@@ -102,6 +116,22 @@ struct ResolveParams {
   // Local change (pgr4 project): the copied texels are also written back into guest memory, for
   // the game's CPU to read them (NativeRenderer::ReadBackResolve).
   bool readback = false;
+  // Local change (02/12/2026): the guest order of this resolve (g_resolve_order).
+  uint64_t order = 0;
+};
+
+// What Resolver::WriteReadBack wrote (local change, 02/12/2026: the lock write-back's probe): the
+// texels, their bytes summed per byte of the stored value, and how many were all zero or all ones.
+struct ReadBackStats {
+  uint32_t written = 0, width = 0, height = 0;
+  uint64_t sum[4] = {};
+  uint32_t zero = 0, full = 0;
+  // Local change (02/12/2026, the photo's PNG): with WriteReadBack's full_rgb, the whole image at
+  // its scale as 8-bit RGB (the render target's red, green, blue), k_8_8_8_8 only; empty otherwise.
+  std::vector<uint8_t> rgb;
+  uint32_t rgb_width = 0, rgb_height = 0;
+  float rgb_src_factor[2] = {0.0f, 0.0f};  // the image's ResolvedImage::src_factor
+  uint32_t rgb_scale = 0;                   // and its scale
 };
 
 // Decodes a Resolve hook call (`args` = r3..r10, f1, sp at entry; guest memory at `base`), after
@@ -184,7 +214,7 @@ class Resolver {
   // block) into guest memory in the destination's layout: tiled, endian, the format's bit order.
   // k_5_6_5 and k_6_5_5 only.
   bool RecordReadBack(ID3D12GraphicsCommandList* list, const ResolveParams& p);
-  void WriteReadBack(const ResolveParams& p);
+  ReadBackStats WriteReadBack(const ResolveParams& p, bool full_rgb = false);
 
   // Clears host targets of the formats PGR4 resolves from (8888, 7e3, 16F, 32F, D24FS8/D24S8;
   // 1x/2x/4x) to known values, resolves them into the destination formats PGR4 uses on its own

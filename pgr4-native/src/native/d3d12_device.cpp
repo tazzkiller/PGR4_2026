@@ -13,6 +13,10 @@
 
 #include <simde/x86/sse.h>
 
+#include <psapi.h>  // local change (02/12/2026): EnumProcessModulesEx
+#include <cwctype>
+#pragma comment(lib, "version.lib")
+
 #include <algorithm>
 #include <string>
 #include <cstdio>
@@ -114,32 +118,107 @@ pD3DCompile D3DCompiler() {
 }
 
 namespace {
+// Local change (02/12/2026, GitHub issue #38: a player's dred.txt held the reason alone, and not
+// why the rest was missing). Every call's result is written, with DRED 1.2's outputs when the
+// runtime has them: the device state, each command list's progress (all of them, by name), the
+// operations around the last one done of an unfinished list with their contexts, the page
+// fault's address, flags and the allocations there.
+const char* BreadcrumbOpName(D3D12_AUTO_BREADCRUMB_OP op) {
+  static const char* const kNames[] = {
+      "SetMarker", "BeginEvent", "EndEvent", "DrawInstanced", "DrawIndexedInstanced",
+      "ExecuteIndirect", "Dispatch", "CopyBufferRegion", "CopyTextureRegion", "CopyResource",
+      "CopyTiles", "ResolveSubresource", "ClearRenderTargetView", "ClearUnorderedAccessView",
+      "ClearDepthStencilView", "ResourceBarrier", "ExecuteBundle", "Present", "ResolveQueryData",
+      "BeginSubmission", "EndSubmission", "DecodeFrame", "ProcessFrames", "AtomicCopyBufferUint",
+      "AtomicCopyBufferUint64", "ResolveSubresourceRegion", "WriteBufferImmediate", "DecodeFrame1",
+      "SetProtectedResourceSession", "DecodeFrame2", "ProcessFrames1", "BuildRaytracingAS",
+      "EmitRaytracingASPostbuildInfo", "CopyRaytracingAS", "DispatchRays", "InitializeMetaCommand",
+      "ExecuteMetaCommand", "EstimateMotion", "ResolveMotionVectorHeap", "SetPipelineState1",
+      "InitializeExtensionCommand", "ExecuteExtensionCommand", "DispatchMesh", "EncodeFrame",
+      "ResolveEncoderOutputMetadata", "Barrier", "BeginCommandList", "DispatchGraph",
+      "SetProgram"};
+  const size_t i = size_t(op);
+  if (i < std::size(kNames)) return kNames[i];
+  return op == 52 ? "ProcessFrames2" : "?";
+}
+
+std::string DredName(const char* a, const wchar_t* w) {
+  if (a && *a) return a;
+  if (!w || !*w) return "?";
+  std::string s;
+  for (; *w; ++w) s += *w < 128 ? char(*w) : '?';
+  return s;
+}
+
 void ReportRemoved(ID3D12Device* device) {
   std::string out = fmt::format("device removed, reason {:08X}\n", uint32_t(device->GetDeviceRemovedReason()));
   ComPtr<ID3D12DeviceRemovedExtendedData> dred;
-  if (SUCCEEDED(device->QueryInterface(IID_PPV_ARGS(&dred)))) {
-    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT crumbs = {};
-    if (SUCCEEDED(dred->GetAutoBreadcrumbsOutput(&crumbs))) {
-      for (const D3D12_AUTO_BREADCRUMB_NODE* node = crumbs.pHeadAutoBreadcrumbNode; node; node = node->pNext) {
-        const uint32_t done = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0;
-        if (done >= node->BreadcrumbCount) continue;  // finished: not what hung
-        out += fmt::format("list {} queue {}: {} of {} operations done; operations around it:",
-                           node->pCommandListDebugNameA ? node->pCommandListDebugNameA : "?",
-                           node->pCommandQueueDebugNameA ? node->pCommandQueueDebugNameA : "?", done,
-                           node->BreadcrumbCount);
-        const uint32_t from = done > 8 ? done - 8 : 0;
-        for (uint32_t i = from; i < node->BreadcrumbCount && i < done + 8; ++i)
-          out += i == done ? fmt::format(" [{}]", int(node->pCommandHistory[i]))
-                         : fmt::format(" {}", int(node->pCommandHistory[i]));
-        out += "\n";
-      }
+  const HRESULT qi = device->QueryInterface(IID_PPV_ARGS(&dred));
+  ComPtr<ID3D12DeviceRemovedExtendedData2> dred2;
+  if (SUCCEEDED(qi)) dred.As(&dred2);
+  out += fmt::format("DRED interface: {:08X}, 1.2 interface: {}\n", uint32_t(qi),
+                     dred2 ? "yes" : "no");
+  if (dred2) out += fmt::format("device state: {}\n", int(dred2->GetDeviceState()));
+  // One command list's breadcrumbs: its progress, and around the last operation done when it
+  // did not finish (what the GPU was at).
+  auto node_report = [&out](const auto* node, uint32_t index, const D3D12_DRED_BREADCRUMB_CONTEXT* contexts,
+                            uint32_t context_count) {
+    const uint32_t done = node->pLastBreadcrumbValue ? *node->pLastBreadcrumbValue : 0;
+    const bool unfinished = done < node->BreadcrumbCount;
+    out += fmt::format("list {} {} queue {}: {} of {} operations done{}\n", index,
+                       DredName(node->pCommandListDebugNameA, node->pCommandListDebugNameW),
+                       DredName(node->pCommandQueueDebugNameA, node->pCommandQueueDebugNameW), done,
+                       node->BreadcrumbCount, unfinished ? " UNFINISHED" : "");
+    if (!unfinished || !node->pCommandHistory) return;
+    const uint32_t from = done > 12 ? done - 12 : 0;
+    for (uint32_t i = from; i < node->BreadcrumbCount && i < done + 12; ++i) {
+      out += fmt::format("  {}{} {}", i == done ? "> " : "  ", i,
+                         BreadcrumbOpName(node->pCommandHistory[i]));
+      for (uint32_t c = 0; contexts && c < context_count; ++c)
+        if (contexts[c].BreadcrumbIndex == i && contexts[c].pContextString)
+          out += " \"" + DredName(nullptr, contexts[c].pContextString) + "\"";
+      out += "\n";
     }
+  };
+  if (dred2) {
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT1 crumbs = {};
+    const HRESULT hr = dred2->GetAutoBreadcrumbsOutput1(&crumbs);
+    out += fmt::format("breadcrumbs: {:08X}\n", uint32_t(hr));
+    uint32_t index = 0;
+    if (SUCCEEDED(hr))
+      for (const D3D12_AUTO_BREADCRUMB_NODE1* node = crumbs.pHeadAutoBreadcrumbNode; node && index < 256;
+           node = node->pNext, ++index)
+        node_report(node, index, node->pBreadcrumbContexts, node->BreadcrumbContextsCount);
+    D3D12_DRED_PAGE_FAULT_OUTPUT2 fault = {};
+    const HRESULT pf = dred2->GetPageFaultAllocationOutput2(&fault);
+    out += fmt::format("page fault output: {:08X}\n", uint32_t(pf));
+    if (SUCCEEDED(pf)) {
+      out += fmt::format("page fault at {:016X}, flags {}\n", fault.PageFaultVA, int(fault.PageFaultFlags));
+      const auto list = [&out](const char* what, const D3D12_DRED_ALLOCATION_NODE1* node) {
+        for (int count = 0; node && count < 16; node = node->pNext, ++count)
+          out += fmt::format("{}: {} (type {})\n", what, DredName(node->ObjectNameA, node->ObjectNameW),
+                             int(node->AllocationType));
+      };
+      list("existing", fault.pHeadExistingAllocationNode);
+      list("recently freed", fault.pHeadRecentFreedAllocationNode);
+    }
+  } else if (dred) {
+    D3D12_DRED_AUTO_BREADCRUMBS_OUTPUT crumbs = {};
+    const HRESULT hr = dred->GetAutoBreadcrumbsOutput(&crumbs);
+    out += fmt::format("breadcrumbs: {:08X}\n", uint32_t(hr));
+    uint32_t index = 0;
+    if (SUCCEEDED(hr))
+      for (const D3D12_AUTO_BREADCRUMB_NODE* node = crumbs.pHeadAutoBreadcrumbNode; node && index < 256;
+           node = node->pNext, ++index)
+        node_report(node, index, nullptr, 0);
     D3D12_DRED_PAGE_FAULT_OUTPUT fault = {};
-    if (SUCCEEDED(dred->GetPageFaultAllocationOutput(&fault))) {
+    const HRESULT pf = dred->GetPageFaultAllocationOutput(&fault);
+    out += fmt::format("page fault output: {:08X}\n", uint32_t(pf));
+    if (SUCCEEDED(pf)) {
       out += fmt::format("page fault at {:016X}\n", fault.PageFaultVA);
       const auto list = [&out](const char* what, const D3D12_DRED_ALLOCATION_NODE* node) {
         for (int count = 0; node && count < 16; node = node->pNext, ++count)
-          out += fmt::format("{}: {} (type {})\n", what, node->ObjectNameA ? node->ObjectNameA : "?",
+          out += fmt::format("{}: {} (type {})\n", what, DredName(node->ObjectNameA, node->ObjectNameW),
                              int(node->AllocationType));
       };
       list("existing", fault.pHeadExistingAllocationNode);
@@ -153,6 +232,113 @@ void ReportRemoved(ID3D12Device* device) {
     std::fputs(out.c_str(), f);
     std::fclose(f);
   }
+}
+
+// Local change (02/12/2026, GitHub issue #38, Tazz: « ajoute la liste des modules au journal »):
+// the modules loaded in the process, so that an overlay or injected tool (RTSS, Discord, Steam's
+// overlay, ReShade...) shows in a player's run.log. At the device's creation, then at its removal
+// the ones loaded since (an overlay injects itself later, at the first presents).
+std::string Utf8(const std::wstring& w) {
+  if (w.empty()) return {};
+  const int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
+  std::string s(size_t(std::max(n, 0)), '\0');
+  if (n > 0) WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), s.data(), n, nullptr, nullptr);
+  return s;
+}
+
+// The file's version and company, as Explorer shows them ("" when it has none).
+std::string ModuleVersion(const std::wstring& path) {
+  DWORD ignored = 0;
+  const DWORD size = GetFileVersionInfoSizeW(path.c_str(), &ignored);
+  if (!size) return {};
+  std::vector<uint8_t> data(size);
+  if (!GetFileVersionInfoW(path.c_str(), 0, size, data.data())) return {};
+  std::string out;
+  VS_FIXEDFILEINFO* fixed = nullptr;
+  UINT length = 0;
+  if (VerQueryValueW(data.data(), L"\\", reinterpret_cast<void**>(&fixed), &length) && fixed)
+    out = fmt::format("{}.{}.{}.{}", HIWORD(fixed->dwFileVersionMS), LOWORD(fixed->dwFileVersionMS),
+                      HIWORD(fixed->dwFileVersionLS), LOWORD(fixed->dwFileVersionLS));
+  struct Translation {
+    WORD language, code_page;
+  }* translation = nullptr;
+  if (VerQueryValueW(data.data(), L"\\VarFileInfo\\Translation",
+                     reinterpret_cast<void**>(&translation), &length) &&
+      translation && length >= sizeof(Translation)) {
+    wchar_t key[64];
+    swprintf(key, std::size(key), L"\\StringFileInfo\\%04x%04x\\CompanyName", translation->language,
+             translation->code_page);
+    wchar_t* company = nullptr;
+    if (VerQueryValueW(data.data(), key, reinterpret_cast<void**>(&company), &length) && company &&
+        length > 1)
+      out = Utf8(company) + (out.empty() ? "" : ", " + out);
+  }
+  return out;
+}
+
+std::vector<std::wstring> LoadedModules() {
+  std::vector<HMODULE> modules(1024);
+  DWORD needed = 0;
+  if (!EnumProcessModulesEx(GetCurrentProcess(), modules.data(),
+                            DWORD(modules.size() * sizeof(HMODULE)), &needed, LIST_MODULES_ALL))
+    return {};
+  modules.resize(std::min<size_t>(modules.size(), needed / sizeof(HMODULE)));
+  std::vector<std::wstring> paths;
+  for (HMODULE m : modules) {
+    wchar_t path[MAX_PATH * 2] = {};
+    if (GetModuleFileNameW(m, path, DWORD(std::size(path)))) paths.emplace_back(path);
+  }
+  return paths;
+}
+
+std::mutex g_modules_mutex;
+std::vector<std::wstring> g_modules_at_start;  // lower case
+
+std::wstring Lower(std::wstring s) {
+  for (wchar_t& c : s) c = wchar_t(towlower(c));
+  return s;
+}
+
+// The modules outside the Windows folder one a line, with their company and version; those in it
+// (the system's and the display driver's, NVIDIA's overlay among them) by name on one line.
+void LogModules(const char* when, const std::vector<std::wstring>& paths) {
+  wchar_t windows[MAX_PATH] = {};
+  GetWindowsDirectoryW(windows, MAX_PATH);
+  const std::wstring windows_dir = Lower(windows) + L"\\";
+  std::string system_names;
+  size_t system_count = 0;
+  for (const std::wstring& path : paths) {
+    if (Lower(path).rfind(windows_dir, 0) == 0) {
+      system_names += (system_count++ ? ", " : "") + Utf8(std::filesystem::path(path).filename().wstring());
+      continue;
+    }
+    const std::string version = ModuleVersion(path);
+    REXLOG_INFO("PGR4 module {}: {}{}", when, Utf8(path), version.empty() ? "" : " (" + version + ")");
+  }
+  REXLOG_INFO("PGR4 modules {}: {} in all, {} from the Windows folder: {}", when, paths.size(),
+              system_count, system_names);
+}
+
+void LogModulesAtStart() {
+  const std::vector<std::wstring> paths = LoadedModules();
+  {
+    std::lock_guard<std::mutex> lock(g_modules_mutex);
+    g_modules_at_start.clear();
+    for (const std::wstring& p : paths) g_modules_at_start.push_back(Lower(p));
+  }
+  LogModules("at start", paths);
+}
+
+void LogModulesSinceStart() {
+  std::vector<std::wstring> added;
+  {
+    std::lock_guard<std::mutex> lock(g_modules_mutex);
+    for (const std::wstring& p : LoadedModules())
+      if (std::find(g_modules_at_start.begin(), g_modules_at_start.end(), Lower(p)) ==
+          g_modules_at_start.end())
+        added.push_back(p);
+  }
+  LogModules("loaded since the start", added);
 }
 }  // namespace
 
@@ -277,6 +463,27 @@ bool D3D12Device::Initialize(uint32_t width, uint32_t height, const wchar_t* tit
         REXLOG_ERROR("PGR4 native: PIX GPU capturer not found or not loaded");
     }
   }
+  // Local change (02/12/2026, DRED's report of 10:19: the device state read, the breadcrumbs
+  // and the page fault refused with 887A0004): DRED set before Streamline's start (it loads its
+  // interposer over D3D12 first), not between it and the device. Checked at the next removal.
+  if (REXCVAR_GET(pgr4_native_dred)) {
+    // Local change (02/12/2026, GitHub issue #38): each call's result logged, and DRED 1.2's
+    // breadcrumb contexts (the markers' text) asked for too.
+    ComPtr<ID3D12DeviceRemovedExtendedDataSettings> settings;
+    const HRESULT hr = D3D12GetDebugInterface(IID_PPV_ARGS(&settings));
+    if (SUCCEEDED(hr)) {
+      settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+      settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+      ComPtr<ID3D12DeviceRemovedExtendedDataSettings1> settings1;
+      const HRESULT hr1 = settings.As(&settings1);
+      if (SUCCEEDED(hr1)) settings1->SetBreadcrumbContextEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
+      REXLOG_INFO("PGR4 native: DRED on (breadcrumbs, page faults; breadcrumb contexts {})",
+                  SUCCEEDED(hr1) ? "on" : fmt::format("not available, {:08X}", uint32_t(hr1)));
+    } else {
+      REXLOG_ERROR("PGR4 native: DRED not available: D3D12GetDebugInterface {:08X}",
+                   uint32_t(hr));
+    }
+  }
   // Local change (pgr4 project): Streamline before any of the device's DXGI/D3D12 objects.
   // Always tried (31/10/2026): loaded only with --pgr4_native_dlss, a start with FSR or MSAA
   // chosen left DLSS out of the Graphics page until it was set by hand. A GPU without DLSS drops
@@ -290,20 +497,16 @@ bool D3D12Device::Initialize(uint32_t width, uint32_t height, const wchar_t* tit
                                                   IID_PPV_ARGS(adapter.GetAddressOf())),
              "EnumAdapterByGpuPreference"))
     return false;
-  if (REXCVAR_GET(pgr4_native_dred)) {
-    ComPtr<ID3D12DeviceRemovedExtendedDataSettings> settings;
-    if (SUCCEEDED(D3D12GetDebugInterface(IID_PPV_ARGS(&settings)))) {
-      settings->SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-      settings->SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-      REXLOG_INFO("PGR4 native: DRED on");
-    }
-  }
   if (Failed(D3D12CreateDevice(adapter.Get(), D3D_FEATURE_LEVEL_11_0,
                                IID_PPV_ARGS(device_.ReleaseAndGetAddressOf())),
              "D3D12CreateDevice"))
     return false;
   // A removed device signals every fence to the maximum: the report, whichever thread is stopped by it.
+  // Local change (02/12/2026): with it the modules loaded in the process, at the start and those
+  // loaded since at the removal (overlays). pgr4_native_dred only, off by default: nothing more in
+  // a release's log or threads otherwise.
   if (REXCVAR_GET(pgr4_native_dred)) {
+    LogModulesAtStart();
     ComPtr<ID3D12Fence> removed;
     HANDLE event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (event && SUCCEEDED(device_->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&removed))) &&
@@ -311,7 +514,10 @@ bool D3D12Device::Initialize(uint32_t width, uint32_t height, const wchar_t* tit
       std::thread([device = device_, removed, event] {
         SetThreadDescription(GetCurrentThread(), L"PGR4 native DRED");
         WaitForSingleObject(event, INFINITE);
-        if (FAILED(device->GetDeviceRemovedReason())) ReportRemoved(device.Get());
+        if (FAILED(device->GetDeviceRemovedReason())) {
+          ReportRemoved(device.Get());
+          LogModulesSinceStart();
+        }
       }).detach();
     }
   }

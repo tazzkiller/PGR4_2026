@@ -35,7 +35,7 @@ cbuffer Constants : register(b0) {
   uint use_sun;       // the sun-lit air's too (pgr4_native_fg_light_mask_sun)
   uint has_hud;
   float hud_threshold;
-  uint pad;
+  float match;        // local change (02/12/2026): the copy equal to the image within this (0: off)
   int2 hud_max;       // the HUD layer's last pixel
   float2 to_mirrors;  // mirror mask pixels per back buffer pixel
   int2 mirrors_max;   // its last pixel
@@ -62,9 +62,16 @@ cbuffer Constants : register(b0) {
     const int2 m = clamp(int2((float2(id.xy) + 0.5) * to_mirrors), int2(0, 0), mirrors_max);
     lit = mirrors.Load(int3(m, 0)) > 0.5;
   }
-  if (!lit) return;
   const int2 p = int2(id.xy) + rect.xy;
   const float3 f = image_f.Load(int3(p, 0)).rgb;
+  // Local change (02/12/2026, pgr4_native_fg_match_mask): a pixel where the copy (taken before the
+  // tone map) equals the frame's image only by chance: made unlike it too, as the rest of the
+  // image the copy differs from, which the generation takes from the frame.
+  if (!lit && match > 0.0) {
+    const float3 e = abs(f - hudless[p].rgb);
+    lit = max(e.r, max(e.g, e.b)) <= match;
+  }
+  if (!lit) return;
   hudless[p] = float4(frac(f + 0.5), 1.0);
 }
 )";
@@ -81,7 +88,7 @@ struct Constants {
   int32_t flare_max[2];
   uint32_t use_sun, has_hud;
   float hud_threshold;
-  uint32_t pad;
+  float match;  // local change (02/12/2026)
   int32_t hud_max[2];
   float to_mirrors[2];
   int32_t mirrors_max[2];
@@ -124,6 +131,13 @@ struct CompareConstants {
 bool LightMaskPass::Initialize() {
   if (pso_) return true;
   ID3D12Device* device = device_.device();
+  {
+    D3D12_FEATURE_DATA_D3D12_OPTIONS o = {};
+    typed_load_ = SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, &o, sizeof(o))) &&
+                  o.TypedUAVLoadAdditionalFormats;
+    if (!typed_load_)
+      REXLOG_WARN("PGR4 native light mask: no typed UAV loads; the copy's chance matches not masked");
+  }
   const D3D12_DESCRIPTOR_RANGE ranges[2] = {
       {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0},
       {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 5},
@@ -275,16 +289,16 @@ void LightMaskPass::Apply(ID3D12GraphicsCommandList* list, uint32_t slot, ID3D12
                           ID3D12Resource* flares, const float to_flares[2],
                           const int32_t flare_origin[2], float flare_threshold, bool use_sun,
                           ID3D12Resource* hud, float hud_threshold, ID3D12Resource* mirrors,
-                          uint32_t mirrors_w, uint32_t mirrors_h) {
-  if (!pso_ || !image || !hudless || (!mask && !flares && !hud && !mirrors) || rect[2] <= 0 ||
-      rect[3] <= 0)
+                          uint32_t mirrors_w, uint32_t mirrors_h, float match) {
+  if (!pso_ || !image || !hudless || (!mask && !flares && !hud && !mirrors && match <= 0.0f) ||
+      rect[2] <= 0 || rect[3] <= 0)
     return;
   ID3D12Device* device = device_.device();
   const uint32_t first = (slot % D3D12Device::kFramesInFlight) * kViews;
   D3D12_CPU_DESCRIPTOR_HANDLE cpu = heap_->GetCPUDescriptorHandleForHeapStart();
   cpu.ptr += size_t(first) * stride_;
   // A missing mask's view: another one's (not read: has_mask / has_flares / has_hud).
-  ID3D12Resource* const any = mask ? mask : flares ? flares : hud ? hud : mirrors;
+  ID3D12Resource* const any = mask ? mask : flares ? flares : hud ? hud : mirrors ? mirrors : image;
   ID3D12Resource* const views[5] = {image, mask ? mask : any, flares ? flares : any,
                                     hud ? hud : any, mirrors ? mirrors : any};
   for (uint32_t i = 0; i < 5; ++i) {
@@ -323,6 +337,7 @@ void LightMaskPass::Apply(ID3D12GraphicsCommandList* list, uint32_t slot, ID3D12
   c.flare_threshold = flare_threshold;
   c.has_hud = hud ? 1u : 0u;
   c.hud_threshold = hud_threshold;
+  c.match = typed_load_ ? match : 0.0f;
   c.has_mirrors = mirrors ? 1u : 0u;
   if (mirrors) {
     c.to_mirrors[0] = float(mirrors_w) / float(rect[2]);
