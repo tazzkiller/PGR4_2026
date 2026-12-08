@@ -4,8 +4,8 @@
 //
 // All live: the upscaler on or off, DLSS or FSR, DLSS's mode (the upscaler made again) and
 // preset, DLSS Frame Generation and its motion vector factors, the scene's MSAA, and the
-// resolution scale and anisotropy (the renderer's pipeline made again: NativeRenderer::
-// RebuildPipeline). "Save" writes them into pgr4.toml beside the executable (its other lines and
+// resolution scale (the renderer's pipeline made again: NativeRenderer::RebuildPipeline) and
+// anisotropy (NativeRenderer::RequestAnisotropy, local change 08/12/2026). "Save" writes them into pgr4.toml beside the executable (its other lines and
 // comments kept).
 //
 // Threading: Draw on the thread that records the frames; the window's messages on its own thread
@@ -48,7 +48,8 @@ class Overlay {
   struct Actions {
     bool switch_upscaler = false;    // on <-> off (as bind_upscaler)
     bool recreate_upscaler = false;  // its settings changed: made again
-    bool rebuild_pipeline = false;   // resolution scale or anisotropy changed
+    bool rebuild_pipeline = false;   // resolution scale changed
+    bool apply_anisotropy = false;   // anisotropy changed (local change, 08/12/2026)
     bool apply_msaa = false;         // the scene's MSAA changed
   };
 

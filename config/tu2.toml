@@ -546,3 +546,12 @@ address = 0x829D703C  # li r11,1: HDR enabled -> 0 (pgr4_disable_hdr)
 name = "Pgr4HdrFlagHook"
 registers = ["r11"]
 after_instruction = true
+
+# The profile's Vibration option (sub_825E2388, Profile.SetOptionsVars): r11 its value != 0,
+# which the stbx r11,r29,r10 next stores at the profile + 0x2054F, f1 the menu's value; 2
+# (ORIGINAL) kept (pgr4_rumble_option_modes, local addition).
+[[midasm_hook]]
+address = 0x825E2A78  # ori r10,r10,1359
+name = "Pgr4VibrationOptionHook"
+registers = ["r11", "f1"]
+after_instruction = true

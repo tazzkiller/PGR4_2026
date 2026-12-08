@@ -12,9 +12,44 @@
 #include <cwchar>
 #include <system_error>
 
+#include "clock.h"  // development (05/12/2026): Create's calls timed (TicksToNs)
+
 namespace pgr4::native {
 
 namespace {
+
+// Development (05/12/2026, PipelineLibrary::Calls): one call's wall and CPU time, added to slot k.
+class CallTimer {
+ public:
+  // on: the probe (PipelineLibrary::SetProbe); off, nothing is read or counted.
+  CallTimer(std::atomic<uint64_t>* calls, std::atomic<uint64_t>* wall_us,
+            std::atomic<uint64_t>* cpu_us, int k, bool on)
+      : calls_(on ? calls : nullptr), wall_us_(wall_us), cpu_us_(cpu_us), k_(k) {
+    if (!calls_) return;
+    t0_ = std::chrono::steady_clock::now();
+    QueryThreadCycleTime(GetCurrentThread(), &c0_);
+  }
+  ~CallTimer() {
+    if (!calls_) return;
+    ULONG64 c1 = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &c1);
+    ++calls_[k_];
+    wall_us_[k_] += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                 std::chrono::steady_clock::now() - t0_)
+                                 .count());
+    cpu_us_[k_] += TicksToNs(c1 - c0_) / 1000;
+  }
+
+ private:
+  std::atomic<uint64_t>*calls_, *wall_us_, *cpu_us_;
+
+ public:
+  int k_;  // the slot, settable before the end (a load's hit or miss)
+
+ private:
+  std::chrono::steady_clock::time_point t0_;
+  ULONG64 c0_ = 0;
+};
 
 constexpr char kMagic[4] = {'P', '4', 'P', 'S'};
 constexpr uint32_t kFormat = 2;
@@ -473,13 +508,28 @@ HRESULT PipelineLibrary::Create(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
   for (const D3D12_SHADER_BYTECODE* b : {&desc.VS, &desc.PS, &desc.DS, &desc.HS, &desc.GS})
     if (b->BytecodeLength) h = XXH3_64bits_withSeed(b->pShaderBytecode, b->BytecodeLength, h);
   {
-    std::lock_guard<std::mutex> lock(busy_mutex_);
-    if (!busy_.insert(h).second)  // the same pipeline on another worker: bypass the library
-      return device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(out));
+    const auto tw = std::chrono::steady_clock::now();  // development: the wait for the lock
+    std::unique_lock<std::mutex> lock(busy_mutex_);
+    if (probe_)
+      busy_wait_us_ += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                    std::chrono::steady_clock::now() - tw)
+                                    .count());
+    if (!busy_.insert(h).second) {  // the same pipeline on another worker: bypass the library
+      bypassed_.fetch_add(1, std::memory_order_relaxed);
+      // Local change (05/12/2026): the lock guards busy_ only, not the device (free-threaded), so
+      // it is released before the driver's compile (SetBypassUnlocked).
+      if (bypass_unlocked_) lock.unlock();
+      return Driver(desc, out, h, true);
+    }
   }
   wchar_t name[20];
   std::swprintf(name, 20, L"%016llX", static_cast<unsigned long long>(h));
-  HRESULT hr = library_->LoadGraphicsPipeline(name, &desc, IID_PPV_ARGS(out));
+  HRESULT hr;
+  {
+    CallTimer timer(calls_, call_wall_us_, call_cpu_us_, 0, probe_);
+    hr = library_->LoadGraphicsPipeline(name, &desc, IID_PPV_ARGS(out));
+    timer.k_ = SUCCEEDED(hr) ? 0 : 1;
+  }
   if (SUCCEEDED(hr)) {
     *loaded = true;
     loaded_.fetch_add(1, std::memory_order_relaxed);
@@ -492,16 +542,77 @@ HRESULT PipelineLibrary::Create(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
       dirty_.store(true, std::memory_order_relaxed);
     }
   } else {
-    hr = device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(out));
+    hr = Driver(desc, out, h, false);
     // Stored in the small library while playing (local change), in the big one by the precompile.
     ID3D12PipelineLibrary* target = delta_ && !fold_ ? delta_.Get() : library_.Get();
-    if (SUCCEEDED(hr) && SUCCEEDED(target->StorePipeline(name, *out))) {
+    HRESULT stored = E_FAIL;
+    if (SUCCEEDED(hr)) {
+      CallTimer timer(calls_, call_wall_us_, call_cpu_us_, 3, probe_);
+      stored = target->StorePipeline(name, *out);
+    }
+    if (SUCCEEDED(hr) && SUCCEEDED(stored)) {
       stored_.fetch_add(1, std::memory_order_relaxed);
       (target == library_.Get() ? dirty_ : delta_dirty_).store(true, std::memory_order_relaxed);
     }
   }
   std::lock_guard<std::mutex> lock(busy_mutex_);
   busy_.erase(h);
+  return hr;
+}
+
+// Development (05/12/2026, the precompile's serialized tail): one driver call, timed in its slot
+// (2 the library's path, 4 the bypass) and by what else of the same pipeline was in the driver (5,
+// 6, 7), with the driver calls at once and the slowest call.
+HRESULT PipelineLibrary::Driver(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc,
+                                ID3D12PipelineState** out, uint64_t h, bool bypass) {
+  if (!probe_) return device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(out));
+  bool joined;
+  uint64_t entered0;
+  const uint64_t at_once = driver_now_.fetch_add(1, std::memory_order_relaxed) + 1;
+  driver_at_once_sum_.fetch_add(at_once, std::memory_order_relaxed);
+  for (uint64_t m = driver_at_once_max_.load(std::memory_order_relaxed);
+       at_once > m && !driver_at_once_max_.compare_exchange_weak(m, at_once);) {
+  }
+  {
+    std::lock_guard<std::mutex> lock(driver_mutex_);
+    InDriver& d = in_driver_[h];
+    joined = d.now > 0;
+    entered0 = ++d.entered;
+    ++d.now;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  ULONG64 c0 = 0, c1 = 0;
+  QueryThreadCycleTime(GetCurrentThread(), &c0);
+  const HRESULT hr = device_->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(out));
+  QueryThreadCycleTime(GetCurrentThread(), &c1);
+  const uint64_t wall = uint64_t(
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+  const uint64_t cpu = TicksToNs(c1 - c0) / 1000;
+  driver_now_.fetch_sub(1, std::memory_order_relaxed);
+  bool was_joined;
+  {
+    std::lock_guard<std::mutex> lock(driver_mutex_);
+    auto it = in_driver_.find(h);
+    was_joined = it->second.entered != entered0;
+    if (--it->second.now == 0) in_driver_.erase(it);
+    SlowCall s;
+    s.wall_us = wall;
+    s.cpu_us = cpu;
+    s.hash = h;
+    s.vs_bytes = uint32_t(desc.VS.BytecodeLength);
+    s.ps_bytes = uint32_t(desc.PS.BytecodeLength);
+    s.at_once = uint32_t(at_once);
+    s.bypass = bypass;
+    s.joined = joined;
+    s.was_joined = was_joined;
+    if (wall > slowest_window_.wall_us) slowest_window_ = s;
+    if (wall > slowest_run_.wall_us) slowest_run_ = s;
+  }
+  for (int k : {bypass ? 4 : 2, joined ? 5 : was_joined ? 6 : 7}) {
+    calls_[k].fetch_add(1, std::memory_order_relaxed);
+    call_wall_us_[k].fetch_add(wall, std::memory_order_relaxed);
+    call_cpu_us_[k].fetch_add(cpu, std::memory_order_relaxed);
+  }
   return hr;
 }
 

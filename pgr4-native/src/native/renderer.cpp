@@ -1,6 +1,7 @@
 // pgr4-native PGR4 native renderer: NativeRenderer host.
 #include "renderer.h"
 #include "hang_probe.h"  // local change: the freeze probe
+#include "rebuild_probe.h"  // development (08/12/2026): the pipeline rebuild timed
 
 #include "async_file.h"
 #include "clock.h"
@@ -74,6 +75,11 @@ REXCVAR_DEFINE_BOOL(pgr4_native_primary, false, "PGR4 native",
 REXCVAR_DEFINE_INT32(pgr4_native_msaa, 2, "PGR4 native",
                      "Samples of the 3D scene's MSAA without the upscaler: 1, 2 (the game's), 4 "
                      "or 8 (fewer if the GPU lacks them)");
+// Local change (08/12/2026, Tazz: the picture frozen ~20 s at each anisotropy change): the
+// anisotropy changed in the samplers only, the pipeline kept (DrawRenderer::ApplyAnisotropy).
+REXCVAR_DEFINE_BOOL(pgr4_native_aniso_live, true, "PGR4 native",
+                    "An anisotropy change applied to the samplers only, between frames (false: the "
+                    "whole pipeline made again, as before)");
 // Local change (pgr4 project): Xenia's draw resolution scale for the native renderer.
 REXCVAR_DEFINE_INT32(pgr4_native_resolution_scale, 1, "PGR4 native",
                      "Draw resolution scale: render targets and resolves at this many host pixels "
@@ -913,7 +919,15 @@ bool NativeRenderer::Initialize() {
 
 // The pipeline from the render targets to the Presenter (Initialize's; local change: also
 // RebuildPipeline's, for a new draw resolution scale or anisotropy). False (logged) on failure.
+// Development (08/12/2026): CreatePipeline's steps' ends (NowNs), for the rebuild probe
+// (RebuildPipeline logs them; rebuild_probe.h).
+namespace {
+uint64_t g_create_marks[9] = {};
+}  // namespace
+
 bool NativeRenderer::CreatePipeline() {
+  uint64_t* const mark = g_create_marks;
+  mark[0] = NowNs();
   rt_ = std::make_unique<RenderTargets>();
   if (!rt_->Initialize(device_->device())) return false;
   if (const int32_t msaa = REXCVAR_GET(pgr4_native_msaa);
@@ -924,9 +938,11 @@ bool NativeRenderer::CreatePipeline() {
   } else {
     REXLOG_ERROR("PGR4 native: --pgr4_native_msaa={} is not 1, 2, 4 or 8", msaa);
   }
+  mark[1] = NowNs();
   resolver_ = std::make_unique<Resolver>();
   if (!resolver_->Initialize(device_->device(), rt_.get(), device_->command_queue())) return false;
   resolver_->set_gpu_timer(gpu_timer_);
+  mark[2] = NowNs();
   scene_effects_ = std::make_unique<SceneEffects>();
   if (scene_effects_->Initialize(device_->device())) {
     scene_effects_->set_camera(&camera_);
@@ -937,6 +953,7 @@ bool NativeRenderer::CreatePipeline() {
   }
   // Local change (20/11/2026): the volumetric light (volumetrics.h). Local change (22/11/2026):
   // only with the launcher's VOLUMETRIC EFFECTS on (pgr4_native_volumetric_effects); off, none made.
+  mark[3] = NowNs();
   if (REXCVAR_GET(pgr4_native_volumetric_effects)) volumetrics_ = std::make_unique<Volumetrics>();
   if (!volumetrics_) {
     REXLOG_INFO("PGR4 native: volumetric effects off (the launcher's choice)");
@@ -947,6 +964,7 @@ bool NativeRenderer::CreatePipeline() {
     REXLOG_ERROR("PGR4 native: volumetric light unavailable");
     volumetrics_.reset();
   }
+  mark[4] = NowNs();
   if (FrameGeneration::Requested() && !paced_)
     REXLOG_ERROR("PGR4 native: frame generation needs the frame pacer (--pgr4_native_primary)");
   ApplyFsrFrameGeneration();
@@ -955,6 +973,7 @@ bool NativeRenderer::CreatePipeline() {
   if (streamline::FrameGenerationRequested() && REXCVAR_GET(pgr4_native_dlss_fg_hudless))
     hudless_capture_ = std::make_unique<HudlessCapture>(*device_, *resolver_);
   SwitchUpscaler(Upscaler::Requested());
+  mark[5] = NowNs();
   textures_ = std::make_unique<TextureCache>(device_->device(), rex::system::kernel_memory());
   textures_->SetResolvedLookup([this](uint32_t a) { return resolver_->Find(a); });
   textures_->SetGuestSize(
@@ -963,8 +982,10 @@ bool NativeRenderer::CreatePipeline() {
       });
   textures_->SetCaptureOrder(REXCVAR_GET(pgr4_native_texture_capture_order));
   resolver_->SetChangedCallback([this](uint32_t a) { textures_->OnResolved(a); });
+  mark[6] = NowNs();
   draw_ = std::make_unique<DrawRenderer>(*this);
   if (!draw_->Initialize()) return false;
+  mark[7] = NowNs();
   // Local change (24/11/2026, branch cpu_thread): a pipeline rebuilt on the render thread.
   if (queue_) draw_->EnableEncodeFeed(true);
   resolver_->set_scene_end([this](ID3D12GraphicsCommandList* list, RenderTargets& targets,
@@ -973,6 +994,7 @@ bool NativeRenderer::CreatePipeline() {
   });
   present_ = std::make_unique<Presenter>(*this);
   if (!present_->Initialize()) return false;
+  mark[8] = NowNs();
   return true;
 }
 
@@ -982,27 +1004,64 @@ bool NativeRenderer::CreatePipeline() {
 bool NativeRenderer::RebuildPipeline() {
   // Between frames (a Swap's end, the render thread idle): no recorded draw holds the old one.
   const uint64_t t0 = NowNs();
+  aniso_requested_.store(false, std::memory_order_relaxed);  // the new draw renderer reads it
+  // Development (08/12/2026, rebuild_probe.h): each step's end, logged below (dev only).
+  uint64_t m[12] = {};
+  int k = 0;
   upscaler_recreate_requested_.store(false, std::memory_order_relaxed);
   device_->WaitIdle();
+  m[k++] = NowNs();  // 0 wait idle
   const bool on = upscaler_on_;
   upscaler_.reset();
   parked_upscaler_.reset();  // local change: the one kept goes too (another scale)
   upscaler_on_ = false;
+  m[k++] = NowNs();  // 1 upscalers
   hudless_capture_.reset();
   frame_generation_.reset();
+  m[k++] = NowNs();  // 2 hud-less image, frame generation
   present_.reset();
+  m[k++] = NowNs();  // 3 presenter
   draw_.reset();
+  m[k++] = NowNs();  // 4 draws
   textures_.reset();
+  m[k++] = NowNs();  // 5 textures
   resolver_.reset();
+  m[k++] = NowNs();  // 6 resolver
   rt_.reset();
+  m[k++] = NowNs();  // 7 render targets
   SetDrawResolutionScale(uint32_t(REXCVAR_GET(pgr4_native_resolution_scale)));
   if (!CreatePipeline()) {
     REXLOG_ERROR("PGR4 native: the pipeline could not be made again");
     return false;
   }
+  m[k++] = NowNs();  // 8 made again
   SwitchUpscaler(on);
+  m[k++] = NowNs();  // 9 the upscaler back
   REXLOG_INFO("PGR4 native: pipeline made again at resolution scale {} in {} ms",
               DrawResolutionScale(), (NowNs() - t0) / 1000000);
+  if (g_pgr4_dev.load(std::memory_order_relaxed)) {
+    const auto ms = [](uint64_t a, uint64_t b) { return (b - a) / 1e6; };
+    const RebuildTimes& r = g_rebuild_times;
+    const uint64_t* c = g_create_marks;
+    REXLOG_INFO(
+        "PGR4 rebuild probe: wait idle {:.1f} ms, upscalers {:.1f}, hud-less and frame generation {:.1f}, "
+        "presenter {:.1f}, draws {:.1f} (body {:.1f}: encode {:.1f}, freeze probe {:.1f}, prewarm {:.1f}, "
+        "pipeline workers {:.1f}, library save {:.1f}, watch arming {:.1f}; then its members {:.1f}; "
+        "{} pipelines, {} pipeline jobs and {} prewarm jobs queued, {} prewarm items ready), "
+        "textures {:.1f} (body {:.1f}: untile workers {:.1f} with {} jobs queued, release thread {:.1f} "
+        "with {} queued; then its members {:.1f}; {} textures), resolver {:.1f}, render targets {:.1f}; "
+        "made again {:.1f} (render targets {:.1f}, resolver {:.1f}, scene effects {:.1f}, volumetrics {:.1f}, "
+        "frame generation and upscaler {:.1f}, texture cache {:.1f}, draws {:.1f}, presenter {:.1f}), "
+        "upscaler back {:.1f}; in all {:.1f} ms",
+        ms(t0, m[0]), ms(m[0], m[1]), ms(m[1], m[2]), ms(m[2], m[3]), ms(m[3], m[4]),
+        r.draw_body_ns / 1e6, r.encode_ns / 1e6, r.freeze_ns / 1e6, r.prewarm_ns / 1e6, r.pso_ns / 1e6,
+        r.save_ns / 1e6, r.arm_ns / 1e6, (m[4] - m[3] - r.draw_body_ns) / 1e6, r.pipelines, r.pso_jobs,
+        r.prewarm_jobs, r.prewarm_ready, ms(m[4], m[5]), r.textures_body_ns / 1e6, r.untile_ns / 1e6,
+        r.untile_jobs, r.release_ns / 1e6, r.release_queue, (m[5] - m[4] - r.textures_body_ns) / 1e6,
+        r.textures, ms(m[5], m[6]), ms(m[6], m[7]), ms(m[7], m[8]), ms(c[0], c[1]), ms(c[1], c[2]),
+        ms(c[2], c[3]), ms(c[3], c[4]), ms(c[4], c[5]), ms(c[5], c[6]), ms(c[6], c[7]), ms(c[7], c[8]),
+        ms(m[8], m[9]), ms(t0, m[9]));
+  }
   return true;
 }
 
@@ -1056,6 +1115,25 @@ void NativeRenderer::ApplyFsrFrameGeneration() {
   }
   if (upscaler_) upscaler_->set_frame_generation(frame_generation_.get());
   if (parked_upscaler_) parked_upscaler_->set_frame_generation(frame_generation_.get());
+}
+
+// Local change (08/12/2026): --pgr4_native_anisotropy changed (the menu, overlay.h). Only the
+// samplers hold it (draw.cpp GetSamplerKey; no pipeline key, shader or other pass reads it): with
+// --pgr4_native_aniso_live, they alone are made again (DrawRenderer::ApplyAnisotropy), the GPU
+// idle first since recorded frames read the sampler heap's slots; off, the whole pipeline.
+void NativeRenderer::RequestAnisotropy() {
+  (REXCVAR_GET(pgr4_native_aniso_live) ? aniso_requested_ : rebuild_requested_)
+      .store(true, std::memory_order_relaxed);
+}
+
+void NativeRenderer::ApplyAnisotropy() {
+  if (!draw_) return;
+  const uint64_t t0 = NowNs();
+  device_->WaitIdle();
+  const uint64_t t1 = NowNs();
+  draw_->ApplyAnisotropy();
+  REXLOG_INFO("PGR4 native: anisotropy applied, the pipeline kept (wait idle {:.1f} ms, total {:.1f} ms)",
+              (t1 - t0) / 1e6, (NowNs() - t0) / 1e6);
 }
 
 // Local change (pgr4 project): --pgr4_native_msaa changed (overlay.h): the scene's sample count
@@ -1791,6 +1869,10 @@ void NativeRenderer::QueueSwap(uint8_t* base, const HookArgs& args) {
   if (rebuild_requested_.exchange(false, std::memory_order_relaxed)) {
     q.WaitFrames(q.frame);
     if (!RebuildPipeline()) g_failed = true;
+  } else if (aniso_requested_.exchange(false, std::memory_order_relaxed)) {
+    // Local change (08/12/2026): the anisotropy alone, at the same point (RequestAnisotropy).
+    q.WaitFrames(q.frame);
+    ApplyAnisotropy();
   }
   if (hand_over) HandOver(base, args.device);
 }
@@ -1942,8 +2024,11 @@ void NativeRenderer::OnSwap(uint8_t* base, const HookArgs& args) {
   stats_.pace_wait_ns = pacer_ ? pacer_->WaitToBegin() + LimitFrameRate() : 0;
   stats_.guest_begin_ns = NowNs();
   // Local change: the overlay's pipeline rebuild (overlay.h), between frames.
-  if (rebuild_requested_.exchange(false, std::memory_order_relaxed) && !RebuildPipeline())
-    g_failed = true;
+  if (rebuild_requested_.exchange(false, std::memory_order_relaxed)) {
+    if (!RebuildPipeline()) g_failed = true;
+  } else if (aniso_requested_.exchange(false, std::memory_order_relaxed)) {
+    ApplyAnisotropy();  // local change (08/12/2026): the anisotropy alone (RequestAnisotropy)
+  }
   if (swap.hand_over || g_failed) HandOver(base, args.device);
 }
 
@@ -2757,6 +2842,7 @@ void NativeRenderer::ExecuteSwap(const SwapCall& swap) {
     if (a.switch_upscaler) upscaler_switch_requested_.store(true, std::memory_order_relaxed);
     if (a.recreate_upscaler) upscaler_recreate_requested_.store(true, std::memory_order_relaxed);
     if (a.rebuild_pipeline) rebuild_requested_.store(true, std::memory_order_relaxed);
+    if (a.apply_anisotropy) RequestAnisotropy();
     if (a.apply_msaa) msaa_requested_.store(true, std::memory_order_relaxed);
     if (overlay_->drew()) draw_->InvalidateListState();
   }

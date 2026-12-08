@@ -135,6 +135,14 @@ class PipelineLibrary {
     delta_on_ = delta;
     fold_ = fold;
   }
+  // Local change (05/12/2026, the precompile's serialized tail): Create's bypass (the same pipeline
+  // already on another worker) compiles with busy_mutex_ released (on), or held through the whole
+  // driver compile as before (off), which kept every other worker waiting behind it. Set before Open.
+  void SetBypassUnlocked(bool unlocked) { bypass_unlocked_ = unlocked; }
+  // Development (05/12/2026): Calls, the slowest driver calls and the driver's calls at once counted
+  // (pgr4_native_precompile_probe); off, Create's calls are made bare. Set before Open.
+  void SetProbe(bool probe) { probe_ = probe; }
+  bool bypass_unlocked() const { return bypass_unlocked_; }
   // Loads the pipeline from the library (local change: else from the small one), or creates it and
   // stores it there (the small one while playing). *loaded: whether it came from a library.
   HRESULT Create(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, ID3D12PipelineState** out,
@@ -155,20 +163,79 @@ class PipelineLibrary {
   // by this process.
   bool from_file() const { return !blob_.empty(); }
   uint32_t stored() const { return stored_.load(std::memory_order_relaxed); }
+  // Local change (05/12/2026, the precompile's probe): pipelines created beside the library because
+  // another worker had the same one in hand (Create: compiled twice, stored once by the other).
+  uint32_t bypassed() const { return bypassed_.load(std::memory_order_relaxed); }
+  // Development (05/12/2026, the precompile's timeline): Create's calls apart, each counted with its
+  // wall and CPU time in microseconds: LoadGraphicsPipeline [0] found, [1] not found,
+  // CreateGraphicsPipelineState (the driver) [2] on the library's path, [4] on the bypass (the same
+  // pipeline in another worker's hands), [3] StorePipeline. Every driver call is also counted by
+  // what else was in the driver with the same pipeline: [5] it came in while the same one was being
+  // compiled there, [6] the same one came in while it was, [7] neither. The wait for busy_mutex_;
+  // the driver calls at once (summed at each call's start, and its peak).
+  static constexpr int kCallSlots = 8;
+  struct CallTally {
+    uint64_t calls[kCallSlots] = {}, wall_us[kCallSlots] = {}, cpu_us[kCallSlots] = {};
+    uint64_t busy_wait_us = 0, bypassed = 0, driver_at_once_sum = 0, driver_at_once_max = 0;
+  };
+  // The slowest driver call (development): since the last TakeSlowest, and of the whole run.
+  struct SlowCall {
+    uint64_t wall_us = 0, cpu_us = 0, hash = 0;
+    uint32_t vs_bytes = 0, ps_bytes = 0, at_once = 0;
+    bool bypass = false, joined = false, was_joined = false;
+  };
+  SlowCall TakeSlowest() {
+    std::lock_guard<std::mutex> lock(driver_mutex_);
+    SlowCall s = slowest_window_;
+    slowest_window_ = {};
+    return s;
+  }
+  SlowCall SlowestOfRun() {
+    std::lock_guard<std::mutex> lock(driver_mutex_);
+    return slowest_run_;
+  }
+  CallTally Calls() const {
+    CallTally t;
+    t.driver_at_once_sum = driver_at_once_sum_.load(std::memory_order_relaxed);
+    t.driver_at_once_max = driver_at_once_max_.load(std::memory_order_relaxed);
+    for (int k = 0; k < kCallSlots; ++k) {
+      t.calls[k] = calls_[k].load(std::memory_order_relaxed);
+      t.wall_us[k] = call_wall_us_[k].load(std::memory_order_relaxed);
+      t.cpu_us[k] = call_cpu_us_[k].load(std::memory_order_relaxed);
+    }
+    t.busy_wait_us = busy_wait_us_.load(std::memory_order_relaxed);
+    t.bypassed = bypassed_.load(std::memory_order_relaxed);
+    return t;
+  }
 
  private:
+  std::atomic<uint64_t> calls_[kCallSlots]{}, call_wall_us_[kCallSlots]{}, call_cpu_us_[kCallSlots]{};
+  // Development (05/12/2026): the driver's calls by pipeline (Driver).
+  HRESULT Driver(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, ID3D12PipelineState** out,
+                 uint64_t h, bool bypass);
+  struct InDriver {
+    uint32_t now = 0;      // calls of this pipeline in the driver now
+    uint64_t entered = 0;  // calls of it that came in, while any was there
+  };
+  std::mutex driver_mutex_;
+  std::unordered_map<uint64_t, InDriver> in_driver_;
+  std::atomic<uint64_t> driver_now_{0}, driver_at_once_sum_{0}, driver_at_once_max_{0};
+  SlowCall slowest_window_, slowest_run_;
+  std::atomic<uint64_t> busy_wait_us_{0};
   ID3D12Device* device_ = nullptr;
   std::vector<uint8_t> blob_;  // must outlive library_, so it is declared first
   Microsoft::WRL::ComPtr<ID3D12PipelineLibrary> library_;
   std::filesystem::path path_;
   uint64_t root_signature_hash_ = 0;
   std::atomic<bool> dirty_{false};
-  std::atomic<uint32_t> loaded_{0}, stored_{0};
+  std::atomic<uint32_t> loaded_{0}, stored_{0}, bypassed_{0};
   std::atomic<uint32_t> saves_{0};
   std::atomic<uint64_t> save_us_{0};
   std::atomic<bool> saving_{false};
   // Local change (22/11/2026): the small library (SetDelta).
   bool delta_on_ = false, fold_ = false;
+  bool bypass_unlocked_ = true;  // SetBypassUnlocked
+  bool probe_ = false;           // SetProbe
   std::vector<uint8_t> delta_blob_;  // must outlive delta_
   Microsoft::WRL::ComPtr<ID3D12PipelineLibrary> delta_;
   std::filesystem::path delta_path_;

@@ -42,6 +42,7 @@ namespace pgr4::native {
 uint32_t FfxSceneHeight();  // pgr4-native fidelityfx.cpp: the render height
 }
 REXCVAR_DECLARE(bool, pgr4_native_upscaler);
+REXCVAR_DECLARE(int32_t, pgr4_rumble_ds_preset);  // pgr4_hooks.cpp
 REXCVAR_DECLARE(bool, pgr4_native_dlss_fg);
 REXCVAR_DECLARE(bool, pgr4_native_frame_generation);
 REXCVAR_DECLARE(double, pgr4_native_gtao_radius);     // pgr4-native scene_effects.cpp
@@ -569,7 +570,7 @@ void Pgr4MigrateSettings() {
   // Local change (16/11/2026): each step once, for a pgr4.toml older than it (pgr4_settings_version;
   // pgr4.default.toml has the current one). Before, the steps ran at every start: a player who
   // chose the GTAO's old values again had them replaced at the next.
-  constexpr int32_t kSettingsVersion = 13;
+  constexpr int32_t kSettingsVersion = 15;
   const int32_t from = REXCVAR_GET(pgr4_settings_version);
   if (from >= kSettingsVersion) return;
   if (from < 1) MigrateToVersion1();
@@ -719,6 +720,17 @@ void Pgr4MigrateSettings() {
                 "patches: off (GPU hangs seen with it). true to try it; restart the game to apply.");
     REXLOG_INFO("PGR4 settings: pgr4_native_dlss_mfg_unlock = false added to pgr4.toml");
   }
+  // Version 14 (05/12/2026): brought the withdrawn ARCADE back to ON; the setting itself is gone
+  // since (08/12/2026), so nothing any more.
+  // Version 15 (08/12/2026 17:35, Tazz: « par defaut on mets dur en fait »): DUALSENSE EFFECTS'
+  // default STRONG (pgr4_rumble_ds_preset 2, pgr4_hooks.cpp); the same rule as versions 4 and 5:
+  // exactly the former default (0, BALANCED) gets the new one.
+  if (from < 15 && REXCVAR_GET(pgr4_rumble_ds_preset) == 0) {
+    REXCVAR_SET(pgr4_rumble_ds_preset, 2);
+    SaveSetting("pgr4_rumble_ds_preset", "2",
+                "# DualSense: DUALSENSE EFFECTS' profile, STRONG the new default (src/pgr4_profile.cpp).");
+    REXLOG_INFO("PGR4 settings: pgr4_rumble_ds_preset in pgr4.toml from 0 (BALANCED) to 2 (STRONG)");
+  }
   REXCVAR_SET(pgr4_settings_version, kSettingsVersion);
   SaveSetting("pgr4_settings_version", std::to_string(kSettingsVersion),
               "# The version of these settings (src/pgr4_profile.cpp: brought up to date once).");
@@ -769,6 +781,11 @@ void Pgr4HideWindow(void* hwnd) { ShowWindow(static_cast<HWND>(hwnd), SW_HIDE); 
 // start on its own.
 REXCVAR_DEFINE_BOOL(pgr4_launcher, false, "PGR4",
                     "Started by PGR4Launcher (set by the launcher on the command line only)");
+// Local change (05/12/2026): read by PGR4Launcher only (its check for a newer release on GitHub,
+// with its download and install). Declared here so the settings overlay, which writes pgr4.toml
+// again from the known cvars (rex::cvar::SaveConfig), keeps a player's false.
+REXCVAR_DEFINE_BOOL(pgr4_launcher_update_check, true, "PGR4",
+                    "PGR4Launcher looks for a newer release on GitHub and offers to install it");
 
 bool Pgr4StartedByLauncher() {
   if (REXCVAR_GET(pgr4_launcher)) return true;

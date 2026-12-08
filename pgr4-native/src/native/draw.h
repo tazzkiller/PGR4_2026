@@ -206,6 +206,9 @@ class DrawRenderer {
     kSubmit,   // the list was submitted and reset mid-frame
   };
   void InvalidateListState(ListBreak why = ListBreak::kResolve);
+  // Local change (08/12/2026): --pgr4_native_anisotropy read again (only the samplers hold it):
+  // between frames, the GPU idle (NativeRenderer::ApplyAnisotropy).
+  void ApplyAnisotropy();
   // Local change (24/11/2026, branch cpu_thread, --pgr4_native_draw_encode_thread): the draws on
   // two threads (draw.cpp EncodeWorker). The render thread feeds the register writes it applies
   // (EnableEncodeFeed): before a draw, its writes (SetEncodeWrites); around ExecuteDraw,

@@ -4,6 +4,7 @@
 
 #include "hang_probe.h"  // local change: the freeze probe
 
+#include "clock.h"
 #include "d3d12_device.h"
 #include "log.h"
 
@@ -21,10 +22,23 @@
 #include <cstring>
 #include <fstream>
 #include <sstream>
+#include <chrono>
 
 REXCVAR_DEFINE_BOOL(pgr4_native_shader_replace, true, "PGR4 native",
                     "Replace the game's pixel shaders that have an HLSL file in "
                     "pgr4_native_shader_replace_dir");
+// Local change (04/12/2026, the race loading's wait): a compiled replacement's lookup in <dir>\cache
+// (Get, the first ask of each translation: some 1800 at a race's loading) scanned the whole folder
+// (1222 files) and read again its 11 .hlsli for the cache key's seed, then read the .cso a byte at
+// a time: 4.3 ms on one thread, 24 ms on 22 at once (the probe, 04/12 22:22). As the replacer
+// already follows the .hlsli (List: kIncludes, the latest write time; Poll counts files_epoch_ up
+// when it changes): their hash kept for an epoch (a cache-only lookup's; a compile, which writes
+// the .cso under that key, still reads them), the .hlsl and the .cso read in one piece. Off: as
+// before. Read at each lookup.
+REXCVAR_DEFINE_BOOL(pgr4_native_shader_replace_fast_lookup, true, "PGR4 native",
+                    "A replacement's lookup in the cache keeps the included files' hash until "
+                    "they change and reads its files in one piece (off: the folder scanned and "
+                    "every file read again at each lookup)");
 // Local change (18/11/2026, Tazz): the water's tuning for the race's weather from the race's load, not
 // from its first screen (3-2-1-Go, with the intro's camera already drawn), and a weather's change
 // compiled at once (the wait is for a slider being dragged): the water no longer changes in the intro.
@@ -1058,6 +1072,26 @@ void ShaderReplacer::Poll() {
   generation_.fetch_add(1, std::memory_order_acq_rel);
 }
 
+// Development (the race loading's probe): Get's reads from the cache, per thread.
+static thread_local ShaderReplacer::LookupTally t_lookups;
+
+const ShaderReplacer::LookupTally& ShaderReplacer::ThreadLookups() { return t_lookups; }
+
+bool ShaderReplacer::Prefetch(const DxbcShader::Translation& translation, bool fog_variant) {
+  const uint64_t hash = translation.shader().ucode_data_hash();
+  {
+    // Has and UsesFogShader under the lock: files_ and the classes change with Poll (the draw
+    // thread), which this thread does not run on.
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!enabled_ || files_.empty() || !files_.count(hash)) return false;
+    if (!reflections_ && reflection_files_.count(hash)) return false;
+    if (!decal_light_off_ && decal_files_.count(hash)) return false;
+    if (fog_variant && !fog_shader_files_.count(hash)) return false;
+  }
+  Get(translation);
+  return true;
+}
+
 const std::vector<uint8_t>* ShaderReplacer::Get(const DxbcShader::Translation& translation) {
   const uint64_t hash = translation.shader().ucode_data_hash();
   {
@@ -1070,7 +1104,19 @@ const std::vector<uint8_t>* ShaderReplacer::Get(const DxbcShader::Translation& t
     if (pending_.count(&translation)) return nullptr;
   }
   // From the cache at once; otherwise compiled in the background while the game's shader draws.
-  std::vector<uint8_t> cached = Compile(translation, hash, /*cache_only=*/true);
+  const auto t0 = std::chrono::steady_clock::now();
+  ULONG64 c0 = 0, c1 = 0;
+  QueryThreadCycleTime(GetCurrentThread(), &c0);
+  std::vector<uint8_t> cached = Compile(translation, hash, /*cache_only=*/true, &t_lookups);
+  {  // development: the race loading's probe (this thread's reads from the cache)
+    QueryThreadCycleTime(GetCurrentThread(), &c1);
+    LookupTally& t = t_lookups;
+    ++t.lookups;
+    t.us += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                         std::chrono::steady_clock::now() - t0)
+                         .count());
+    t.cpu_ns += TicksToNs(c1 - c0);
+  }
   std::lock_guard<std::mutex> lock(mutex_);
   if (!cached.empty()) {
     auto& slot = compiled_[&translation];
@@ -1104,7 +1150,23 @@ void ShaderReplacer::Work() {
     std::unique_ptr<std::vector<uint8_t>> code;
     {
       HangMark hang_mark(HangWhat::kHlslCompile, job.hash);  // local change: the freeze probe
+      // Development (05/12/2026): Compiles()' tallies.
+      ++compiles_active_;
+      const auto t0 = std::chrono::steady_clock::now();
+      ULONG64 c0 = 0, c1 = 0;
+      QueryThreadCycleTime(GetCurrentThread(), &c0);
       code = std::make_unique<std::vector<uint8_t>>(Compile(*job.translation, job.hash));
+      QueryThreadCycleTime(GetCurrentThread(), &c1);
+      const uint64_t wall = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                         std::chrono::steady_clock::now() - t0)
+                                         .count());
+      --compiles_active_;
+      ++compiles_done_;
+      compile_wall_us_ += wall;
+      compile_cpu_us_ += TicksToNs(c1 - c0) / 1000;
+      for (uint64_t top = compile_max_us_.load();
+           wall > top && !compile_max_us_.compare_exchange_weak(top, wall);) {
+      }
     }
     std::lock_guard<std::mutex> lock(mutex_);
     pending_.erase(job.translation);
@@ -1132,6 +1194,18 @@ void ShaderReplacer::Work() {
   }
 }
 
+ShaderReplacer::CompileTally ShaderReplacer::Compiles() {
+  CompileTally t;
+  t.done = compiles_done_.load(std::memory_order_relaxed);
+  t.wall_us = compile_wall_us_.load(std::memory_order_relaxed);
+  t.cpu_us = compile_cpu_us_.load(std::memory_order_relaxed);
+  t.max_wall_us = compile_max_us_.load(std::memory_order_relaxed);
+  t.active = compiles_active_.load(std::memory_order_relaxed);
+  std::lock_guard<std::mutex> lock(mutex_);
+  t.queued = jobs_.size();
+  return t;
+}
+
 ShaderReplacer::~ShaderReplacer() {
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -1141,15 +1215,49 @@ ShaderReplacer::~ShaderReplacer() {
   for (std::thread& t : workers_) t.join();
 }
 
+// pgr4_native_shader_replace_fast_lookup: a whole file in one read (false: none, or not all of it).
+template <class Bytes>
+static bool ReadWhole(const std::filesystem::path& path, Bytes& out) {
+  std::FILE* f = _wfopen(path.c_str(), L"rb");
+  if (!f) return false;
+  bool ok = false;
+  if (_fseeki64(f, 0, SEEK_END) == 0) {
+    const int64_t size = _ftelli64(f);
+    if (size >= 0 && _fseeki64(f, 0, SEEK_SET) == 0) {
+      out.resize(size_t(size));
+      ok = std::fread(out.data(), 1, out.size(), f) == out.size();
+    }
+  }
+  std::fclose(f);
+  return ok;
+}
+
 std::vector<uint8_t> ShaderReplacer::Compile(const DxbcShader::Translation& translation,
-                                             uint64_t hash, bool cache_only) {
+                                             uint64_t hash, bool cache_only, LookupTally* parts) {
   std::vector<uint8_t> code;
+  // pgr4_native_shader_replace_fast_lookup: a cache-only lookup's (Get's) files read in one piece,
+  // the included files' hash kept for the epoch.
+  const bool fast = cache_only && REXCVAR_GET(pgr4_native_shader_replace_fast_lookup);
+  auto tp = std::chrono::steady_clock::now();
+  const auto part = [&](uint64_t LookupTally::*field) {  // development: the probe's parts
+    const auto now = std::chrono::steady_clock::now();
+    if (parts)
+      parts->*field +=
+          uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(now - tp).count());
+    tp = now;
+  };
 
   char file[32];
   std::snprintf(file, sizeof(file), "%016llX.ps.hlsl", static_cast<unsigned long long>(hash));
   const std::filesystem::path path = dir_ / file;
-  std::ifstream f(path, std::ios::binary);
-  std::string body((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  std::string body;
+  if (fast) {
+    if (!ReadWhole(path, body)) body.clear();
+  } else {
+    std::ifstream f(path, std::ios::binary);
+    body.assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+  }
+  part(&LookupTally::body_us);
   std::string prelude, main;
   if (body.empty() ||
       !MakePrelude(translation, &prelude, &main, UsesFogVolume(hash), UsesFogShader(hash))) {
@@ -1165,7 +1273,21 @@ std::vector<uint8_t> ShaderReplacer::Compile(const DxbcShader::Translation& tran
   // The bytecode of this source and of the files it may include (*.hlsli) from an earlier run:
   // <dir>\cache\<key>.cso.
   uint64_t key = XXH3_64bits(source.data(), source.size());
-  {
+  part(&LookupTally::prelude_us);
+  // The included files, hashed after the source (XXH3 seeded with the key so far): their texts
+  // kept for the epoch (pgr4_native_shader_replace_fast_lookup), else the folder scanned and each
+  // read, as before.
+  std::shared_ptr<const std::vector<std::string>> texts;
+  uint64_t epoch = 0;
+  if (fast) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    epoch = files_epoch_;
+    if (include_texts_ && includes_epoch_ == epoch) texts = include_texts_;
+  }
+  if (texts) {
+    if (parts) ++parts->includes_kept;
+  } else {
+    auto read = std::make_shared<std::vector<std::string>>();
     std::error_code ec;
     std::vector<std::filesystem::path> includes;
     for (const auto& entry : std::filesystem::directory_iterator(dir_, ec))
@@ -1173,21 +1295,40 @@ std::vector<uint8_t> ShaderReplacer::Compile(const DxbcShader::Translation& tran
     std::sort(includes.begin(), includes.end());
     for (const auto& include : includes) {
       std::ifstream in(include, std::ios::binary);
-      const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-      key = XXH3_64bits_withSeed(text.data(), text.size(), key);
+      read->emplace_back(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
+    texts = read;
+    if (fast) {  // kept unless a reload came meanwhile
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (files_epoch_ == epoch) {
+        include_texts_ = texts;
+        includes_epoch_ = epoch;
+      }
     }
   }
+  for (const std::string& text : *texts) key = XXH3_64bits_withSeed(text.data(), text.size(), key);
+  part(&LookupTally::includes_us);
   char cached_name[32];
   std::snprintf(cached_name, sizeof(cached_name), "%016llX.cso",
                 static_cast<unsigned long long>(key));
   const std::filesystem::path cached = dir_ / "cache" / cached_name;
-  {
+  if (fast) {
+    if (ReadWhole(cached, code) && !code.empty()) {
+      part(&LookupTally::cso_us);
+      return code;
+    }
+    code.clear();
+  } else {
     std::ifstream in(cached, std::ios::binary);
     if (in) {
       code.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
-      if (!code.empty()) return code;
+      if (!code.empty()) {
+        part(&LookupTally::cso_us);
+        return code;
+      }
     }
   }
+  part(&LookupTally::cso_us);
   if (cache_only) return code;
   const pD3DCompile compile = D3DCompiler();
   Microsoft::WRL::ComPtr<ID3DBlob> blob, errors;

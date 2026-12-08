@@ -471,6 +471,22 @@ index 42cdddb..547df6e 100644
    }
  }
  #endif
+diff --git a/include/rex/audio/flags.h b/include/rex/audio/flags.h
+index c2f70ba..f5f724d 100644
+--- a/include/rex/audio/flags.h
++++ b/include/rex/audio/flags.h
+@@ -14,4 +14,11 @@
+ #include <rex/cvar.h>
+ 
+ REXCVAR_DECLARE(bool, audio_mute);
++REXCVAR_DECLARE(bool, audio_mute_unfocused);
++
++namespace rex::audio {
++/// Local change (pgr4 project): the game's window has the focus or not (ReXApp's focus events),
++/// for audio_mute_unfocused. Focused until told otherwise.
++void SetAppFocused(bool focused);
++}  // namespace rex::audio
+ REXCVAR_DECLARE(bool, ffmpeg_verbose);
 diff --git a/include/rex/audio/limiter.h b/include/rex/audio/limiter.h
 new file mode 100644
 index 0000000..9d22bf3
@@ -1329,25 +1345,102 @@ index 4d85a2b..81f5a79 100644
                                  bool invalidated_by_gpu);
    typedef void* WatchHandle;
 diff --git a/include/rex/input/input.h b/include/rex/input/input.h
-index 96520b8..a3d4568 100644
+index 96520b8..73c6a3b 100644
 --- a/include/rex/input/input.h
 +++ b/include/rex/input/input.h
-@@ -15,6 +15,10 @@
+@@ -15,6 +15,18 @@
  
  namespace rex::input {
  
 +// Local change (pgr4 project): whether the first connected controller is a PlayStation one
 +// (SDL's gamepad type PS3, PS4 or PS5), for the button icons the title shows.
 +bool PlayStationLayout();
++// Local change (pgr4 project, 05/12/2026): whether a connected controller is a DualSense (SDL's
++// gamepad type PS5, the DualSense Edge too), the one with adaptive triggers.
++bool DualSenseConnected();
++// Local change (pgr4 project, 08/12/2026): how many times a physical controller has left guest
++// user `user` (the slot the title reads it as) since start. Synthetic devices (the keyboard, the
++// idle NOP device) are not counted: they keep answering on user 0, so the title itself never sees
++// player one's pad go.
++uint32_t PadUnplugCount(uint32_t user);
 +
  // XInput's published thresholds.
  constexpr int32_t X_INPUT_GAMEPAD_LEFT_THUMB_DEADZONE = 7849;
  constexpr int32_t X_INPUT_GAMEPAD_RIGHT_THUMB_DEADZONE = 8689;
+diff --git a/include/rex/input/input_driver.h b/include/rex/input/input_driver.h
+index 52116f1..d0ccaf0 100644
+--- a/include/rex/input/input_driver.h
++++ b/include/rex/input/input_driver.h
+@@ -46,6 +46,25 @@ class InputDriver {
+ 
+   virtual void OnWindowAvailable(rex::ui::Window* /*window*/) {}
+ 
++  // Local change (pgr4 project, 04/12/2026): the impulse triggers' two motors (0-65535), which
++  // XInput's vibration has no room for, held until changed. Drivers without them ignore it.
++  virtual void SetDeviceTriggerVibration(DeviceId /*id*/, uint16_t /*left*/, uint16_t /*right*/) {}
++  // Local change (pgr4 project, 04/12/2026, issue 43): a DualSense's adaptive triggers, as the
++  // bytes SDL_SendGamepadEffect takes (SDL's DS5EffectsState_t, up to 47), held until changed;
++  // release is what frees them (sent at closing). Drivers and pads without them ignore it.
++  virtual void SetDeviceTriggerEffect(DeviceId /*id*/, const uint8_t* /*effect*/,
++                                      const uint8_t* /*release*/, size_t /*size*/) {}
++  // Local change (pgr4 project, 06/12/2026, haptics v2): whether the device is a PS5 pad
++  // (DualSense), for the title's per-pad haptics. Drivers without such pads answer false.
++  virtual bool DeviceIsPs5(DeviceId /*id*/) { return false; }
++  // Local change (pgr4 project, 06/12/2026, haptics v2): the title drives the device's motors
++  // itself: its levels are sent as given, without any device-side reshaping, until cleared.
++  virtual void SetDeviceTitleRaw(DeviceId /*id*/, bool /*raw*/) {}
++  // Local change (pgr4 project, 06/12/2026): a PS5 pad's motors go out with its audio haptics left
++  // on (the sounds the title plays to the pad's USB audio endpoint keep reaching the actuators), as
++  // Custom Shaders Patch sends them while its haptics stream runs. Only with SetDeviceTitleRaw.
++  virtual void SetDeviceAudioHapticsKept(DeviceId /*id*/, bool /*kept*/) {}
++
+   void set_is_active_callback(std::function<bool()> is_active_callback) {
+     is_active_callback_ = is_active_callback;
+   }
 diff --git a/include/rex/input/input_system.h b/include/rex/input/input_system.h
-index 0c27eed..10ad642 100644
+index 0c27eed..c9791b9 100644
 --- a/include/rex/input/input_system.h
 +++ b/include/rex/input/input_system.h
-@@ -66,6 +66,15 @@ class InputSystem : public system::IInputSystem {
+@@ -14,6 +14,7 @@
+ #include <atomic>
+ #include <bitset>
+ #include <memory>
++#include <mutex>
+ #include <utility>
+ #include <vector>
+ 
+@@ -51,6 +52,30 @@ class InputSystem : public system::IInputSystem {
+   /// GetState for the emulator's own UI, which reads while the guest is blocked.
+   X_RESULT GetStateForUI(uint32_t user_index, X_INPUT_STATE* out_state);
+   X_RESULT SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration);
++  /// Local change (pgr4 project): the impulse triggers' motors (0-65535) of every pad on this
++  /// user, held until changed; zero while vibration is off (ToggleVibration).
++  void SetTriggerVibration(uint32_t user_index, uint16_t left, uint16_t right);
++  /// Local change (pgr4 project, 06/12/2026, haptics v2): the title's own haptics for a user, from
++  /// any thread (rex_input_title_haptics). While own is true the guest's SetState no longer moves
++  /// the user's motors and the given levels (0-65535) reach the pads as they are; own false stops
++  /// the motors and the impulse triggers and gives the motors back to the guest.
++  void SetTitleHaptics(uint32_t user_index, bool own, uint16_t low, uint16_t high, uint16_t left,
++                       uint16_t right);
++  /// Local change (pgr4 project, 06/12/2026): the user's PS5 pads send the title's motors with their
++  /// audio haptics left on (kept) or as SDL does (rex_input_title_audio_haptics), from any thread.
++  void SetTitleAudioHaptics(uint32_t user_index, bool kept);
++  /// Local change (pgr4 project, 06/12/2026, haptics v2): a DualSense's adaptive triggers
++  /// (SDL_SendGamepadEffect's bytes), held until changed, from any thread
++  /// (rex_input_title_trigger_effect), on the user's PS5 pads.
++  void SetTitleTriggerEffect(uint32_t user_index, const uint8_t* effect, const uint8_t* release,
++                             size_t size);
++  /// Local change (pgr4 project, 06/12/2026, haptics v2): 0 no pad, 1 a pad, 2 a PS5 pad, for the
++  /// user's pads as of the guest's last read (rex_input_title_pad_kind).
++  int TitlePadKind(uint32_t user_index) const;
++  /// Local change (pgr4 project, 06/12/2026, haptics from scratch): the levels (0-65535) the guest
++  /// last gave XInputSetState for a user, as it gave them (before the vibration switch), owned or
++  /// not, and how many calls so far (rex_input_title_game_levels), from any thread.
++  uint32_t TitleGameLevels(uint32_t user_index, uint16_t* low, uint16_t* high) const;
+   X_RESULT GetKeystroke(uint32_t user_index, uint32_t flags, X_INPUT_KEYSTROKE* out_keystroke);
+ 
+   /// While any blocker is held the guest reads a neutral pad. Buttons still
+@@ -66,6 +91,15 @@ class InputSystem : public system::IInputSystem {
    /// Guest user whose device most recently produced a button press.
    uint32_t GetLastUsedUser() const { return last_used_user_; }
  
@@ -1363,15 +1456,29 @@ index 0c27eed..10ad642 100644
   private:
    using JoystickValue = std::pair<uint16_t, uint16_t>;
    /// Re-enumerates every driver and notifies the assignment when the set
-@@ -80,6 +89,7 @@ class InputSystem : public system::IInputSystem {
+@@ -80,6 +114,21 @@ class InputSystem : public system::IInputSystem {
    void UpdateConnectedUser(uint32_t user_index, bool connected);
    void AdjustDeadzoneLevels(uint32_t user_index, X_INPUT_GAMEPAD* gamepad) const;
    X_INPUT_VIBRATION ModifyVibrationLevel(const X_INPUT_VIBRATION* vibration) const;
 +  void NoteGuestPad(const X_INPUT_GAMEPAD& gamepad);
++  // Local change (pgr4 project, 06/12/2026, haptics v2): each user's physical pads as the guest's
++  // thread last saw them, for SetTitleHaptics from another thread (devices_ and the assignment
++  // are the guest thread's alone). Under title_mutex_.
++  void PublishTitleTargets();
++  struct TitleTarget {
++    InputDriver* driver;
++    DeviceId id;
++    bool ps5;
++  };
++  mutable std::mutex title_mutex_;
++  std::array<std::vector<TitleTarget>, kMaxGuestUsers> title_targets_;
++  std::array<bool, kMaxGuestUsers> title_owned_ = {};
++  std::array<uint16_t, kMaxGuestUsers> title_game_low_ = {}, title_game_high_ = {};
++  std::array<uint32_t, kMaxGuestUsers> title_game_calls_ = {};
  
    rex::ui::Window* window_ = nullptr;
  
-@@ -101,6 +111,7 @@ class InputSystem : public system::IInputSystem {
+@@ -101,6 +150,7 @@ class InputSystem : public system::IInputSystem {
    std::atomic<int> ui_input_blockers_{0};
    // Masked out per user until the guest sees them released.
    std::array<uint16_t, kMaxGuestUsers> consumed_buttons_ = {};
@@ -1380,14 +1487,15 @@ index 0c27eed..10ad642 100644
  
  /// Create a default InputSystem with SDL + MnK + NOP drivers.
 diff --git a/include/rex/input/sdl/sdl_input_driver.h b/include/rex/input/sdl/sdl_input_driver.h
-index be1f9b8..83ec027 100644
+index be1f9b8..acfa965 100644
 --- a/include/rex/input/sdl/sdl_input_driver.h
 +++ b/include/rex/input/sdl/sdl_input_driver.h
-@@ -11,12 +11,15 @@
+@@ -11,12 +11,16 @@
  
  #pragma once
  
 -#include <atomic>
++#include <array>
 +#include <chrono>
 +#include <memory>
  #include <mutex>
@@ -1401,8 +1509,33 @@ index be1f9b8..83ec027 100644
  
  #include <SDL3/SDL.h>
  
-@@ -60,6 +63,10 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
+@@ -27,6 +31,8 @@
  
+ namespace rex::input::sdl {
+ 
++class WgiVibration;  // Local change (pgr4 project): src/input/sdl/wgi_vibration.h
++
+ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener {
+  public:
+   explicit SDLInputDriver(rex::ui::Window* window, size_t window_z_order);
+@@ -42,6 +48,12 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
+   X_RESULT GetDeviceKeystroke(DeviceId id, uint32_t flags,
+                               X_INPUT_KEYSTROKE* out_keystroke) override;
+   void OnWindowAvailable(rex::ui::Window* window) override;
++  void SetDeviceTriggerVibration(DeviceId id, uint16_t left, uint16_t right) override;
++  void SetDeviceTriggerEffect(DeviceId id, const uint8_t* effect, const uint8_t* release,
++                              size_t size) override;
++  bool DeviceIsPs5(DeviceId id) override;
++  void SetDeviceTitleRaw(DeviceId id, bool raw) override;
++  void SetDeviceAudioHapticsKept(DeviceId id, bool kept) override;
+ 
+  private:
+   enum class RepeatState {
+@@ -58,8 +70,13 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
+     uint32_t repeat_time;
+   };
+ 
++  static constexpr size_t kEffectSize = 47;  // SDL's DS5EffectsState_t
    struct ControllerState {
      SDL_Gamepad* sdl;
 +    SDL_JoystickID instance_id;
@@ -1412,7 +1545,7 @@ index be1f9b8..83ec027 100644
      X_INPUT_CAPABILITIES caps;
      X_INPUT_STATE state;
      bool state_changed;
-@@ -67,6 +74,15 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
+@@ -67,6 +84,58 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
      DeviceId id;
      // Per pad rather than per guest user, so it survives reassignment.
      KeystrokeState keystroke;
@@ -1420,15 +1553,58 @@ index be1f9b8..83ec027 100644
 +    uint16_t vibration_low;
 +    uint16_t vibration_high;
 +    bool vibration_pending;
++    // Local change (pgr4 project): the impulse triggers' motors, sent by the next Poll too.
++    uint16_t trigger_left;
++    uint16_t trigger_right;
++    bool trigger_pending;
++    bool xinput;  // read through SDL's XInput driver (GUID byte 14 'x'): WGI may vibrate it
++    // Local change (pgr4 project): a DualSense's adaptive triggers (SDL_SendGamepadEffect's
++    // bytes), sent by Poll when changed, again a second after a refusal; release at closing.
++    bool ps5;  // SDL_GAMEPAD_TYPE_PS5
++    std::array<uint8_t, kEffectSize> effect;
++    std::array<uint8_t, kEffectSize> effect_release;
++    std::array<uint8_t, kEffectSize> effect_sent;
++    size_t effect_size;
++    bool effect_pending;
++    bool effect_sent_known;
++    uint64_t effect_retry_ms;  // SDL_GetTicks
++    // Local change (pgr4 project, 04/12/2026): a PS5 pad's motors as SDL last took them (0-65535),
++    // when (SDL_GetTicks), and SDL's rumble mode for it (SDL_hidapi_ps5.c's enhanced_rumble).
++    uint16_t motors_low_sent;
++    uint16_t motors_high_sent;
++    uint64_t motors_sent_ms;
++    bool enhanced_rumble;
++    // Local change (pgr4 project, 06/12/2026, haptics v2): the title drives the motors itself
++    // (SetDeviceTitleRaw): its levels go out as given, none of the PS5 reshaping above.
++    bool title_raw;
++    // Local change (pgr4 project, 06/12/2026): the title keeps the pad's audio haptics on with
++    // its motors (SetDeviceAudioHapticsKept), as CSP sends them; sdl_cleared once SDL's own
++    // rumble has been stopped for it.
++    bool audio_kept;
++    bool audio_kept_sdl_cleared;
++  };
++  struct Effect {
++    SDL_Gamepad* sdl;
++    SDL_JoystickID instance_id;
++    std::array<uint8_t, kEffectSize> bytes;
++    size_t size;
 +  };
 +  struct Rumble {
 +    SDL_Gamepad* sdl;
 +    uint16_t low;
 +    uint16_t high;
++    // Local change (pgr4 project).
++    SDL_JoystickID instance_id;
++    uint16_t trigger_left;
++    uint16_t trigger_right;
++    bool triggers;  // the triggers changed
++    bool xinput;
++    bool title_raw;  // haptics v2: sent as given
++    bool audio_kept;  // SetDeviceAudioHapticsKept
    };
  
    // WindowListener
-@@ -75,33 +91,41 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
+@@ -75,35 +144,51 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
    void OnGotFocus(rex::ui::UISetupEvent& e) override;
  
    void HandleEvent(const SDL_Event& event);
@@ -1481,9 +1657,19 @@ index be1f9b8..83ec027 100644
    std::vector<SDL_Event> pending_events_;
 +  std::vector<SDL_Event> device_events_;  // Poll's
 +  std::vector<Rumble> rumbles_;           // Poll's
++  std::vector<Effect> effects_;           // Poll's (local change, pgr4 project)
    // Never rewound, so a handle held past a disconnect resolves to nothing.
    uint64_t next_device_id_ = 1;
++  // Local change (pgr4 project, Windows): the XInput pads' four motors through
++  // Windows.Gaming.Input (wgi_vibration.h). Poll's, made on its first use.
++  std::unique_ptr<WgiVibration> wgi_;
++  // SDL_RumbleGamepadTriggers' last answer for each pad, logged when it changes. Poll's.
++  std::vector<std::pair<SDL_JoystickID, bool>> trigger_answers_;
++  // SDL_SendGamepadEffect's last answer for each pad, logged when it changes. Poll's.
++  std::vector<std::pair<SDL_JoystickID, bool>> effect_answers_;
  };
+ 
+ }  // namespace rex::input::sdl
 diff --git a/include/rex/kernel/xam/apps/xmp_app.h b/include/rex/kernel/xam/apps/xmp_app.h
 index d939d62..500d3a7 100644
 --- a/include/rex/kernel/xam/apps/xmp_app.h
@@ -4154,13 +4340,14 @@ index 0000000..148c773
 +
 +}  // namespace rex::audio
 diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
-index 20a2cd8..c39497d 100644
+index 20a2cd8..499cea3 100644
 --- a/src/audio/sdl/sdl_audio_driver.cpp
 +++ b/src/audio/sdl/sdl_audio_driver.cpp
-@@ -11,25 +11,162 @@
+@@ -11,25 +11,214 @@
  
  #include <algorithm>
  #include <array>
++#include <atomic>
 +#include <chrono>
 +#include <cmath>
 +#include <cstdio>
@@ -4185,6 +4372,15 @@ index 20a2cd8..c39497d 100644
 +#include <fmt/format.h>
  
  REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
++// Local change (pgr4 project, 04/12/2026, Tazz: « que le son se mute quand le jeu est pas en
++// premier plan »): while the game's window has not the focus (another window in front, or
++// minimized), the output is silent as with audio_mute: the guest's frames still taken at their
++// pace and silence put in their place, the host's (the music player's) at a gain of 0, so the
++// stream and the game run as before and nothing is held back for the return. Read at each
++// device callback (live).
++REXCVAR_DEFINE_BOOL(audio_mute_unfocused, true, "Audio",
++                    "Mute audio output while the game's window has not the focus (local change, "
++                    "pgr4 project; live)");
 +REXCVAR_DEFINE_BOOL(audio_channel_probe, false, "Audio",
 +                    "Development: each guest 5.1 channel's level, in the log every half second");
 +// Local change (pgr4 project, 26/11/2026, docs/audit_audio.md n° 4): the output's peaks held under
@@ -4206,6 +4402,48 @@ index 20a2cd8..c39497d 100644
 +                      "Development: the device output's probe folder (log and WAVs); empty: off");
 +
 +namespace rex::audio {
++
++namespace {
++// audio_mute_unfocused: the focus (SetAppFocused), and what the callbacks did while it was away:
++// their count and the guest frames taken in silence, logged when it comes back (none in more
++// than a second away: the stream stopped, a FAULT).
++std::atomic<bool> g_app_focused{true};
++std::atomic<bool> g_muted_unfocused{false};
++std::atomic<uint32_t> g_unfocused_callbacks{0}, g_unfocused_frames{0};
++std::chrono::steady_clock::time_point g_unfocused_since;  // the focus thread's alone
++}  // namespace
++
++void SetAppFocused(bool focused) {
++  if (g_app_focused.exchange(focused) == focused) return;
++  const bool mute = REXCVAR_GET(audio_mute_unfocused);
++  if (!focused) {
++    g_unfocused_callbacks.store(0, std::memory_order_relaxed);
++    g_unfocused_frames.store(0, std::memory_order_relaxed);
++    g_unfocused_since = std::chrono::steady_clock::now();
++    REXAPU_INFO("audio: the window lost the focus: {}", mute ? "output muted (audio_mute_unfocused)"
++                                                            : "output kept (audio_mute_unfocused off)");
++    return;
++  }
++  const double away = std::chrono::duration<double>(std::chrono::steady_clock::now() -
++                                                    g_unfocused_since).count();
++  const uint32_t callbacks = g_unfocused_callbacks.load(std::memory_order_relaxed);
++  const uint32_t frames = g_unfocused_frames.load(std::memory_order_relaxed);
++  const bool was_muted = g_muted_unfocused.load(std::memory_order_relaxed);
++  REXAPU_INFO("audio: the window has the focus again after {:.1f} s: {} device callbacks, {} guest "
++              "frames taken meanwhile ({}){}",
++              away, callbacks, frames, was_muted ? "silenced" : "played",
++              away > 1.0 && callbacks == 0 ? ": FAULT the stream stopped while away" : "");
++}
++
++namespace {
++// The output silenced: audio_mute, or audio_mute_unfocused while the window has not the focus.
++bool OutputMuted() {
++  const bool away = !g_app_focused.load(std::memory_order_relaxed);
++  const bool muted_away = away && REXCVAR_GET(audio_mute_unfocused);
++  g_muted_unfocused.store(muted_away, std::memory_order_relaxed);
++  return REXCVAR_GET(audio_mute) || muted_away;
++}
++}  // namespace
 +
 +namespace {
 +std::mutex g_probe_extra_mutex;
@@ -4322,7 +4560,7 @@ index 20a2cd8..c39497d 100644
  
  SDLAudioDriver::~SDLAudioDriver() {
    assert_true(frames_queued_.empty());
-@@ -49,6 +186,10 @@ bool SDLAudioDriver::Initialize() {
+@@ -49,6 +238,10 @@ bool SDLAudioDriver::Initialize() {
    }
    sdl_initialized_ = true;
  
@@ -4333,7 +4571,7 @@ index 20a2cd8..c39497d 100644
    SDL_AudioSpec desired_spec = {};
    SDL_AudioSpec obtained_spec = {};
    desired_spec.freq = frame_frequency_;
-@@ -93,6 +234,9 @@ bool SDLAudioDriver::Initialize() {
+@@ -93,6 +286,9 @@ bool SDLAudioDriver::Initialize() {
      }
    }
  
@@ -4343,7 +4581,7 @@ index 20a2cd8..c39497d 100644
    // The endpoint layout decides which mix the callback runs, and it is the
    // first thing worth knowing when a report says the balance is wrong on one
    // speaker setup and right on another.
-@@ -109,25 +253,83 @@ bool SDLAudioDriver::Initialize() {
+@@ -109,25 +305,83 @@ bool SDLAudioDriver::Initialize() {
    return true;
  }
  
@@ -4433,7 +4671,7 @@ index 20a2cd8..c39497d 100644
      sdl_submit_count++;
    }
  
-@@ -138,6 +340,18 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
+@@ -138,6 +392,18 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
    }
  }
  
@@ -4452,10 +4690,12 @@ index 20a2cd8..c39497d 100644
  void SDLAudioDriver::Shutdown() {
    if (sdl_stream_) {
      SDL_DestroyAudioStream(sdl_stream_);
-@@ -166,8 +380,16 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+@@ -166,8 +432,18 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
      return;
    }
    const auto driver = static_cast<SDLAudioDriver*>(userdata);
++  if (!g_app_focused.load(std::memory_order_relaxed))
++    g_unfocused_callbacks.fetch_add(1, std::memory_order_relaxed);  // audio_mute_unfocused's probe
 +  if (driver->need_format_conversion_) {
 +    driver->PutGuestFrames(stream, additional_amount);
 +  } else {
@@ -4470,7 +4710,7 @@ index 20a2cd8..c39497d 100644
    const int len = static_cast<int>(sizeof(float) * sample_count);
    float* data = SDL_stack_alloc(float, sample_count);
    if (!data) {
-@@ -178,48 +400,164 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+@@ -178,48 +454,166 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
    const StereoFold fold = GetStereoFold();
    const SurroundMix mix = GetSurroundMix();
    const float gain = GetOutputGain();
@@ -4513,7 +4753,7 @@ index 20a2cd8..c39497d 100644
 +    if (probe) {
 +      // Before: what reaches the clip or the limiter, unclamped.
 +      const float* pre = data;
-+      if (guest && !limit && !REXCVAR_GET(audio_mute)) {
++      if (guest && !limit && !OutputMuted()) {
 +        probe_scratch_.resize(sample_count);
 +        convert(probe_scratch_.data(), guest, false);
 +        pre = probe_scratch_.data();
@@ -4619,9 +4859,12 @@ index 20a2cd8..c39497d 100644
      } else {
 -      auto buffer = driver->frames_queued_.front();
 -      driver->frames_queued_.pop();
+-      if (REXCVAR_GET(audio_mute)) {
 +      auto buffer = frames_queued_.front();
 +      frames_queued_.pop();
-       if (REXCVAR_GET(audio_mute)) {
++      if (!g_app_focused.load(std::memory_order_relaxed))
++        g_unfocused_frames.fetch_add(1, std::memory_order_relaxed);
++      if (OutputMuted()) {
          std::memset(data, 0, len);
        } else {
 -        switch (driver->sdl_device_channels_) {
@@ -4655,14 +4898,14 @@ index 20a2cd8..c39497d 100644
        assert_true(ret);
        additional_amount -= len;
      }
-@@ -227,4 +565,34 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
+@@ -227,4 +621,34 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
    SDL_stack_free(data);
  }
  
 +void SDLAudioDriver::PutHostFrames(SDL_AudioStream* stream, int additional_amount) {
 +  // The stream applies the gain when the device pulls, so a volume change
 +  // reaches what is already queued and the frames need no copy here.
-+  const float gain = REXCVAR_GET(audio_mute)
++  const float gain = OutputMuted()
 +                         ? 0.0f
 +                         : volume_.load(std::memory_order_relaxed) * GetOutputGain();
 +  if (gain != applied_gain_ && SDL_SetAudioStreamGain(stream, gain)) {
@@ -8374,19 +8617,36 @@ index 001f36b..66b8936 100644
      return CommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(reader, packet, count);
    }
  
+diff --git a/src/input/CMakeLists.txt b/src/input/CMakeLists.txt
+index 3ea3535..77232d5 100644
+--- a/src/input/CMakeLists.txt
++++ b/src/input/CMakeLists.txt
+@@ -30,7 +30,9 @@ target_include_directories(rexinput PUBLIC
+     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
+ )
+ if(WIN32)
+-    target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp xinput/xinput_input_driver.cpp)
++    # sdl/wgi_vibration.cpp: local change (pgr4 project), the impulse triggers.
++    target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp sdl/wgi_vibration.cpp
++                   xinput/xinput_input_driver.cpp)
+ else()
+     target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp)
+ endif()
 diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
-index 40740ee..c0d389e 100644
+index 40740ee..6f86cba 100644
 --- a/src/input/input_system.cpp
 +++ b/src/input/input_system.cpp
-@@ -11,6 +11,7 @@
+@@ -10,7 +10,9 @@
+  */
  
  #include <algorithm>
++#include <atomic>
  #include <cmath>
 +#include <cstdlib>
  #include <cstring>
  
  #include <rex/dbg.h>
-@@ -24,6 +25,7 @@
+@@ -24,6 +26,7 @@
  #include <rex/input/state_merge.h>
  #include <rex/input/xinput/xinput_input_driver.h>
  #include <rex/logging.h>
@@ -8394,7 +8654,142 @@ index 40740ee..c0d389e 100644
  #include <rex/system/kernel_state.h>
  
  REXCVAR_DEFINE_STRING(input_backend, "sdl", "Input", "Input backend: sdl, xinput")
-@@ -290,9 +292,29 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+@@ -51,8 +54,15 @@ constexpr uint32_t kSyntheticOrdinal = UINT32_MAX;
+ // XN_SYS_INPUTDEVICESCHANGED
+ constexpr uint32_t kXNotificationSystemInputDevicesChanged = 0x00000012;
+ 
++// Local change (pgr4 project, 08/12/2026): see PadUnplugCount.
++std::atomic<uint32_t> g_pad_unplugs[kMaxGuestUsers]{};
++
+ }  // namespace
+ 
++uint32_t PadUnplugCount(uint32_t user) {
++  return user < kMaxGuestUsers ? g_pad_unplugs[user].load(std::memory_order_relaxed) : 0;
++}
++
+ InputSystem::InputSystem(rex::ui::Window* window) : window_(window) {}
+ 
+ InputSystem::~InputSystem() = default;
+@@ -156,6 +166,11 @@ void InputSystem::RefreshDevices() {
+                      [&](const DeviceInfo& d) { return d.id == old.id; })) {
+       active_devices_.Forget(old.id);
+       changed = true;
++      // Local change (pgr4 project, 08/12/2026): PadUnplugCount, a physical pad gone from its slot.
++      if (!old.synthetic && old.ordinal < kMaxGuestUsers) {
++        g_pad_unplugs[old.ordinal].fetch_add(1, std::memory_order_relaxed);
++        REXLOG_INFO("Controller unplugged from slot {} ({}).", old.ordinal, old.name);
++      }
+     }
+   }
+ 
+@@ -178,6 +193,106 @@ void InputSystem::RefreshDevices() {
+   if (changed && assignment_) {
+     assignment_->OnDevicesChanged(devices_);
+   }
++  if (changed) {
++    PublishTitleTargets();
++  }
++}
++
++// Local change (pgr4 project, 06/12/2026, haptics v2): see the header. On the guest's thread.
++void InputSystem::PublishTitleTargets() {
++  std::array<std::vector<TitleTarget>, kMaxGuestUsers> targets;
++  if (assignment_) {
++    std::vector<DeviceId> ids;
++    for (uint32_t user = 0; user < kMaxGuestUsers; ++user) {
++      assignment_->DevicesForUser(user, ids);
++      for (DeviceId id : ids) {
++        InputDriver* driver = DriverForDevice(id);
++        const DeviceInfo* info = DeviceInfoFor(id);
++        if (!driver || !info || info->synthetic) {
++          continue;
++        }
++        targets[user].push_back({driver, id, driver->DeviceIsPs5(id)});
++      }
++    }
++  }
++  std::lock_guard<std::mutex> guard(title_mutex_);
++  for (uint32_t user = 0; user < kMaxGuestUsers; ++user) {
++    // A pad that left this user stops at once; one that came gets the levels on the next call.
++    for (const TitleTarget& old : title_targets_[user]) {
++      const bool kept = std::any_of(targets[user].begin(), targets[user].end(),
++                                    [&](const TitleTarget& t) { return t.id == old.id; });
++      if (!kept && title_owned_[user]) {
++        old.driver->SetDeviceTitleRaw(old.id, false);
++      }
++    }
++    title_targets_[user] = std::move(targets[user]);
++  }
++}
++
++void InputSystem::SetTitleHaptics(uint32_t user_index, bool own, uint16_t low, uint16_t high,
++                                  uint16_t left, uint16_t right) {
++  if (user_index >= kMaxGuestUsers) {
++    return;
++  }
++  if (!REXCVAR_GET(vibration)) {
++    low = high = left = right = 0;
++  }
++  std::lock_guard<std::mutex> guard(title_mutex_);
++  const bool was = title_owned_[user_index];
++  if (!own && !was) {
++    return;
++  }
++  title_owned_[user_index] = own;
++  for (const TitleTarget& t : title_targets_[user_index]) {
++    X_INPUT_VIBRATION v = {};
++    v.left_motor_speed = own ? low : 0;
++    v.right_motor_speed = own ? high : 0;
++    t.driver->SetDeviceTitleRaw(t.id, own);
++    t.driver->SetDeviceVibration(t.id, &v);
++    if (!t.ps5) {
++      t.driver->SetDeviceTriggerVibration(t.id, own ? left : 0, own ? right : 0);
++    }
++  }
++}
++
++void InputSystem::SetTitleAudioHaptics(uint32_t user_index, bool kept) {
++  if (user_index >= kMaxGuestUsers) {
++    return;
++  }
++  std::lock_guard<std::mutex> guard(title_mutex_);
++  for (const TitleTarget& t : title_targets_[user_index]) {
++    if (t.ps5) {
++      t.driver->SetDeviceAudioHapticsKept(t.id, kept);
++    }
++  }
++}
++
++void InputSystem::SetTitleTriggerEffect(uint32_t user_index, const uint8_t* effect,
++                                        const uint8_t* release, size_t size) {
++  if (user_index >= kMaxGuestUsers || !effect || !release) {
++    return;
++  }
++  if (!REXCVAR_GET(vibration)) {
++    effect = release;
++  }
++  std::lock_guard<std::mutex> guard(title_mutex_);
++  for (const TitleTarget& t : title_targets_[user_index]) {
++    if (t.ps5) {
++      t.driver->SetDeviceTriggerEffect(t.id, effect, release, size);
++    }
++  }
++}
++
++int InputSystem::TitlePadKind(uint32_t user_index) const {
++  if (user_index >= kMaxGuestUsers) {
++    return 0;
++  }
++  std::lock_guard<std::mutex> guard(title_mutex_);
++  const auto& targets = title_targets_[user_index];
++  if (targets.empty()) {
++    return 0;
++  }
++  return targets.front().ps5 ? 2 : 1;
+ }
+ 
+ InputDriver* InputSystem::DriverForDevice(DeviceId id) {
+@@ -290,9 +405,29 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
      out_state->gamepad.buttons = static_cast<uint16_t>(buttons & ~consumed_buttons_[user_index]);
    }
  
@@ -8424,7 +8819,68 @@ index 40740ee..c0d389e 100644
  X_RESULT InputSystem::GetStateForUI(uint32_t user_index, X_INPUT_STATE* out_state) {
    SCOPE_profile_cpu_f("hid");
    if (!assignment_) {
-@@ -523,3 +545,12 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
+@@ -365,6 +500,7 @@ void InputSystem::ToggleVibration() {
+   X_INPUT_VIBRATION silence = {};
+   for (uint32_t user_index = 0; user_index < kMaxGuestUsers; user_index++) {
+     SetState(user_index, &silence);
++    SetTriggerVibration(user_index, 0, 0);  // local change (pgr4 project): the triggers too
+   }
+ }
+ 
+@@ -426,6 +562,18 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
+   assignment_->DevicesForUser(user_index, ids);
+ 
+   const X_INPUT_VIBRATION modified = ModifyVibrationLevel(vibration);
++  // Local change (pgr4 project, 06/12/2026, haptics v2): the title drives this user's motors
++  // itself (SetTitleHaptics); the guest's levels are taken and dropped, as a pad that took them.
++  bool title_owned = false;
++  {
++    std::lock_guard<std::mutex> guard(title_mutex_);
++    title_owned = user_index < kMaxGuestUsers && title_owned_[user_index];
++    if (user_index < kMaxGuestUsers) {  // the guest's own levels, for the title (TitleGameLevels)
++      title_game_low_[user_index] = vibration->left_motor_speed;
++      title_game_high_[user_index] = vibration->right_motor_speed;
++      ++title_game_calls_[user_index];
++    }
++  }
+ 
+   // Every pad on this user belongs to the same player, so all of them buzz.
+   // Only pads decide the result: synthetic devices accept any vibration and
+@@ -441,7 +589,8 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
+       continue;
+     }
+     X_INPUT_VIBRATION per_device = modified;
+-    X_RESULT result = driver->SetDeviceVibration(id, &per_device);
++    X_RESULT result =
++        title_owned ? X_ERROR_SUCCESS : driver->SetDeviceVibration(id, &per_device);
+     if (info->synthetic) {
+       any_synthetic = true;
+       continue;
+@@ -459,6 +608,23 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
+   return any_synthetic ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
+ }
+ 
++void InputSystem::SetTriggerVibration(uint32_t user_index, uint16_t left, uint16_t right) {
++  if (!assignment_ || user_index >= kMaxGuestUsers) {
++    return;
++  }
++  if (!REXCVAR_GET(vibration)) {
++    left = 0;
++    right = 0;
++  }
++  std::vector<DeviceId> ids;
++  assignment_->DevicesForUser(user_index, ids);
++  for (DeviceId id : ids) {
++    if (auto* driver = DriverForDevice(id)) {
++      driver->SetDeviceTriggerVibration(id, left, right);
++    }
++  }
++}
++
+ X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
+                                    X_INPUT_KEYSTROKE* out_keystroke) {
+   SCOPE_profile_cpu_f("hid");
+@@ -523,3 +689,58 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
  }
  
  }  // namespace rex::input
@@ -8437,11 +8893,57 @@ index 40740ee..c0d389e 100644
 +  auto* input = runtime ? static_cast<rex::input::InputSystem*>(runtime->input_system()) : nullptr;
 +  return input ? input->TakeGuestPadSummary() : 0;
 +}
++
++// Local change (pgr4 project, 06/12/2026, haptics v2): InputSystem::SetTitleHaptics,
++// SetTitleTriggerEffect and TitlePadKind for the title's code, from any thread.
++static rex::input::InputSystem* TitleInputSystem() {
++  auto* kernel_state = REX_KERNEL_STATE();
++  auto* runtime = kernel_state ? kernel_state->emulator() : nullptr;
++  return runtime ? static_cast<rex::input::InputSystem*>(runtime->input_system()) : nullptr;
++}
++extern "C" void rex_input_title_haptics(uint32_t user_index, bool own, uint16_t low,
++                                        uint16_t high, uint16_t left, uint16_t right) {
++  if (auto* input = TitleInputSystem()) {
++    input->SetTitleHaptics(user_index, own, low, high, left, right);
++  }
++}
++extern "C" void rex_input_title_trigger_effect(uint32_t user_index, const uint8_t* effect,
++                                               const uint8_t* release, uint32_t size) {
++  if (auto* input = TitleInputSystem()) {
++    input->SetTitleTriggerEffect(user_index, effect, release, size);
++  }
++}
++extern "C" void rex_input_title_audio_haptics(uint32_t user_index, bool kept) {
++  if (auto* input = TitleInputSystem()) {
++    input->SetTitleAudioHaptics(user_index, kept);
++  }
++}
++extern "C" int rex_input_title_pad_kind(uint32_t user_index) {
++  auto* input = TitleInputSystem();
++  return input ? input->TitlePadKind(user_index) : 0;
++}
++uint32_t rex::input::InputSystem::TitleGameLevels(uint32_t user_index, uint16_t* low,
++                                                  uint16_t* high) const {
++  std::lock_guard<std::mutex> guard(title_mutex_);
++  if (user_index >= kMaxGuestUsers) {
++    return 0;
++  }
++  *low = title_game_low_[user_index];
++  *high = title_game_high_[user_index];
++  return title_game_calls_[user_index];
++}
++// Local change (pgr4 project, 06/12/2026, haptics from scratch): InputSystem::TitleGameLevels.
++extern "C" uint32_t rex_input_title_game_levels(uint32_t user_index, uint16_t* low,
++                                                uint16_t* high) {
++  auto* input = TitleInputSystem();
++  *low = *high = 0;
++  return input ? input->TitleGameLevels(user_index, low, high) : 0;
++}
 diff --git a/src/input/sdl/sdl_input_driver.cpp b/src/input/sdl/sdl_input_driver.cpp
-index 57f65c4..bf668d4 100644
+index 57f65c4..077ffae 100644
 --- a/src/input/sdl/sdl_input_driver.cpp
 +++ b/src/input/sdl/sdl_input_driver.cpp
-@@ -9,9 +9,11 @@
+@@ -9,9 +9,12 @@
   * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
   */
  
@@ -8449,17 +8951,26 @@ index 57f65c4..bf668d4 100644
  #include <algorithm>
  #include <array>
  #include <cctype>
++#include <cmath>
 +#include <cstring>
  #include <filesystem>
  #include <string_view>
  
-@@ -21,13 +23,30 @@
+@@ -21,18 +24,97 @@
  #include <rex/input/flags.h>
  #include <rex/input/sdl/sdl_input_driver.h>
  #include <rex/logging.h>
 +#include <rex/thread.h>
  #include <rex/ui/virtual_key.h>
  
++#ifdef _WIN32
++#include "wgi_vibration.h"
++#else
++namespace rex::input::sdl {
++class WgiVibration {};  // Windows.Gaming.Input is Windows' alone
++}  // namespace rex::input::sdl
++#endif
++
  REXCVAR_DEFINE_STRING(hid_mappings_file, "gamecontrollerdb.txt", "Input",
                        "Path to SDL gamecontroller mappings file");
  
@@ -8468,10 +8979,50 @@ index 57f65c4..bf668d4 100644
 +REXCVAR_DEFINE_BOOL(force_playstation_layout, false, "Input",
 +                    "Show the PlayStation button icons whatever the controller");
 +
++// Local change (pgr4 project, 04/12/2026, issue 43): the Xbox controllers SDL reads through
++// XInput get their four motors, the impulse triggers' too, through Windows.Gaming.Input
++// (wgi_vibration.h), shipped with Windows 10 and 11. Input stays on XInput; a pad WGI does not
++// find keeps SDL's rumble. Read at each Poll.
++REXCVAR_DEFINE_BOOL(vibration_wgi, true, "Input",
++                    "Xbox controllers: the vibration, impulse triggers included, sent through "
++                    "Windows.Gaming.Input (Windows)");
++
++// Local change (pgr4 project, 04/12/2026, Tazz: « avec la xbox je ressens bien tout [...] avec la
++// dual sense on ressent quasiment rien »): a DualSense's adaptive-trigger packets carry the motors
++// too. SDL stops a PS5 pad's motors by a report with its rumble bits off (SDL_hidapi_ps5.c,
++// HIDAPI_DriverPS5_UpdateEffects: « Leaving emulated rumble bits off will restore audio
++// haptics »), and a trigger packet (byte 0 0x0c) is such a report: each one silenced the motors
++// until their level next changed (SDL sends nothing for the same level), a knock's 255 held for a
++// second among them. Each packet now carries the motors SDL last took, with SDL's own bits for
++// them (byte 0 |= 0x02; firmware 2.24 or newer or a DualSense Edge: byte 38 |= 0x04, the levels
++// as they are; older: byte 0 |= 0x01, the levels halved, as SDL). No motors: as before. Read at
++// each Poll.
++REXCVAR_DEFINE_BOOL(vibration_ps5_effects_keep_motors, true, "Input",
++                    "DualSense: the adaptive-trigger packets carry the motors' vibration, so "
++                    "they no longer stop it");
++
++// Local change (pgr4 project, 04/12/2026, Tazz: « les vibreurs se ressentent vraiment bien sur la
++// manette xbox et quasiment pas avec la dualsense »): a DualSense has no motors; SDL hands its
++// firmware the two levels for its rumble emulation (SDL_hidapi_ps5.c: rumble_left = the low
++// frequency's, rumble_right = the high's, >> 8), and the light motor's comes out much weaker than
++// an Xbox pad's small motor: the strips (the light motor at 1) and the ground were sent in full
++// (the 17:49-17:53 test: max 65535 65535) and hardly felt. For a PS5 pad only, this share of the
++// light motor is added to the heavy one as l + s h (1 - l) (never above 1, never under the heavy
++// level asked); the light motor as it is. 0: off. The levels SDL takes also ride the adaptive
++// trigger packets (vibration_ps5_effects_keep_motors). Read at each Poll. 1 by default (Tazz,
++// 04/12/2026, tried at 1: « comme c'est là c'est bien »).
++REXCVAR_DEFINE_DOUBLE(vibration_ps5_light_to_heavy, 1.0, "Input",
++                      "DualSense: this share of the light motor added to the heavy one (0 off)");
++
 +namespace rex::input {
 +namespace {
 +std::atomic<bool> g_playstation_layout{false};
 +}
++// Local change (pgr4 project, 05/12/2026): rex::input::DualSenseConnected, any controller of SDL's
++// gamepad type PS5 (ControllerState::ps5), updated with the layout at each pad added or removed.
++std::atomic<bool> g_dualsense_connected{false};
++bool DualSenseConnected() { return g_dualsense_connected.load(std::memory_order_relaxed); }
++
 +bool PlayStationLayout() {
 +  return REXCVAR_GET(force_playstation_layout) ||
 +         g_playstation_layout.load(std::memory_order_relaxed);
@@ -8484,7 +9035,26 @@ index 57f65c4..bf668d4 100644
  namespace {
  
  // SDL clamps to SDL_MAX_RUMBLE_DURATION_MS, which is not a public constant.
-@@ -152,6 +171,52 @@ uint8_t GamepadSubType(SDL_Gamepad* gamepad) {
+ constexpr uint32_t kRumbleDurationMs = 0xFFFF;
+ 
++// Local change (pgr4 project, issue 43): what Poll gave each path when the triggers changed,
++// taken by the title's probe (rex_input_take_trigger_probe). Atomic: Poll writes, the title reads.
++struct TriggerProbe {
++  std::atomic<uint32_t> wgi{0}, wgi_failed{0}, sdl{0}, sdl_failed{0};
++  std::atomic<uint32_t> left_on{0}, right_on{0}, max_left{0}, max_right{0};
++  std::atomic<uint32_t> last_left{0}, last_right{0};
++};
++TriggerProbe g_trigger_probe;
++void ProbeMax(std::atomic<uint32_t>& a, uint32_t v) {
++  uint32_t c = a.load(std::memory_order_relaxed);
++  while (v > c && !a.compare_exchange_weak(c, v, std::memory_order_relaxed)) {
++  }
++}
++
+ const char* JoystickTypeName(SDL_JoystickType t) {
+   switch (t) {
+     case SDL_JOYSTICK_TYPE_UNKNOWN:
+@@ -152,6 +234,52 @@ uint8_t GamepadSubType(SDL_Gamepad* gamepad) {
    return SdlTypeToXInputSubType(SDL_GetJoystickType(SDL_GetGamepadJoystick(gamepad)),
                                  SDL_GetGamepadName(gamepad));
  }
@@ -8537,7 +9107,7 @@ index 57f65c4..bf668d4 100644
  
  }  // namespace
  
-@@ -159,12 +224,12 @@ SDLInputDriver::SDLInputDriver(rex::ui::Window* window, size_t window_z_order)
+@@ -159,12 +287,12 @@ SDLInputDriver::SDLInputDriver(rex::ui::Window* window, size_t window_z_order)
      : InputDriver(window, window_z_order),
        sdl_events_initialized_(false),
        SDL_Gamepad_initialized_(false),
@@ -8553,7 +9123,7 @@ index 57f65c4..bf668d4 100644
  
  X_STATUS SDLInputDriver::Setup() {
    if (!TestSDLVersion()) {
-@@ -187,36 +252,32 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
+@@ -187,36 +315,32 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
        sdl_events_initialized_ = true;
        pending_events_.reserve(64);
  
@@ -8602,7 +9172,7 @@ index 57f65c4..bf668d4 100644
  
        // Load custom controller mappings if available
        if (!REXCVAR_GET(hid_mappings_file).empty()) {
-@@ -235,6 +296,11 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
+@@ -235,6 +359,11 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
            }
          }
        }
@@ -8614,7 +9184,7 @@ index 57f65c4..bf668d4 100644
        REXLOG_INFO("SDL input driver initialized successfully");
      });
    }
-@@ -243,19 +309,20 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
+@@ -243,19 +372,40 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
  void SDLInputDriver::OnClosing(rex::ui::UIEvent&) {
    if (attached_window_) {
      attached_window_->RemoveListener(this);
@@ -8628,6 +9198,26 @@ index 57f65c4..bf668d4 100644
 +    {
 +      std::lock_guard<std::mutex> guard(controllers_mutex_);
 +      for (auto& controller : controllers_) {
++        // Local change (pgr4 project): a DualSense's triggers freed.
++        if (controller.ps5 && controller.effect_sent_known && controller.effect_size &&
++            !std::equal(controller.effect_release.begin(),
++                        controller.effect_release.begin() + controller.effect_size,
++                        controller.effect_sent.begin())) {
++          SDL_SendGamepadEffect(controller.sdl, controller.effect_release.data(),
++                                static_cast<int>(controller.effect_size));
++        }
++        // Local change (pgr4 project, 06/12/2026, SetDeviceAudioHapticsKept): a kept pad's motors
++        // run on Poll's own packet, SDL's rumble at 0 (no expiration), so SDL_CloseGamepad would
++        // not stop them (SDL_joystick.c, SDL_CloseJoystick: only with rumble_expiration). The
++        // same packet at 0 stops them, as SDL does for its own rumble.
++        if (controller.ps5 && controller.title_raw && controller.audio_kept) {
++          std::array<uint8_t, kEffectSize> stop = {};
++          stop[0] = 0x01;
++          const bool ok =
++              SDL_SendGamepadEffect(controller.sdl, stop.data(), static_cast<int>(stop.size()));
++          REXLOG_INFO("SDL pad {}: motors stopped at closing (audio haptics kept): {}{}",
++                      controller.instance_id, ok ? "sent" : "refused: ", ok ? "" : SDL_GetError());
++        }
 +        SDL_CloseGamepad(controller.sdl);
 +      }
 +      controllers_.clear();
@@ -8642,7 +9232,7 @@ index 57f65c4..bf668d4 100644
        SDL_QuitSubSystem(SDL_INIT_EVENTS);
        sdl_events_initialized_ = false;
      }
-@@ -273,18 +340,14 @@ void SDLInputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {
+@@ -273,18 +423,14 @@ void SDLInputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {
      return;
    }
  
@@ -8665,7 +9255,7 @@ index 57f65c4..bf668d4 100644
      info.synthetic = false;
      out.push_back(info);
    }
-@@ -297,19 +360,13 @@ X_RESULT SDLInputDriver::GetDeviceCapabilities(DeviceId id, uint32_t flags,
+@@ -297,19 +443,13 @@ X_RESULT SDLInputDriver::GetDeviceCapabilities(DeviceId id, uint32_t flags,
      return X_ERROR_BAD_ARGUMENTS;
    }
  
@@ -8686,7 +9276,7 @@ index 57f65c4..bf668d4 100644
    std::memcpy(out_caps, &controller->caps, sizeof(*out_caps));
  
    return X_ERROR_SUCCESS;
-@@ -320,11 +377,7 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+@@ -320,11 +460,7 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
  
    auto is_active = this->is_active();
  
@@ -8699,7 +9289,7 @@ index 57f65c4..bf668d4 100644
  
    auto controller = FindController(id);
    if (!controller) {
-@@ -351,22 +404,19 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+@@ -351,22 +487,87 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
  X_RESULT SDLInputDriver::SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration) {
    assert(sdl_events_initialized_ && SDL_Gamepad_initialized_);
  
@@ -8712,14 +9302,6 @@ index 57f65c4..bf668d4 100644
    if (!controller) {
      return X_ERROR_DEVICE_NOT_CONNECTED;
    }
--
--  // XInput vibration holds until the guest changes it, but SDL rumble expires,
--  // and a zero duration expires on the next SDL_UpdateJoysticks. Arm it for
--  // SDL's maximum instead; each call cancels the previous effect anyway.
--  return SDL_RumbleGamepad(controller->sdl, vibration->left_motor_speed,
--                           vibration->right_motor_speed, kRumbleDurationMs)
--             ? X_ERROR_SUCCESS
--             : X_ERROR_FUNCTION_FAILED;
 +  // A rumble report is device I/O (a HID feature report and several wineserver round trips
 +  // under Wine), and racing titles change the motor speeds every frame: Poll sends the latest
 +  // speeds instead of the guest thread waiting on it here.
@@ -8728,10 +9310,85 @@ index 57f65c4..bf668d4 100644
 +  controller->vibration_pending = true;
 +  // As on the console, setting the motors of a connected pad succeeds.
 +  return X_ERROR_SUCCESS;
++}
++
++// Local change (pgr4 project, 06/12/2026, haptics v2): see the driver's interface.
++bool SDLInputDriver::DeviceIsPs5(DeviceId id) {
++  std::lock_guard<std::mutex> guard(controllers_mutex_);
++  auto controller = FindController(id);
++  return controller && controller->ps5;
++}
++
++void SDLInputDriver::SetDeviceTitleRaw(DeviceId id, bool raw) {
++  std::lock_guard<std::mutex> guard(controllers_mutex_);
++  auto controller = FindController(id);
++  if (!controller || controller->title_raw == raw) {
++    return;
++  }
++  controller->title_raw = raw;
++  controller->vibration_pending = true;
++}
+ 
+-  // XInput vibration holds until the guest changes it, but SDL rumble expires,
+-  // and a zero duration expires on the next SDL_UpdateJoysticks. Arm it for
+-  // SDL's maximum instead; each call cancels the previous effect anyway.
+-  return SDL_RumbleGamepad(controller->sdl, vibration->left_motor_speed,
+-                           vibration->right_motor_speed, kRumbleDurationMs)
+-             ? X_ERROR_SUCCESS
+-             : X_ERROR_FUNCTION_FAILED;
++// Local change (pgr4 project, 06/12/2026): see the driver's interface. Custom Shaders Patch 0.3.1
++// (dwrite.dll 0x18144AB50) builds its DualSense report with byte 0 = 0xFD while its haptics audio
++// stream runs (0x182698C3D set to 0 at 0x180E5EF83 once the stream starts) and 0xFF otherwise:
++// SDL's rumble emulation bit (0x01) on, its "disable audio haptics" bit (0x02) off, the levels as
++// they are (bytes 2 right, 3 left). SDL's own rumble always sets 0x02 (SDL_hidapi_ps5.c,
++// HIDAPI_DriverPS5_UpdateEffects), so a kept pad's motors go out as Poll's own packet instead.
++void SDLInputDriver::SetDeviceAudioHapticsKept(DeviceId id, bool kept) {
++  std::lock_guard<std::mutex> guard(controllers_mutex_);
++  auto controller = FindController(id);
++  if (!controller || controller->audio_kept == kept) {
++    return;
++  }
++  controller->audio_kept = kept;
++  controller->audio_kept_sdl_cleared = false;
++  controller->vibration_pending = true;
++}
++
++void SDLInputDriver::SetDeviceTriggerVibration(DeviceId id, uint16_t left, uint16_t right) {
++  std::lock_guard<std::mutex> guard(controllers_mutex_);
++  auto controller = FindController(id);
++  if (!controller || (controller->trigger_left == left && controller->trigger_right == right)) {
++    return;
++  }
++  controller->trigger_left = left;
++  controller->trigger_right = right;
++  controller->trigger_pending = true;
++}
++
++// Local change (pgr4 project, 04/12/2026, issue 43): a trigger packet is sent only to a PS5
++// pad and only when it changed.
++void SDLInputDriver::SetDeviceTriggerEffect(DeviceId id, const uint8_t* effect,
++                                            const uint8_t* release, size_t size) {
++  if (!effect || !release || size == 0 || size > kEffectSize) {
++    return;
++  }
++  std::lock_guard<std::mutex> guard(controllers_mutex_);
++  auto controller = FindController(id);
++  if (!controller) {
++    return;
++  }
++  std::copy(release, release + size, controller->effect_release.begin());
++  if (controller->effect_size == size &&
++      std::equal(effect, effect + size, controller->effect.begin())) {
++    return;
++  }
++  std::copy(effect, effect + size, controller->effect.begin());
++  controller->effect_size = size;
++  controller->effect_pending = true;
++  controller->effect_retry_ms = 0;
  }
  
  X_RESULT SDLInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
-@@ -424,11 +474,7 @@ X_RESULT SDLInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
+@@ -424,11 +625,7 @@ X_RESULT SDLInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
  
    auto is_active = this->is_active();
  
@@ -8744,7 +9401,7 @@ index 57f65c4..bf668d4 100644
  
    auto controller = FindController(id);
    if (!controller) {
-@@ -512,65 +558,78 @@ X_RESULT SDLInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
+@@ -512,65 +709,321 @@ X_RESULT SDLInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
  }
  
  void SDLInputDriver::HandleEvent(const SDL_Event& event) {
@@ -8765,6 +9422,7 @@ index 57f65c4..bf668d4 100644
 +    Poll();
 +  } while (rex::thread::Wait(poll_stop_.get(), false, kPollInterval) ==
 +           rex::thread::WaitResult::kTimeout);
++  wgi_.reset();  // on the thread that made it: the gamepads stopped
 +}
  
 -  // The queue could grow up to 3.5MB since it is never polled.
@@ -8795,10 +9453,6 @@ index 57f65c4..bf668d4 100644
    {
      std::lock_guard<std::mutex> guard(event_queue_mutex_);
 -    events.swap(pending_events_);
--  }
--  std::unique_lock<std::mutex> guard(controllers_mutex_);
--  for (const auto& event : events) {
--    ProcessEventLocked(event);
 +    device_events_.swap(pending_events_);
 +  }
 +  for (const SDL_Event& event : device_events_) {
@@ -8810,9 +9464,265 @@ index 57f65c4..bf668d4 100644
 +      RemoveController(event.gdevice.which);
 +    }
    }
--  return guard;
--}
+-  std::unique_lock<std::mutex> guard(controllers_mutex_);
+-  for (const auto& event : events) {
+-    ProcessEventLocked(event);
 +  device_events_.clear();
++
++  {
++    std::lock_guard<std::mutex> guard(controllers_mutex_);
++    const uint64_t now_ms = SDL_GetTicks();
++    for (auto& controller : controllers_) {
++      if (controller.ps5) {
++        if (controller.effect_pending && now_ms >= controller.effect_retry_ms) {
++          effects_.push_back({controller.sdl, controller.instance_id, controller.effect,
++                              controller.effect_size});
++          controller.effect_pending = false;
++        }
++      }
++      const X_INPUT_GAMEPAD pad = ReadGamepad(controller.sdl);
++      if (std::memcmp(&pad, &controller.state.gamepad, sizeof(pad)) != 0) {
++        controller.state.gamepad = pad;
++        controller.state_changed = true;
++      }
++      // Drivers report some of what the capabilities hold, such as the power state, only some
++      // time after the pad connects.
++      controller.caps = ReadCapabilities(controller.sdl, controller.subtype);
++      if (controller.vibration_pending || controller.trigger_pending) {
++        rumbles_.push_back({controller.sdl, controller.vibration_low, controller.vibration_high,
++                            controller.instance_id, controller.trigger_left,
++                            controller.trigger_right, controller.trigger_pending,
++                            controller.xinput, controller.title_raw, controller.audio_kept});
++        controller.vibration_pending = false;
++        controller.trigger_pending = false;
++      }
++    }
+   }
+-  return guard;
++#ifdef _WIN32
++  // Local change (pgr4 project): the XInput pads' four motors through Windows.Gaming.Input.
++  const bool wgi_on = REXCVAR_GET(vibration_wgi);
++  if (wgi_on && !wgi_) {
++    wgi_ = std::make_unique<WgiVibration>();
++  }
++  if (wgi_ && wgi_->available()) {
++    std::vector<WgiVibration::Pad> pads;
++    std::vector<SDL_JoystickID> bound_before;
++    {
++      std::lock_guard<std::mutex> guard(controllers_mutex_);
++      for (const auto& controller : controllers_) {
++        if (!controller.xinput) {
++          continue;
++        }
++        pads.push_back({controller.instance_id,
++                        static_cast<uint16_t>(controller.state.gamepad.buttons)});
++        if (wgi_->Bound(controller.instance_id)) {
++          bound_before.push_back(controller.instance_id);
++        }
++      }
++    }
++    if (wgi_on) {
++      wgi_->Update(pads, std::chrono::duration<double>(
++                             std::chrono::steady_clock::now().time_since_epoch())
++                             .count());
++    }
++    // A pad that changed paths gets its current motors on the next Poll, on its new path.
++    std::lock_guard<std::mutex> guard(controllers_mutex_);
++    for (auto& controller : controllers_) {
++      if (!controller.xinput) {
++        continue;
++      }
++      const bool was = std::find(bound_before.begin(), bound_before.end(),
++                                 controller.instance_id) != bound_before.end();
++      if (!wgi_on && was) {
++        wgi_->Release(controller.instance_id);
++      }
++      const bool is = wgi_on && wgi_->Bound(controller.instance_id);
++      if (was != is) {
++        if (is) {
++          SDL_RumbleGamepad(controller.sdl, 0, 0, 0);  // SDL's own rumble stopped
++        }
++        controller.vibration_pending = true;
++        controller.trigger_pending = true;
++      }
++    }
++  }
++#endif
++  // XInput vibration holds until the guest changes it, but SDL rumble expires, and a zero
++  // duration expires on the next SDL_UpdateJoysticks. Arm it for SDL's maximum instead; for
++  // unchanged speeds SDL only moves the expiry and sends nothing to the device.
++  for (Rumble& rumble : rumbles_) {
++    TriggerProbe& probe = g_trigger_probe;
++    if (rumble.triggers) {
++      if (rumble.trigger_left) probe.left_on.fetch_add(1, std::memory_order_relaxed);
++      if (rumble.trigger_right) probe.right_on.fetch_add(1, std::memory_order_relaxed);
++      ProbeMax(probe.max_left, rumble.trigger_left);
++      ProbeMax(probe.max_right, rumble.trigger_right);
++      probe.last_left.store(rumble.trigger_left, std::memory_order_relaxed);
++      probe.last_right.store(rumble.trigger_right, std::memory_order_relaxed);
++    }
++#ifdef _WIN32
++    if (wgi_on && wgi_ && rumble.xinput && wgi_->Bound(rumble.instance_id)) {
++      const bool sent = wgi_->Send(rumble.instance_id, rumble.low, rumble.high,
++                                   rumble.trigger_left, rumble.trigger_right);
++      if (rumble.triggers) (sent ? probe.wgi : probe.wgi_failed).fetch_add(1, std::memory_order_relaxed);
++      if (sent) {
++        continue;
++      }
++    }
++#endif
++    // vibration_ps5_light_to_heavy: a PS5 pad's heavy motor gets a share of the light one.
++    // Haptics v2 (title_raw): the title's levels as given, none of the PS5 reshaping below.
++    const bool ps5_type = SDL_GetGamepadType(rumble.sdl) == SDL_GAMEPAD_TYPE_PS5;
++    const bool ps5_pad = ps5_type && !rumble.title_raw;
++    uint16_t low_out = rumble.low;
++    if (ps5_pad) {
++      const double share = REXCVAR_GET(vibration_ps5_light_to_heavy);
++      if (std::isfinite(share) && share > 0.0 && rumble.high) {
++        const double l = rumble.low / 65535.0, h = rumble.high / 65535.0;
++        const double k = std::min(share, 1.0);
++        const long v = std::lround(std::min(1.0, l + k * h * (1.0 - l)) * 65535.0);
++        low_out = static_cast<uint16_t>(std::max<long>(rumble.low, std::min<long>(v, 65535)));
++      }
++    }
++    // Local change (pgr4 project, 06/12/2026, SetDeviceAudioHapticsKept): a kept pad's motors as
++    // CSP sends them (see SetDeviceAudioHapticsKept): enable byte 0x01, no 0x02, levels as they
++    // are. SDL's own rumble is stopped once first, so that it never expires over these.
++    bool motors_ok = false;
++    if (ps5_type && rumble.title_raw && rumble.audio_kept) {
++      bool cleared = true;
++      {
++        std::lock_guard<std::mutex> guard(controllers_mutex_);
++        for (auto& controller : controllers_) {
++          if (controller.instance_id != rumble.instance_id) continue;
++          cleared = controller.audio_kept_sdl_cleared;
++          controller.audio_kept_sdl_cleared = true;
++        }
++      }
++      if (!cleared) {
++        SDL_RumbleGamepad(rumble.sdl, 0, 0, 0);
++      }
++      std::array<uint8_t, kEffectSize> bytes = {};
++      bytes[0] = 0x01;
++      bytes[2] = static_cast<uint8_t>(rumble.high >> 8);
++      bytes[3] = static_cast<uint8_t>(low_out >> 8);
++      motors_ok = SDL_SendGamepadEffect(rumble.sdl, bytes.data(), static_cast<int>(bytes.size()));
++    } else {
++      motors_ok = SDL_RumbleGamepad(rumble.sdl, low_out, rumble.high, kRumbleDurationMs);
++    }
++    {
++      if (ps5_type) {  // the trigger packets carry these motors (title_raw too)
++        if (motors_ok) {
++          std::lock_guard<std::mutex> guard(controllers_mutex_);
++          for (auto& controller : controllers_) {
++            if (controller.instance_id != rumble.instance_id) continue;
++            controller.motors_low_sent = low_out;  // vibration_ps5_light_to_heavy included
++            controller.motors_high_sent = rumble.high;
++            controller.motors_sent_ms = SDL_GetTicks();
++          }
++        }
++      }
++      if (!motors_ok) {
++        static std::atomic<uint32_t> logged{0};
++        if (logged.fetch_add(1, std::memory_order_relaxed) < 5)
++          REXLOG_INFO("SDL pad {}: motors {} {} refused by SDL: {}", rumble.instance_id,
++                      low_out, rumble.high, SDL_GetError());
++      }
++    }
++    if (rumble.triggers) {
++      // Local change (pgr4 project): the drivers that have them (HIDAPI's Xbox ones, on Linux
++      // and the Steam Deck among others); SDL's XInput driver answers "unsupported".
++      const bool ok = SDL_RumbleGamepadTriggers(rumble.sdl, rumble.trigger_left,
++                                                rumble.trigger_right, kRumbleDurationMs);
++      (ok ? probe.sdl : probe.sdl_failed).fetch_add(1, std::memory_order_relaxed);
++      auto it = std::find_if(trigger_answers_.begin(), trigger_answers_.end(),
++                             [&](const auto& a) { return a.first == rumble.instance_id; });
++      if (it == trigger_answers_.end() || it->second != ok) {
++        REXLOG_INFO("SDL pad {}: impulse triggers {} through SDL{}{}", rumble.instance_id,
++                    ok ? "sent" : "not sent", ok ? "" : ": ", ok ? "" : SDL_GetError());
++        if (it == trigger_answers_.end()) {
++          trigger_answers_.push_back({rumble.instance_id, ok});
++        } else {
++          it->second = ok;
++        }
++      }
++    }
++  }
++  rumbles_.clear();
++  // Local change (pgr4 project, issue 43): a DualSense's adaptive triggers. SDL sends them apart
++  // from the motors (other enable bits: SDL_hidapi_ps5.c, InternalSendJoystickEffect); refused
++  // (not yet in enhanced mode, for one), the same bytes again a second later.
++  const bool keep_motors = REXCVAR_GET(vibration_ps5_effects_keep_motors);
++  for (const Effect& e : effects_) {
++    // vibration_ps5_effects_keep_motors: SDL's levels (its rumble_left/right: the speeds >> 8).
++    // SDL lets a rumble expire after SDL_MAX_RUMBLE_DURATION_MS unrenewed: none carried past 60 s.
++    std::array<uint8_t, kEffectSize> bytes = e.bytes;
++    uint8_t motor_left = 0, motor_right = 0;
++    bool enhanced = true;
++    bool audio_kept = false;  // SetDeviceAudioHapticsKept (with the title's raw levels)
++    {
++      std::lock_guard<std::mutex> guard(controllers_mutex_);
++      for (const auto& controller : controllers_) {
++        if (controller.instance_id != e.instance_id) continue;
++        if (SDL_GetTicks() - controller.motors_sent_ms <= 60000) {
++          motor_left = static_cast<uint8_t>(controller.motors_low_sent >> 8);
++          motor_right = static_cast<uint8_t>(controller.motors_high_sent >> 8);
++        }
++        enhanced = controller.enhanced_rumble;
++        audio_kept = controller.title_raw && controller.audio_kept;
++      }
++    }
++    const bool motors_on = (motor_left || motor_right) && e.size > 38;
++    if (motors_on) {
++      if (keep_motors && audio_kept) {
++        // As the motors' own packet (SetDeviceAudioHapticsKept): 0x01, levels as they are, the
++        // audio haptics left on.
++        bytes[0] |= 0x01;
++        bytes[3] = motor_left;
++        bytes[2] = motor_right;
++      } else if (keep_motors) {
++        if (enhanced) {
++          bytes[38] |= 0x04;  // SDL: improved rumble emulation, 2.24 firmware and newer
++          bytes[3] = motor_left;
++          bytes[2] = motor_right;
++        } else {
++          bytes[0] |= 0x01;  // SDL: rumble emulation, halved to match Xbox pads
++          bytes[3] = static_cast<uint8_t>(motor_left >> 1);
++          bytes[2] = static_cast<uint8_t>(motor_right >> 1);
++        }
++        bytes[0] |= 0x02;  // SDL: audio haptics off
++      }
++    }
++    const bool ok = SDL_SendGamepadEffect(e.sdl, bytes.data(), static_cast<int>(e.size));
++    {
++      std::lock_guard<std::mutex> guard(controllers_mutex_);
++      for (auto& controller : controllers_) {
++        if (controller.instance_id != e.instance_id) {
++          continue;
++        }
++        if (ok) {
++          controller.effect_sent = e.bytes;
++          controller.effect_sent_known = true;
++        } else if (!controller.effect_pending) {  // a newer one goes out at once
++          controller.effect_pending = true;
++          controller.effect_retry_ms = SDL_GetTicks() + 1000;
++        }
++      }
++    }
++    auto it = std::find_if(effect_answers_.begin(), effect_answers_.end(),
++                           [&](const auto& a) { return a.first == e.instance_id; });
++    if (it == effect_answers_.end() || it->second != ok) {
++      REXLOG_INFO("SDL pad {}: adaptive triggers {} through SDL{}{}", e.instance_id,
++                  ok ? "sent" : "not sent", ok ? "" : ": ", ok ? "" : SDL_GetError());
++      if (it == effect_answers_.end()) {
++        effect_answers_.push_back({e.instance_id, ok});
++      } else {
++        it->second = ok;
++      }
++    }
++  }
++  effects_.clear();
+ }
  
 -void SDLInputDriver::ProcessEventLocked(const SDL_Event& event) {
 -  switch (event.type) {
@@ -8834,30 +9744,18 @@ index 57f65c4..bf668d4 100644
 -      break;
 -    default:
 -      break;
-+  {
-+    std::lock_guard<std::mutex> guard(controllers_mutex_);
-+    for (auto& controller : controllers_) {
-+      const X_INPUT_GAMEPAD pad = ReadGamepad(controller.sdl);
-+      if (std::memcmp(&pad, &controller.state.gamepad, sizeof(pad)) != 0) {
-+        controller.state.gamepad = pad;
-+        controller.state_changed = true;
-+      }
-+      // Drivers report some of what the capabilities hold, such as the power state, only some
-+      // time after the pad connects.
-+      controller.caps = ReadCapabilities(controller.sdl, controller.subtype);
-+      if (controller.vibration_pending) {
-+        controller.vibration_pending = false;
-+        rumbles_.push_back({controller.sdl, controller.vibration_low, controller.vibration_high});
-+      }
-+    }
-+  }
-+  // XInput vibration holds until the guest changes it, but SDL rumble expires, and a zero
-+  // duration expires on the next SDL_UpdateJoysticks. Arm it for SDL's maximum instead; for
-+  // unchanged speeds SDL only moves the expiry and sends nothing to the device.
-+  for (const Rumble& rumble : rumbles_) {
-+    SDL_RumbleGamepad(rumble.sdl, rumble.low, rumble.high, kRumbleDurationMs);
++// Local change (pgr4 project, issue 43): returns and clears TriggerProbe: [0] trigger changes
++// sent through WGI, [1] WGI's failures, [2] through SDL, [3] SDL's refusals, [4] changes with the
++// left trigger on, [5] with the right one on, [6] [7] the largest left and right, [8] [9] the last.
++extern "C" void rex_input_take_trigger_probe(uint32_t out[10]) {
++  TriggerProbe& p = g_trigger_probe;
++  std::atomic<uint32_t>* fields[10] = {&p.wgi,     &p.wgi_failed, &p.sdl,      &p.sdl_failed,
++                                       &p.left_on, &p.right_on,   &p.max_left, &p.max_right,
++                                       &p.last_left, &p.last_right};
++  for (int i = 0; i < 10; ++i) {
++    out[i] = i >= 8 ? fields[i]->load(std::memory_order_relaxed)
++                    : fields[i]->exchange(0, std::memory_order_relaxed);
    }
-+  rumbles_.clear();
  }
  
 -void SDLInputDriver::OnJoystickDeviceAddedLocked(const SDL_Event& event) {
@@ -8868,7 +9766,7 @@ index 57f65c4..bf668d4 100644
    const char* name = SDL_GetJoystickNameForID(id);
    char guid_text[33] = {};
    SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid_text, static_cast<int>(sizeof(guid_text)));
-@@ -588,17 +647,25 @@ void SDLInputDriver::OnJoystickDeviceAddedLocked(const SDL_Event& event) {
+@@ -588,17 +1041,50 @@ void SDLInputDriver::OnJoystickDeviceAddedLocked(const SDL_Event& event) {
    }
  }
  
@@ -8898,12 +9796,37 @@ index 57f65c4..bf668d4 100644
 +  char guid[33] = {};
 +  SDL_GUIDToString(SDL_GetJoystickGUID(joystick), guid, static_cast<int>(sizeof(guid)));
 +  controller.guid = guid;
++  // Local change (pgr4 project): read through SDL's XInput driver, as SDL_IsJoystickXInput
++  // tells it (SDL_joystick.c: the GUID's byte 14 is 'x').
++  controller.xinput = SDL_GetJoystickGUID(joystick).data[14] == 'x';
++  // Adaptive triggers for a PS5 pad alone.
++  controller.ps5 = SDL_GetGamepadType(gamepad) == SDL_GAMEPAD_TYPE_PS5;
 +  controller.subtype = GamepadSubType(gamepad);
++  // Local change (pgr4 project, 04/12/2026): SDL's rumble mode for a PS5 pad, as
++  // SDL_hidapi_ps5.c's HIDAPI_DriverPS5_InitDevice decides it: a DualSense Edge, a firmware it
++  // could not read (Bluetooth) or 2.24 and newer get the full motors, older ones halved.
++  if (controller.ps5) {
++    const uint16_t firmware = SDL_GetGamepadFirmwareVersion(gamepad);
++    const uint16_t product = SDL_GetGamepadProduct(gamepad);
++    controller.enhanced_rumble = product == 0x0DF2 || firmware == 0 || firmware >= 0x0224;
++    const SDL_JoystickConnectionState link = SDL_GetGamepadConnectionState(gamepad);
++    REXLOG_INFO(
++        "SDL OnControllerDeviceAdded: PS5 pad \"{}\": firmware 0x{:04X}{}, {}, SDL's motors {}",
++        controller.name, firmware, firmware == 0 ? " (not read)" : "",
++        link == SDL_JOYSTICK_CONNECTION_WIRED      ? "USB"
++        : link == SDL_JOYSTICK_CONNECTION_WIRELESS ? "Bluetooth"
++                                                   : "connection unknown",
++        controller.enhanced_rumble
++            ? "at full strength (improved rumble)"
++            : "halved (a firmware older than 2.24: Sony's firmware updater raises them)");
++  } else {
++    controller.enhanced_rumble = true;
++  }
 +  const SDL_JoystickType joy_type = SDL_GetJoystickType(joystick);
    REXLOG_INFO(
        "SDL OnControllerDeviceAdded: \"{}\", "
        "JoystickType({}), "
-@@ -607,165 +674,98 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
+@@ -607,165 +1093,104 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
        "VendorID(0x{:04X}), "
        "ProductID(0x{:04X}), "
        "GUID({})",
@@ -9084,7 +10007,8 @@ index 57f65c4..bf668d4 100644
 -      return;
 +// Local change (pgr4 project): the first controller's family (rex::input::PlayStationLayout).
 +void SDLInputDriver::UpdatePlayStationLayout() {
-+  bool playstation = false;
++  bool playstation = false, dualsense = false;
++  size_t pads = 0;
 +  {
 +    std::lock_guard<std::mutex> guard(controllers_mutex_);
 +    if (!controllers_.empty()) {
@@ -9095,11 +10019,16 @@ index 57f65c4..bf668d4 100644
 -    xbuttons |= xbutton;
 -  } else {
 -    xbuttons &= ~xbutton;
++    pads = controllers_.size();
++    for (const ControllerState& c : controllers_) dualsense = dualsense || c.ps5;
    }
 -  controller.state.gamepad.buttons = xbuttons;
 -  controller.state_changed = true;
 +  if (g_playstation_layout.exchange(playstation) != playstation)
 +    REXLOG_INFO("SDL: {} button layout", playstation ? "PlayStation" : "Xbox");
++  if (g_dualsense_connected.exchange(dualsense) != dualsense)
++    REXLOG_INFO("SDL: {} ({} SDL pad(s))", dualsense ? "a DualSense connected" : "no DualSense",
++                pads);
  }
  
 -std::optional<size_t> SDLInputDriver::GetControllerIndexFromInstanceID(SDL_JoystickID instance_id) {
@@ -9139,7 +10068,7 @@ index 57f65c4..bf668d4 100644
  }
  
  SDLInputDriver::ControllerState* SDLInputDriver::FindController(DeviceId id) {
-@@ -780,28 +780,16 @@ SDLInputDriver::ControllerState* SDLInputDriver::FindController(DeviceId id) {
+@@ -780,28 +1205,16 @@ SDLInputDriver::ControllerState* SDLInputDriver::FindController(DeviceId id) {
    return nullptr;
  }
  
@@ -9170,7 +10099,7 @@ index 57f65c4..bf668d4 100644
    if (SDL_GetJoystickConnectionState(joystick) == SDL_JOYSTICK_CONNECTION_WIRELESS) {
      cap_flags |= X_INPUT_CAPS_WIRELESS;
    } else {
-@@ -818,16 +806,16 @@ void SDLInputDriver::UpdateXCapabilities(ControllerState& state) {
+@@ -818,16 +1231,16 @@ void SDLInputDriver::UpdateXCapabilities(ControllerState& state) {
        SDL_GAMEPAD_BUTTON_START,     SDL_GAMEPAD_BUTTON_BACK,      SDL_GAMEPAD_BUTTON_DPAD_UP,
        SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT,
    };
@@ -9191,7 +10120,7 @@ index 57f65c4..bf668d4 100644
    c.flags = cap_flags;
    c.gamepad.buttons = 0xF3FF | (REXCVAR_GET(guide_button) ? X_INPUT_GAMEPAD_GUIDE : 0x0);
    c.gamepad.left_trigger = 0xFF;
-@@ -838,18 +826,7 @@ void SDLInputDriver::UpdateXCapabilities(ControllerState& state) {
+@@ -838,18 +1251,7 @@ void SDLInputDriver::UpdateXCapabilities(ControllerState& state) {
    c.gamepad.thumb_ry = static_cast<int16_t>(0xFFFFu);
    c.vibration.left_motor_speed = 0xFFFFu;
    c.vibration.right_motor_speed = 0xFFFFu;
@@ -9211,6 +10140,326 @@ index 57f65c4..bf668d4 100644
  }
  
  // Check if the analog inputs exceed their thresholds to become a button press
+diff --git a/src/input/sdl/wgi_vibration.cpp b/src/input/sdl/wgi_vibration.cpp
+new file mode 100644
+index 0000000..0329289
+--- /dev/null
++++ b/src/input/sdl/wgi_vibration.cpp
+@@ -0,0 +1,257 @@
++/**
++ * Local addition (pgr4 project, 04/12/2026, issue 43). See wgi_vibration.h.
++ */
++
++#include "wgi_vibration.h"
++
++#include <windows.h>
++
++#include <roapi.h>
++#include <windows.foundation.collections.h>
++#include <windows.gaming.input.h>
++#include <wrl/client.h>
++#include <wrl/wrappers/corewrappers.h>
++
++#include <algorithm>
++
++#include <rex/logging.h>
++
++#pragma comment(lib, "runtimeobject.lib")
++
++namespace rex::input::sdl {
++
++namespace wgi = ABI::Windows::Gaming::Input;
++using Microsoft::WRL::ComPtr;
++
++namespace {
++
++// WGI's GamepadButtons as XInput's buttons (the guide button is not in WGI's reading).
++uint16_t XInputButtons(uint32_t b) {
++  uint16_t x = 0;
++  if (b & 0x0001) x |= 0x0010;  // Menu: START
++  if (b & 0x0002) x |= 0x0020;  // View: BACK
++  if (b & 0x0004) x |= 0x1000;  // A
++  if (b & 0x0008) x |= 0x2000;  // B
++  if (b & 0x0010) x |= 0x4000;  // X
++  if (b & 0x0020) x |= 0x8000;  // Y
++  if (b & 0x0040) x |= 0x0001;  // D-pad up
++  if (b & 0x0080) x |= 0x0002;  // D-pad down
++  if (b & 0x0100) x |= 0x0004;  // D-pad left
++  if (b & 0x0200) x |= 0x0008;  // D-pad right
++  if (b & 0x0400) x |= 0x0100;  // left shoulder
++  if (b & 0x0800) x |= 0x0200;  // right shoulder
++  if (b & 0x1000) x |= 0x0040;  // left stick
++  if (b & 0x2000) x |= 0x0080;  // right stick
++  return x;
++}
++constexpr uint16_t kComparedButtons = 0xF3FF;  // every XInput button but the guide
++
++}  // namespace
++
++struct WgiVibration::Impl {
++  ComPtr<wgi::IGamepadStatics> statics;
++  double next_refresh = 0.0;
++  std::vector<ComPtr<wgi::IGamepad>> gamepads;  // WGI's list at the last refresh
++  struct Binding {
++    SDL_JoystickID id;
++    ComPtr<wgi::IGamepad> gamepad;
++    uint32_t sends = 0;
++    HRESULT last_error = S_OK;
++  };
++  std::vector<Binding> bindings;
++
++  Impl() {
++    // The poll thread's own apartment. S_FALSE (already) and RPC_E_CHANGED_MODE (a
++    // single-threaded one) leave WinRT usable on this thread too.
++    const HRESULT init = RoInitialize(RO_INIT_MULTITHREADED);
++    const HRESULT hr = RoGetActivationFactory(
++        Microsoft::WRL::Wrappers::HStringReference(RuntimeClass_Windows_Gaming_Input_Gamepad).Get(),
++        IID_PPV_ARGS(&statics));
++    if (FAILED(hr)) {
++      statics.Reset();
++      REXLOG_WARN("WGI vibration: Windows.Gaming.Input not available (0x{:08X}, apartment 0x{:08X}): "
++                  "the impulse triggers stay off",
++                  static_cast<uint32_t>(hr), static_cast<uint32_t>(init));
++    } else {
++      REXLOG_INFO("WGI vibration: Windows.Gaming.Input ready (apartment 0x{:08X})",
++                  static_cast<uint32_t>(init));
++    }
++  }
++
++  void Refresh() {
++    ComPtr<ABI::Windows::Foundation::Collections::IVectorView<wgi::Gamepad*>> list;
++    if (FAILED(statics->get_Gamepads(&list)) || !list) {
++      return;
++    }
++    unsigned count = 0;
++    list->get_Size(&count);
++    std::vector<ComPtr<wgi::IGamepad>> now;
++    for (unsigned i = 0; i < count; ++i) {
++      ComPtr<wgi::IGamepad> gamepad;
++      if (SUCCEEDED(list->GetAt(i, &gamepad)) && gamepad) {
++        now.push_back(gamepad);
++      }
++    }
++    if (now.size() != gamepads.size()) {
++      REXLOG_INFO("WGI vibration: {} gamepad(s) seen by Windows.Gaming.Input", now.size());
++    }
++    gamepads = std::move(now);
++  }
++
++  bool Listed(const ComPtr<wgi::IGamepad>& gamepad) const {
++    // WGI hands out one object per controller, so the same controller compares equal.
++    return std::any_of(gamepads.begin(), gamepads.end(),
++                       [&](const ComPtr<wgi::IGamepad>& g) { return g.Get() == gamepad.Get(); });
++  }
++
++  Binding* Find(SDL_JoystickID id) {
++    for (Binding& b : bindings) {
++      if (b.id == id) {
++        return &b;
++      }
++    }
++    return nullptr;
++  }
++
++  void Bind(SDL_JoystickID id, const ComPtr<wgi::IGamepad>& gamepad, const char* how) {
++    bindings.push_back({id, gamepad});
++    const size_t index = static_cast<size_t>(
++        std::find_if(gamepads.begin(), gamepads.end(),
++                     [&](const ComPtr<wgi::IGamepad>& g) { return g.Get() == gamepad.Get(); }) -
++        gamepads.begin());
++    REXLOG_INFO("WGI vibration: SDL pad {} bound to WGI gamepad {} of {} ({})", id, index,
++                gamepads.size(), how);
++  }
++};
++
++WgiVibration::WgiVibration() : impl_(std::make_unique<Impl>()) {}
++WgiVibration::~WgiVibration() {
++  if (!impl_) {
++    return;
++  }
++  for (auto& b : impl_->bindings) {
++    wgi::GamepadVibration off = {};
++    b.gamepad->put_Vibration(off);
++  }
++}
++
++bool WgiVibration::available() const { return impl_ && impl_->statics; }
++
++void WgiVibration::Update(const std::vector<Pad>& pads, double now) {
++  if (!available()) {
++    return;
++  }
++  Impl& s = *impl_;
++  if (now >= s.next_refresh) {
++    s.Refresh();
++    s.next_refresh = now + 1.0;
++  }
++  // Drop what is gone: the SDL pad, or WGI's gamepad.
++  for (auto it = s.bindings.begin(); it != s.bindings.end();) {
++    const bool pad_here = std::any_of(pads.begin(), pads.end(),
++                                      [&](const Pad& p) { return p.id == it->id; });
++    if (pad_here && s.Listed(it->gamepad)) {
++      ++it;
++      continue;
++    }
++    REXLOG_INFO("WGI vibration: SDL pad {} unbound ({} gone; {} send(s))", it->id,
++                pad_here ? "the WGI gamepad" : "the SDL pad", it->sends);
++    it = s.bindings.erase(it);
++  }
++  std::vector<const Pad*> free_pads;
++  for (const Pad& p : pads) {
++    if (!s.Find(p.id)) {
++      free_pads.push_back(&p);
++    }
++  }
++  if (free_pads.empty()) {
++    return;
++  }
++  std::vector<ComPtr<wgi::IGamepad>> free_gamepads;
++  for (const auto& g : s.gamepads) {
++    if (std::none_of(s.bindings.begin(), s.bindings.end(),
++                     [&](const Impl::Binding& b) { return b.gamepad.Get() == g.Get(); })) {
++      free_gamepads.push_back(g);
++    }
++  }
++  if (free_gamepads.empty()) {
++    return;
++  }
++  if (free_pads.size() == 1 && free_gamepads.size() == 1) {
++    s.Bind(free_pads[0]->id, free_gamepads[0], "the only pad and gamepad left");
++    return;
++  }
++  // Several: the pad whose held buttons only one gamepad shows.
++  std::vector<uint16_t> held(free_gamepads.size(), 0);
++  for (size_t i = 0; i < free_gamepads.size(); ++i) {
++    wgi::GamepadReading reading = {};
++    if (SUCCEEDED(free_gamepads[i]->GetCurrentReading(&reading))) {
++      held[i] = XInputButtons(static_cast<uint32_t>(reading.Buttons));
++    }
++  }
++  for (const Pad* p : free_pads) {
++    const uint16_t buttons = p->buttons & kComparedButtons;
++    if (!buttons) {
++      continue;
++    }
++    size_t match = 0, matches = 0;
++    for (size_t i = 0; i < free_gamepads.size(); ++i) {
++      if (held[i] == buttons) {
++        match = i;
++        ++matches;
++      }
++    }
++    if (matches == 1) {
++      s.Bind(p->id, free_gamepads[match], "the same buttons held");
++      return;  // the lists changed: the next Update goes on
++    }
++  }
++}
++
++bool WgiVibration::Bound(SDL_JoystickID id) const { return impl_ && impl_->Find(id); }
++
++bool WgiVibration::Send(SDL_JoystickID id, uint16_t low, uint16_t high, uint16_t left_trigger,
++                        uint16_t right_trigger) {
++  Impl::Binding* b = impl_ ? impl_->Find(id) : nullptr;
++  if (!b) {
++    return false;
++  }
++  wgi::GamepadVibration v = {};
++  v.LeftMotor = low / 65535.0;
++  v.RightMotor = high / 65535.0;
++  v.LeftTrigger = left_trigger / 65535.0;
++  v.RightTrigger = right_trigger / 65535.0;
++  const HRESULT hr = b->gamepad->put_Vibration(v);
++  if (FAILED(hr)) {
++    if (hr != b->last_error) {
++      REXLOG_WARN("WGI vibration: SDL pad {}: put_Vibration failed (0x{:08X})", id,
++                  static_cast<uint32_t>(hr));
++    }
++    b->last_error = hr;
++    return false;
++  }
++  if (b->sends++ == 0 || b->last_error != S_OK) {
++    REXLOG_INFO("WGI vibration: SDL pad {}: motors {} {}, triggers {} {} sent", id, low, high,
++                left_trigger, right_trigger);
++  }
++  b->last_error = S_OK;
++  return true;
++}
++
++void WgiVibration::Release(SDL_JoystickID id) {
++  if (!impl_) {
++    return;
++  }
++  auto& bindings = impl_->bindings;
++  for (auto it = bindings.begin(); it != bindings.end(); ++it) {
++    if (it->id == id) {
++      wgi::GamepadVibration off = {};
++      it->gamepad->put_Vibration(off);
++      REXLOG_INFO("WGI vibration: SDL pad {} released ({} send(s))", id, it->sends);
++      bindings.erase(it);
++      return;
++    }
++  }
++}
++
++}  // namespace rex::input::sdl
+diff --git a/src/input/sdl/wgi_vibration.h b/src/input/sdl/wgi_vibration.h
+new file mode 100644
+index 0000000..02dee50
+--- /dev/null
++++ b/src/input/sdl/wgi_vibration.h
+@@ -0,0 +1,51 @@
++/**
++ * Local addition (pgr4 project, 04/12/2026, issue 43): the four motors of an Xbox controller that
++ * SDL reads through XInput, sent through Windows.Gaming.Input (shipped with Windows 10 and 11).
++ * XInput has no impulse trigger motors, and SDL's XInput driver answers SDL_RumbleGamepadTriggers
++ * with "unsupported" (SDL_windowsjoystick.c). WGI's GamepadVibration holds the two motors and the
++ * two triggers' (windows.gaming.input.h), set together by IGamepad::put_Vibration, as SDL's own
++ * WGI driver does (SDL_windows_gaming_input.c: one GamepadVibration for both). Input stays on
++ * XInput: only the vibration goes this way, and a pad WGI does not find keeps SDL's path.
++ *
++ * Poll thread only.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <memory>
++#include <vector>
++
++#include <SDL3/SDL.h>
++
++namespace rex::input::sdl {
++
++class WgiVibration {
++ public:
++  // An SDL pad on XInput, as Poll sees it.
++  struct Pad {
++    SDL_JoystickID id;
++    uint16_t buttons;  // X_INPUT_GAMEPAD_* bits
++  };
++
++  WgiVibration();
++  ~WgiVibration();
++
++  // Whether WGI could be reached (Windows 10 and later).
++  bool available() const;
++  // Binds each pad to its WGI gamepad: by elimination when one pad and one gamepad are left,
++  // otherwise by the same buttons held on both. Drops what is gone. now: seconds.
++  void Update(const std::vector<Pad>& pads, double now);
++  bool Bound(SDL_JoystickID id) const;
++  // All four motors (0-65535) to the pad's gamepad. False when the pad has none or WGI refused.
++  bool Send(SDL_JoystickID id, uint16_t low, uint16_t high, uint16_t left_trigger,
++            uint16_t right_trigger);
++  // Stops the pad's gamepad and forgets it (the pad went back to SDL's path).
++  void Release(SDL_JoystickID id);
++
++ private:
++  struct Impl;
++  std::unique_ptr<Impl> impl_;
++};
++
++}  // namespace rex::input::sdl
 diff --git a/src/kernel/xam/apps/xlivebase_app.cpp b/src/kernel/xam/apps/xlivebase_app.cpp
 index 3593403..8c7d962 100644
 --- a/src/kernel/xam/apps/xlivebase_app.cpp
@@ -13020,10 +14269,15 @@ index 7360ed9..ad0b781 100644
        // the connection to become outdated if it has been suboptimal from the
        // very beginning.
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
-index 9ff54e8..cb430cf 100644
+index 9ff54e8..099d2c1 100644
 --- a/src/ui/rex_app.cpp
 +++ b/src/ui/rex_app.cpp
-@@ -32,10 +32,15 @@
+@@ -28,14 +28,20 @@
+ #include <rex/ui/overlay/debug_overlay.h>
+ #include <rex/ui/overlay/settings_overlay.h>
+ #include <rex/audio/audio_system.h>
++#include <rex/audio/flags.h>
+ #include <rex/audio/sdl/sdl_audio_system.h>
  #include <rex/input/input_system.h>
  #include <rex/kernel/init.h>
  #include <rex/string/numeric.h>
@@ -13039,7 +14293,7 @@ index 9ff54e8..cb430cf 100644
  #include <rex/system/xthread.h>
  #include <rex/ui/graphics_provider.h>
  #include <rex/ui/keybinds.h>
-@@ -53,8 +58,74 @@ REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
+@@ -53,8 +59,74 @@ REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
                        "GPU emulation")
      .lifecycle(rex::cvar::Lifecycle::kInitOnly);
  
@@ -13114,7 +14368,7 @@ index 9ff54e8..cb430cf 100644
  // --- ReXApp ---
  
  ReXApp::~ReXApp() = default;
-@@ -107,26 +178,37 @@ bool ReXApp::OnInitialize() {
+@@ -107,26 +179,37 @@ bool ReXApp::OnInitialize() {
  bool ReXApp::SetupEnvironment() {
    auto exe_dir = rex::filesystem::GetExecutableFolder();
  
@@ -13154,7 +14408,7 @@ index 9ff54e8..cb430cf 100644
    }
  
    // Cache: cvar override, or user_dir/cache
-@@ -159,6 +241,23 @@ bool ReXApp::SetupEnvironment() {
+@@ -159,6 +242,23 @@ bool ReXApp::SetupEnvironment() {
    if (std::filesystem::exists(config_path_))
      rex::cvar::LoadConfig(config_path_);
  
@@ -13178,7 +14432,7 @@ index 9ff54e8..cb430cf 100644
    std::string log_level_str = REXCVAR_GET(log_level);
    if (REXCVAR_GET(log_verbose) && log_level_str == "info")
      log_level_str = "trace";
-@@ -200,7 +299,9 @@ bool ReXApp::SetupEnvironment() {
+@@ -200,7 +300,9 @@ bool ReXApp::SetupEnvironment() {
  
  bool ReXApp::ConstructRuntime(const PathConfig& paths) {
    if (paths.game_data_root.empty()) {
@@ -13189,7 +14443,7 @@ index 9ff54e8..cb430cf 100644
      REXLOG_ERROR("{}", msg);
      rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
      return false;
-@@ -281,6 +382,8 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+@@ -281,6 +383,8 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
      }
    }
  
@@ -13198,7 +14452,7 @@ index 9ff54e8..cb430cf 100644
    status = runtime_->LoadXexImage(xex_image);
    if (XFAILED(status)) {
      auto msg = fmt::format("Failed to load XEX ({}): {:08X}", xex_image, status);
-@@ -289,6 +392,22 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+@@ -289,6 +393,22 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
      return false;
    }
  
@@ -13221,7 +14475,7 @@ index 9ff54e8..cb430cf 100644
    OnPostLoadXexImage();
  
    if (ppc_info_.rexcrt_heap) {
-@@ -366,6 +485,8 @@ bool ReXApp::SetupPresentation() {
+@@ -366,6 +486,8 @@ bool ReXApp::SetupPresentation() {
    });
    on_window_cvar("fullscreen_exclusive",
                   [this](std::string_view) { window_->RefreshFullscreen(); });
@@ -13230,6 +14484,20 @@ index 9ff54e8..cb430cf 100644
    on_window_cvar("monitor", [this](std::string_view value) {
      window_->SetMonitor(rex::string::from_string<int32_t>(value, 0));
    });
+@@ -562,11 +684,13 @@ void ReXApp::OnDpiChanged(ui::UISetupEvent& e) {
+ 
+ void ReXApp::OnGotFocus(ui::UISetupEvent& e) {
+   (void)e;
++  rex::audio::SetAppFocused(true);  // audio_mute_unfocused (local change, pgr4 project)
+   OnWindowFocusChanged(true);
+ }
+ 
+ void ReXApp::OnLostFocus(ui::UISetupEvent& e) {
+   (void)e;
++  rex::audio::SetAppFocused(false);  // audio_mute_unfocused (local change, pgr4 project)
+   OnWindowFocusChanged(false);
+ }
+ 
 diff --git a/src/ui/window.cpp b/src/ui/window.cpp
 index 7795c1e..cca7f0a 100644
 --- a/src/ui/window.cpp

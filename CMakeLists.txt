@@ -34,6 +34,9 @@ add_executable(pgr4 WIN32
     res/pgr4.rc
     src/main.cpp
     src/pgr4_hooks.cpp
+    src/pgr4_haptics.cpp
+    src/pgr4_haptics_csp.cpp
+    src/pgr4_pad_audio.cpp
     src/pgr4_menu.cpp
     src/pgr4_profile.cpp
     src/pgr4_autopilot.cpp
@@ -162,8 +165,15 @@ set_target_properties(pgr4_launcher PROPERTIES OUTPUT_NAME "PGR4Launcher"
 target_compile_definitions(pgr4_launcher PRIVATE UNICODE _UNICODE
     PGR4_DEFAULT_TOML="${CMAKE_CURRENT_SOURCE_DIR}/pgr4.default.toml")
 target_compile_options(pgr4_launcher PRIVATE -Wno-c23-extensions)
+# Local change (05/12/2026): the release's version, the one its GitHub release is tagged with
+# (v<version>): the launcher compares it with the latest release's and offers that one when newer.
+# Raise it with each release (the title screen's "V1.80 (TAZZ)", src/pgr4_menu.cpp, is apart).
+set(PGR4_VERSION "1.80")
+target_compile_definitions(pgr4_launcher PRIVATE PGR4_VERSION="${PGR4_VERSION}")
+# The release's zip inflated with stb_image's zlib decoder (public domain, the SDK's copy).
+target_include_directories(pgr4_launcher PRIVATE "${PGR4_REXGLUE_SDK_SRC}/thirdparty/stb")
 target_link_libraries(pgr4_launcher PRIVATE d2d1 d3d12 dwrite dxgi ole32 shell32 xinput iphlpapi
-    ws2_32 dwmapi uuid windowscodecs)
+    ws2_32 dwmapi uuid windowscodecs winhttp bcrypt)
 # SDL3 for the controllers (local change: PlayStation ones too, and their family for the button
 # hints): its own static build from the SDK's sources, with the launcher's static C runtime (the
 # SDK's links the DLL one) and without what the launcher does not use.

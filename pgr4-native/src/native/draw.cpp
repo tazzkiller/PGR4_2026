@@ -14,6 +14,7 @@
 
 #include "geometry_shader.h"
 #include "hang_probe.h"  // local change: the freeze probe
+#include "rebuild_probe.h"  // development (08/12/2026): the pipeline rebuild timed
 #include "log.h"
 #include "motion_history.h"
 #include "occlusion.h"
@@ -35,6 +36,7 @@
 #include "volumetrics.h"
 #include "fg_probe.h"  // development (28/11/2026): the frame generation probe's draws
 
+#include <functional>  // local change: the race loading's probe (g_prewarm_snap)
 #include <map>
 #include <set>
 #include <tuple>  // local change: the view probe's keys
@@ -436,6 +438,70 @@ static std::atomic<bool> g_prewarm_complete{false};  // nothing left (Prewarm, e
 static std::atomic<bool> g_prewarm_running{false};   // the prewarm's thread runs
 static std::atomic<uint64_t> g_prewarm_calls{0};     // Prewarm's calls: the draw thread going on
 static std::atomic<bool> g_prewarm_dev_log{false};   // development: Prewarm logs its tallies
+// Development (04/12/2026, Tazz: « sonde-le », a player's first race loading for almost a minute
+// after the launcher's precompile): the race loading's probe (PrewarmAtRaceLoad), g_pgr4_dev only.
+// The whole path of the prewarm while the loading waits for it: the translating threads (their
+// time loading, translating, waiting for room; ShaderCache's split of Load and Translate:
+// g_shader_cache_times), the ready queue, the draw thread (Prewarm: its time, its calls ended by
+// the budget or by the empty queue, CreatePipeline's time), the pipeline workers (their jobs, the
+// driver's compiles, their queue) and the draws' own jobs. A snapshot of the prewarm's side
+// (Impl::PrewarmSnap, under its locks) is taken by the wait every 10 ms.
+struct PrewarmSnapshot {
+  int threads = 0;
+  size_t hot = 0;
+  uint64_t records_pushed = 0, fog_pushed = 0;
+  uint64_t load_us = 0, fogend_us = 0, translate_us = 0, room_us = 0;
+  // pgr4_native_prewarm_shaders_first: on, its shaders (all, done, already loaded, dropped), its
+  // translations, its threads' time and their wait for the others at its end.
+  bool first_on = false;
+  uint64_t first_total = 0, first_done = 0, first_known = 0, first_dropped = 0,
+           first_translations = 0, first_us = 0, first_wait_us = 0;
+  // Its parts (us of the threads, then ns on the CPU): the analysis, the records' translations,
+  // the fog endings found, the fog variants' translations, the adds to the cache; the records
+  // made while it went on (their shaders made).
+  uint64_t first_part_us[5] = {}, first_part_cpu_ns[5] = {}, first_records_meanwhile = 0;
+  // pgr4_native_prewarm_replace_on_threads: on; the replaced pipelines read ahead on the
+  // translating threads, their time (us), of them the reads from the cache (count, us).
+  bool replace_on = false;
+  uint64_t replace_prefetches = 0, replace_us = 0, replace_disk = 0, replace_disk_us = 0;
+  // Those reads' CPU time (ns) and parts (us): the .hlsl, the prelude and the source's hash, the
+  // included files, the .cso; the included files taken from memory (pgr4_native_shader_replace_fast_lookup).
+  uint64_t replace_disk_cpu_ns = 0, replace_body_us = 0, replace_prelude_us = 0,
+           replace_includes_us = 0, replace_cso_us = 0, replace_includes_kept = 0;
+  size_t ready = 0, jobs = 0, draw_jobs = 0;
+  uint32_t running = 0;
+  uint64_t job_count = 0, job_us = 0, job_compiled = 0;
+  bool records_done = false, fog_done = false;
+};
+static std::mutex g_prewarm_snap_mutex;
+static std::function<PrewarmSnapshot()> g_prewarm_snap;  // g_prewarm_snap_mutex
+static std::atomic<uint64_t> g_lp_draw_us{0}, g_lp_draw_calls{0}, g_lp_calls_budget{0},
+    g_lp_calls_empty{0}, g_lp_create_us{0}, g_lp_creates{0}, g_lp_records_taken{0},
+    g_lp_fog_taken{0};
+// CreatePipeline's parts on the draw thread while fast: the replacements read from the cache (count,
+// us), the workers' lock and queue, their wake-up (us).
+static std::atomic<uint64_t> g_lp_draw_disk{0}, g_lp_draw_disk_us{0}, g_lp_pso_push_us{0},
+    g_lp_pso_notify_us{0};
+static std::atomic<int> g_lp_workers{0};  // the workers taking the prewarm's jobs while fast
+static std::atomic<int> g_lp_workers_all{0};  // every worker (pgr4_native_prewarm_wait_all_workers)
+// The prewarm's start (set with g_prewarm_snap, under its lock).
+static std::chrono::steady_clock::time_point g_lp_prewarm_t0 = std::chrono::steady_clock::now();
+// The translating threads' handles (their CPU time, GetThreadTimes), those ended summed apart.
+static std::mutex g_lp_threads_mutex;
+static std::vector<HANDLE> g_lp_threads;     // g_lp_threads_mutex
+static uint64_t g_lp_threads_ended_100ns = 0;  // g_lp_threads_mutex
+static uint64_t LpThreadCpu100ns(HANDLE h) {
+  FILETIME c, e, k, u;
+  if (!GetThreadTimes(h, &c, &e, &k, &u)) return 0;
+  return ((uint64_t(k.dwHighDateTime) << 32) | k.dwLowDateTime) +
+         ((uint64_t(u.dwHighDateTime) << 32) | u.dwLowDateTime);
+}
+static uint64_t LpThreadsCpu100ns() {
+  std::lock_guard<std::mutex> lock(g_lp_threads_mutex);
+  uint64_t sum = g_lp_threads_ended_100ns;
+  for (HANDLE h : g_lp_threads) sum += LpThreadCpu100ns(h);
+  return sum;
+}
 struct Pgr4VolTimer {
   uint64_t* slot;
   uint64_t t0;
@@ -581,6 +647,18 @@ REXCVAR_DEFINE_BOOL(pgr4_native_precompile_fog_variants, true, "PGR4 native",
 REXCVAR_DEFINE_BOOL(pgr4_native_library_delta, true, "PGR4 native",
                     "The pipelines compiled while playing kept in a small library, the big one saved "
                     "by the precompile only");
+// Local change (05/12/2026, Tazz: the precompile's CPU idle at its end): PipelineLibrary::Create
+// compiled a pipeline already in another worker's hands with busy_mutex_ held through the driver's
+// compile (~130 ms), so every other worker waited behind it (PipelineLibrary::SetBypassUnlocked).
+REXCVAR_DEFINE_BOOL(pgr4_native_library_bypass_unlocked, true, "PGR4 native",
+                    "A pipeline already being created on another worker is compiled with the "
+                    "library's lock released; off: the lock held through that compile, as before");
+// Development (05/12/2026, the precompile's CPU idle; investigation over, Tazz: "On arrête là"):
+// the launcher's precompile's probe, its timeline every 10 s, the library's calls and the driver's
+// (PipelineLibrary::SetProbe). Dev build only.
+REXCVAR_DEFINE_BOOL(pgr4_native_precompile_probe, false, "PGR4 native",
+                    "Development: the launcher's precompile's probe (its timeline, the pipeline "
+                    "library's and the driver's calls)");
 REXCVAR_DEFINE_BOOL(pgr4_native_library_save_menus_only, true, "PGR4 native",
                     "The pipeline library saved in the menus only, never in a race");
 bool Pgr4GtaoScreen();  // src/pgr4_menu.cpp: a race's, the garage's, a replay's or photo screen
@@ -598,10 +676,42 @@ REXCVAR_DEFINE_DOUBLE(pgr4_native_prewarm_relaxed_share, 0.05, "PGR4 native",
 REXCVAR_DEFINE_DOUBLE(pgr4_native_prewarm_fast_share, 0.8, "PGR4 native",
                       "The prewarm while a race's loading waits for it: the share of the time the "
                       "draw thread spends making its pipelines");
+// Local change (04/12/2026, Tazz: the sound crackled during a race's loading): live, read at each
+// record (the translating threads) and each job (the pipeline workers).
+REXCVAR_DEFINE_BOOL(pgr4_native_prewarm_below_game, true, "PGR4 native",
+                    "The prewarm's translating threads and the pipeline workers on its jobs below "
+                    "normal priority even while a race's loading waits for them: the game's own "
+                    "threads (its sound among them) always come first, the spare cores still go to "
+                    "the prewarm (off: normal priority while the loading waits, as before)");
+// Local change (04/12/2026, Tazz: « attaque les fils de pipelines du préchauffage »): live, read
+// at each wake-up and each job.
+REXCVAR_DEFINE_BOOL(pgr4_native_prewarm_wait_all_workers, true, "PGR4 native",
+                    "While a race's loading waits for the prewarm, the pipeline workers that "
+                    "otherwise only help a waiting frame take its jobs too (at its priority); in "
+                    "the menus and in a race nothing changes (off: the 1 to 4 workers alone, as "
+                    "before)");
+// Local change (04/12/2026): every worker on the prewarm's jobs while a race's loading waits.
+static bool PrewarmWaitAllWorkers() {
+  return g_prewarm_fast.load(std::memory_order_relaxed) &&
+         REXCVAR_GET(pgr4_native_prewarm_wait_all_workers);
+}
+// Local change (05/12/2026, Tazz: « oui vas-y »): the launcher's precompile on every pipeline worker.
+// Read once as the precompile starts (PrecompileAndExit): it is a run of its own, ended by _Exit.
+REXCVAR_DEFINE_BOOL(pgr4_native_precompile_all_workers, true, "PGR4 native",
+                    "The launcher's precompile (pgr4_native_precompile) creates its pipelines on every "
+                    "pipeline worker, those that otherwise only help a waiting frame too (the game "
+                    "does not run then); off: the 1 to 4 workers alone, as before");
+static std::atomic<bool> g_precompile_all{false};
+// Development (05/12/2026): the precompile's probe (PrecompileAndExit), per kind of worker: [0] those
+// for the draws and the prewarm, [1] those that otherwise only help a waiting frame.
+static std::atomic<bool> g_pc_probe{false};
+static std::atomic<uint64_t> g_pc_jobs[2], g_pc_loaded[2], g_pc_failed[2], g_pc_busy_us[2];
+static std::atomic<uint64_t> g_pc_cpu_us[2];  // their CPU time (QueryThreadCycleTime)
+static std::atomic<int> g_pc_in_flight{0}, g_pc_in_flight_max{0};
 // Local change (22/11/2026): the prewarm's translating threads (read at the prewarm's start).
 REXCVAR_DEFINE_INT32(pgr4_native_prewarm_translate_threads, 0, "PGR4 native",
                      "The prewarm's translating threads, all at a race's loading, the first alone in "
-                     "the relaxed menus (0: half the hardware threads, at most 8; 1: one)");
+                     "the relaxed menus (0: automatic, pgr4_native_threads_all_cores; 1: one)");
 // Local changes (22/11/2026): the precompile's stamp in parts, the fog endings shared.
 REXCVAR_DEFINE_BOOL(pgr4_native_precompile_stamp_parts, true, "PGR4 native",
                     "The precompile keeps its stamp's parts beside compiled.txt and names those that "
@@ -609,6 +719,14 @@ REXCVAR_DEFINE_BOOL(pgr4_native_precompile_stamp_parts, true, "PGR4 native",
 REXCVAR_DEFINE_BOOL(pgr4_native_fog_ending_shared, true, "PGR4 native",
                     "The fog endings of the shaders found once for all the threads (off: once per "
                     "thread)");
+// Local change (04/12/2026, Tazz: « attaque les fins de brouillard »): read at each scan.
+REXCVAR_DEFINE_BOOL(pgr4_native_fog_ending_fast_parse, true, "PGR4 native",
+                    "The fog endings' scan reads the shader's lines and operands by hand, the same "
+                    "matches as its regular expressions without their cost (off: std::regex, as "
+                    "before)");
+// Development: the fast parse checked against std::regex (1 shader in 16), the race loading's probe.
+static std::atomic<uint64_t> g_fog_parse_checked{0}, g_fog_parse_different{0},
+    g_fog_parse_check_us{0};
 // Local change (24/11/2026, branch cpu_thread): the draws on two threads (DrawRenderer::Impl
 // EncodePacket, EncodeWorker), read at each frame's first draw. Off: in line, the same code.
 REXCVAR_DEFINE_BOOL(pgr4_native_draw_encode_thread, true, "PGR4 native",
@@ -649,8 +767,33 @@ REXCVAR_DEFINE_BOOL(pgr4_native_new_pipeline_own, true, "PGR4 native",
                     "(off: as before, a crash when one was made at once)");
 // Local change (22/11/2026): the precompile's translations on several threads (PrecompileAndExit).
 REXCVAR_DEFINE_INT32(pgr4_native_precompile_translate_threads, 0, "PGR4 native",
-                     "The launcher's precompile: its translations first on this many threads (0: half "
-                     "the hardware threads, at most 8; 1: on one, in its loop, as before)");
+                     "The launcher's precompile: its translations first on this many threads (0: "
+                     "automatic, pgr4_native_threads_all_cores; 1: on one, in its loop, as before)");
+// Local change (04/12/2026, Tazz: « enlève la limite de 8 fils, que ça prenne tous les cœurs si
+// bien sûr ça casse pas ou fait crash le jeu sur de petits CPU »): the automatic count (the
+// settings at 0) of the prewarm's and the precompile's translating threads, and of the pipeline
+// workers that help only while a frame waits for its pipelines: every hardware thread but 2 (the
+// draw thread's and the game's own, its loading), at least 1, no ceiling. 2 hardware threads: 1,
+// 4: 2, as before; 8 (a Steam Deck): 6; 16: 14; 32: 30. Each translating thread has its own
+// translator and nothing is sized by their count. Unchanged: the relaxed prewarm in the menus
+// (the first thread alone), and the pipeline workers that also serve the race (a quarter, 1 to 4:
+// more of them made the render thread's D3D12 calls slower, PipelineWorker). Off: half the
+// hardware threads at most 8, and at most 8 workers, as before. Read at the start (each pass).
+REXCVAR_DEFINE_BOOL(pgr4_native_threads_all_cores, true, "PGR4 native",
+                    "The prewarm's and the precompile's translating threads, and the pipeline "
+                    "workers that help a waiting frame, on every hardware thread but 2 (off: at "
+                    "most 8, as before)");
+namespace {
+int HardwareThreads() { return std::max(1, int(std::thread::hardware_concurrency())); }
+// The automatic count of translating threads (pgr4_native_threads_all_cores).
+int AutoTranslateThreads() {
+  const int hw = HardwareThreads();
+  return REXCVAR_GET(pgr4_native_threads_all_cores) ? std::max(1, hw - 2)
+                                                     : std::clamp(hw / 2, 1, 8);
+}
+// The most a setting may ask (it was 16).
+int MaxTranslateThreads() { return std::max(16, HardwareThreads()); }
+}  // namespace
 // Local change (22/11/2026): the motion vector pipelines skipped without an upscaler, made once one
 // comes on (Prewarm). Read at each frame.
 REXCVAR_DEFINE_BOOL(pgr4_native_prewarm_motion_redo, true, "PGR4 native",
@@ -658,6 +801,31 @@ REXCVAR_DEFINE_BOOL(pgr4_native_prewarm_motion_redo, true, "PGR4 native",
                     "one is turned on (off: skipped for good)");
 REXCVAR_DEFINE_DOUBLE(pgr4_native_prewarm_race_load_max_s, 60.0, "PGR4 native",
                       "The longest a race's loading waits for the prewarm, in seconds");
+// Local change (04/12/2026, Tazz: « la correction de fond est seulement proposée. ?? », after the
+// race loading's probe: its 22 translating threads waiting for the shader cache's lock, 148 s of
+// thread time over a 16.5 s wait, for 0.6 s of analysis; the work under the lock a few us, the time
+// lost handing it from a sleeping thread to the next). As the engine loads its shader storage
+// (rexglue d3d12/pipeline_cache.cpp: one thread per shader, its analysis then all its translations
+// on that thread, no lock between them): the prewarm's first pass takes the records' distinct
+// shaders, 8 at a time, each analyzed and translated (every modification the records want, and a
+// pixel shader's fog variant of each of its records) by one thread with its own translator, then
+// added to the cache once per 8; the records then only find what is made. Off: each record loads
+// and translates its shaders through the cache's locks, as before. Read at the prewarm's start.
+REXCVAR_DEFINE_BOOL(pgr4_native_prewarm_shaders_first, true, "PGR4 native",
+                    "The prewarm analyzes and translates each distinct shader once, on one thread "
+                    "(its modifications and fog variants too), before the records (off: each "
+                    "record through the shader cache's locks)");
+// Local change (04/12/2026, the race loading's wait, the draw thread's part): a replaced pixel
+// shader's pipeline asks the replacer for its bytecode (CreatePipeline, ShaderReplacer::Get); the
+// first ask of each translation reads <dir>\cache (Compile: the .hlsl, a scan of the folder's
+// 1200 files and its 11 .hlsli, then the .cso, some 3.6 ms) on the draw thread, which the loading
+// waits for. As the prewarm already loads and translates the shaders on its threads (and the
+// replacer compiles on its own): the translating thread that hands a record over makes that ask
+// first (ShaderReplacer::Prefetch), so the draw thread's finds it in memory. Off: the draw thread
+// reads them, as before. Read at the prewarm's start.
+REXCVAR_DEFINE_BOOL(pgr4_native_prewarm_replace_on_threads, true, "PGR4 native",
+                    "The prewarm's translating threads read the replaced shaders' compiled code "
+                    "from the cache before handing a pipeline over (off: the draw thread does)");
 REXCVAR_DEFINE_BOOL(pgr4_native_prewarm_fog_variants, true, "PGR4 native",
                     "The start's prewarm also makes each recorded pipeline's volumetric fog variant "
                     "(while the volumetric fog is on), so a race makes none at its first draw");
@@ -877,6 +1045,8 @@ REXCVAR_DEFINE_INT32(pgr4_native_anisotropy, 1, "PGR4 native",
                      "at least this many samples per pixel (2, 4, 8 or 16; 1: the game's own)");
 REXCVAR_DECLARE(std::string, pgr4_native_capture_dir);
 REXCVAR_DECLARE(bool, pgr4_native_decal_light_off);  // shader_replace.cpp
+REXCVAR_DECLARE(bool, pgr4_native_shader_load_shared_lookup);  // shader_cache.cpp
+REXCVAR_DECLARE(bool, pgr4_native_shader_replace_fast_lookup);  // shader_replace.cpp
 REXCVAR_DECLARE(bool, pgr4_native_water_live);       // shader_replace.cpp
 REXCVAR_DECLARE(bool, pgr4_native_volumetric);       // volumetrics.cpp (its fog probe, below)
 REXCVAR_DECLARE(bool, pgr4_native_volumetric_effects);  // volumetrics.cpp: the launcher's choice
@@ -1939,6 +2109,24 @@ struct DrawRenderer::Impl {
   std::unique_ptr<SamplerMemo[]> sampler_memo =
       std::make_unique<SamplerMemo[]>(size_t(1) << kSamplerMemoBits);
   xenos::AnisoFilter min_aniso = xenos::AnisoFilter::kDisabled;  // --pgr4_native_anisotropy
+  // Local change (08/12/2026): --pgr4_native_anisotropy as min_aniso (kMax_N_1 is log2(N) + 1;
+  // 1: kDisabled, the game's own), at Initialize and at ApplyAnisotropy.
+  static xenos::AnisoFilter MinAniso() {
+    const int32_t samples = std::clamp(REXCVAR_GET(pgr4_native_anisotropy), 1, 16);
+    return samples > 1 ? xenos::AnisoFilter(std::bit_width(uint32_t(samples)))
+                       : xenos::AnisoFilter::kDisabled;
+  }
+  // Local change (08/12/2026, Tazz: the picture frozen ~20 s at each anisotropy change, the whole
+  // pipeline made again): the anisotropy is only in the samplers (GetSamplerKey), not in any
+  // pipeline or shader, so it changes by dropping the samplers made and every memo holding their
+  // indices; the draws make them again with the new minimum. Between frames, the GPU idle
+  // (NativeRenderer::ApplyAnisotropy).
+  void ApplyAnisotropy();
+  // ApplyAnisotropy's report: the samplers made in the 60 frames after it, by SamplerKey::aniso
+  // (kDisabled to kMax_16_1), logged at EndFrame.
+  std::atomic<uint32_t> aniso_report_frames{0};
+  std::atomic<uint32_t> aniso_made[6] = {};
+  xenos::AnisoFilter aniso_before = xenos::AnisoFilter::kDisabled;
   // Fetch constants a shader reads (texture and sampler bindings), its descriptor table size and
   // its last BindMemo entry (checked before hashing), direct-mapped by shader.
   struct BindMemo;
@@ -2193,11 +2381,81 @@ struct DrawRenderer::Impl {
   // endings, translating (with the waits for a shader another translates); the threads; the
   // prewarm's jobs compiled (not from the library).
   std::atomic<uint64_t> prewarm_load_us{0}, prewarm_fogend_us{0}, prewarm_translate_us{0};
+  // pgr4_native_prewarm_shaders_first (its counts: PrewarmSnapshot).
+  std::atomic<bool> prewarm_first_on{false};
+  std::atomic<uint64_t> prewarm_first_total{0}, prewarm_first_done{0}, prewarm_first_known{0},
+      prewarm_first_dropped{0}, prewarm_first_translations{0}, prewarm_first_us{0},
+      prewarm_first_wait_us{0};
+  std::atomic<uint64_t> prewarm_first_part_us[5] = {}, prewarm_first_part_cpu_ns[5] = {},
+      prewarm_first_records_meanwhile{0};
+  // prewarm_ready's size (under prewarm_mutex, read without it: the first pass's threads make a
+  // record only while there is room, else shaders).
+  std::atomic<size_t> prewarm_ready_size{0};
+  // pgr4_native_prewarm_replace_on_threads (its counts: PrewarmSnapshot); whether an upscaler is
+  // on (the draw thread's, at each Prewarm: its motion vector items are made only then).
+  std::atomic<bool> prewarm_replace_on{false}, prewarm_upscaler{false};
+  std::atomic<uint64_t> prewarm_replace_prefetches{0}, prewarm_replace_us{0},
+      prewarm_replace_disk{0}, prewarm_replace_disk_us{0};
+  std::atomic<uint64_t> prewarm_replace_disk_cpu_ns{0}, prewarm_replace_body_us{0},
+      prewarm_replace_prelude_us{0}, prewarm_replace_includes_us{0}, prewarm_replace_cso_us{0},
+      prewarm_replace_includes_kept{0};
   std::atomic<int> prewarm_translate_threads{1};
   uint64_t prewarm_job_compiled = 0;  // pso_mutex
   double prewarm_fast_ms = 0, prewarm_relaxed_ms = 0;
   uint64_t prewarm_fast_frames = 0, prewarm_relaxed_frames = 0;
   void PrewarmWorker();
+  // Development (the race loading's probe, PrewarmAtRaceLoad): the prewarm's side, under its locks.
+  PrewarmSnapshot PrewarmSnap() {
+    PrewarmSnapshot s;
+    s.threads = prewarm_translate_threads.load();
+    s.hot = std::min(store.hot_count(), store.loaded_pipelines().size());
+    s.records_pushed = prewarm_records_pushed.load();
+    s.fog_pushed = prewarm_fog_pushed.load();
+    s.load_us = prewarm_load_us.load();
+    s.fogend_us = prewarm_fogend_us.load();
+    s.translate_us = prewarm_translate_us.load();
+    s.room_us = prewarm_room_wait_us.load();
+    s.first_on = prewarm_first_on.load();
+    s.first_total = prewarm_first_total.load();
+    s.first_done = prewarm_first_done.load();
+    s.first_known = prewarm_first_known.load();
+    s.first_dropped = prewarm_first_dropped.load();
+    s.first_translations = prewarm_first_translations.load();
+    s.first_us = prewarm_first_us.load();
+    s.first_wait_us = prewarm_first_wait_us.load();
+    for (int p = 0; p < 5; ++p) {
+      s.first_part_us[p] = prewarm_first_part_us[p].load();
+      s.first_part_cpu_ns[p] = prewarm_first_part_cpu_ns[p].load();
+    }
+    s.first_records_meanwhile = prewarm_first_records_meanwhile.load();
+    s.replace_on = prewarm_replace_on.load();
+    s.replace_prefetches = prewarm_replace_prefetches.load();
+    s.replace_us = prewarm_replace_us.load();
+    s.replace_disk = prewarm_replace_disk.load();
+    s.replace_disk_us = prewarm_replace_disk_us.load();
+    s.replace_disk_cpu_ns = prewarm_replace_disk_cpu_ns.load();
+    s.replace_body_us = prewarm_replace_body_us.load();
+    s.replace_prelude_us = prewarm_replace_prelude_us.load();
+    s.replace_includes_us = prewarm_replace_includes_us.load();
+    s.replace_cso_us = prewarm_replace_cso_us.load();
+    s.replace_includes_kept = prewarm_replace_includes_kept.load();
+    s.records_done = prewarm_records_done.load();
+    s.fog_done = prewarm_fog_done.load();
+    {
+      std::lock_guard<std::mutex> lock(prewarm_mutex);
+      s.ready = prewarm_ready.size();
+    }
+    {
+      std::lock_guard<std::mutex> lock(pso_mutex);
+      s.jobs = prewarm_jobs.size();
+      s.draw_jobs = pso_jobs.size();
+      s.running = prewarm_jobs_running;
+      s.job_count = prewarm_job_count;
+      s.job_us = prewarm_job_us;
+      s.job_compiled = prewarm_job_compiled;
+    }
+    return s;
+  }
   // Development (g_pgr4_dev): the prewarm's tallies at a pass's end and at a loading's wait.
   void PrewarmDevLine(const char* when) {
     if (!g_pgr4_dev) return;
@@ -2544,8 +2802,15 @@ struct DrawRenderer::Impl {
 
   Impl(NativeRenderer& renderer, DrawRenderer::Stats& s) : r(renderer), stats(s) {}
   ~Impl() {
+    // Development (08/12/2026): each step timed for the rebuild probe (rebuild_probe.h).
+    RebuildTimes& rt = g_rebuild_times;
+    const uint64_t t_body = NowNs();
+    rt.pipelines = pipelines.size();
+    uint64_t ts = NowNs();
     StopEncode();  // local change (24/11/2026, branch cpu_thread)
+    rt.encode_ns = NowNs() - ts;
     g_prewarm_running = false;  // local change: a race's loading waits no more
+    ts = NowNs();
     if (freeze_thread.joinable()) {  // local change: the freeze probe
       {
         std::lock_guard<std::mutex> lock(freeze_mutex);
@@ -2554,21 +2819,37 @@ struct DrawRenderer::Impl {
       freeze_cv.notify_all();
       freeze_thread.join();
     }
+    rt.freeze_ns = NowNs() - ts;
+    ts = NowNs();
     if (prewarm_thread.joinable()) {  // local change (22/11/2026)
+      {
+        std::lock_guard<std::mutex> lock(g_prewarm_snap_mutex);  // the race loading's probe
+        g_prewarm_snap = nullptr;
+      }
       prewarm_stop = true;
       prewarm_cv.notify_all();
       prewarm_thread.join();
     }
+    rt.prewarm_ns = NowNs() - ts;
+    rt.prewarm_ready = prewarm_ready.size();  // its thread gone: nobody else reads it
+    rt.pso_ns = rt.save_ns = 0;
     if (!pso_threads.empty()) {
+      ts = NowNs();
       {
         std::lock_guard<std::mutex> lock(pso_mutex);
+        rt.pso_jobs = pso_jobs.size();
+        rt.prewarm_jobs = prewarm_jobs.size();
         pso_stopping = true;
       }
       pso_cv.notify_all();
       pso_wait_cv.notify_all();
       for (std::thread& t : pso_threads) t.join();
+      rt.pso_ns = NowNs() - ts;
+      ts = NowNs();
       library.Save();
+      rt.save_ns = NowNs() - ts;
     }
+    ts = NowNs();
     if (arm_thread.joinable()) {
       {
         std::lock_guard<std::mutex> lock(arm_mutex);
@@ -2577,6 +2858,8 @@ struct DrawRenderer::Impl {
       arm_cv.notify_one();
       arm_thread.join();
     }
+    rt.arm_ns = NowNs() - ts;
+    rt.draw_body_ns = NowNs() - t_body;
     if (invalidation_handle && memory)
       memory->UnregisterPhysicalMemoryInvalidationCallback(invalidation_handle);
     r.textures().SetEvictCallback(nullptr);
@@ -3357,9 +3640,7 @@ bool DrawRenderer::Impl::Initialize() {
   membase = memory->physical_membase();
   vertex_upload.SetDevice(device);
   threaded = REXCVAR_GET(pgr4_native_render_thread);
-  // kMax_N_1 is log2(N) + 1.
-  if (const int32_t samples = std::clamp(REXCVAR_GET(pgr4_native_anisotropy), 1, 16); samples > 1)
-    min_aniso = xenos::AnisoFilter(std::bit_width(uint32_t(samples)));
+  min_aniso = MinAniso();
   if (const std::string dir = REXCVAR_GET(pgr4_native_capture_dir); !dir.empty())
     debug_path = (std::filesystem::path(dir) / "draw-debug.txt").string();
   if (const std::string dir = REXCVAR_GET(pgr4_native_capture_dir); !dir.empty())
@@ -3520,6 +3801,9 @@ bool DrawRenderer::Impl::Initialize() {
       // Local change (22/11/2026): the small library, and the precompile's fold into the big one
       // (before the workers open the library).
       library.SetDelta(REXCVAR_GET(pgr4_native_library_delta), REXCVAR_GET(pgr4_native_precompile));
+      library.SetBypassUnlocked(REXCVAR_GET(pgr4_native_library_bypass_unlocked));
+      library.SetProbe(!REXCVAR_GET(pgr4_native_capture_dir).empty() &&
+                       REXCVAR_GET(pgr4_native_precompile_probe));
     }
   }
   replacer.Initialize();
@@ -3534,8 +3818,17 @@ bool DrawRenderer::Impl::Initialize() {
     int threads = REXCVAR_GET(pgr4_native_pipeline_threads);
     if (threads <= 0) threads = int(std::thread::hardware_concurrency() / 4);
     threads = std::clamp(threads, 1, 4);
-    // While a frame waits for its pipelines, the game threads wait as well.
-    const int total = std::max(threads, std::min(int(std::thread::hardware_concurrency()) - 2, 8));
+    // While a frame waits for its pipelines, the game threads wait as well. Local change
+    // (04/12/2026, pgr4_native_threads_all_cores): every hardware thread but 2, no ceiling of 8.
+    const int spare = HardwareThreads() - 2;
+    const int total = std::max(
+        threads, REXCVAR_GET(pgr4_native_threads_all_cores) ? spare : std::min(spare, 8));
+    g_lp_workers = threads;  // development: the race loading's probe
+    g_lp_workers_all = total;
+    REXLOG_INFO("PGR4 native pipelines: {} workers, {} for the draws and the prewarm, {} only while "
+                "a frame waits ({} hardware threads{})",
+                total, threads, total - threads, HardwareThreads(),
+                REXCVAR_GET(pgr4_native_threads_all_cores) ? "" : ", at most 8");
     for (int i = 0; i < total; ++i) {
       pso_threads.emplace_back([this, i, threads] {
         // Each thread names itself: Wine gives the Linux thread a name only once that thread has
@@ -3551,7 +3844,13 @@ bool DrawRenderer::Impl::Initialize() {
     PrecompileAndExit();
   // Local change (22/11/2026): the prewarm's thread (pgr4_native_prewarm_thread).
   prewarm_threaded = REXCVAR_GET(pgr4_native_prewarm_thread) && store.is_open();
+  prewarm_upscaler = r.upscaler() != nullptr;  // local change (pgr4_native_prewarm_replace_on_threads)
   if (prewarm_threaded) prewarm_thread = std::thread([this] { PrewarmWorker(); });
+  if (prewarm_threaded && g_pgr4_dev) {  // development: the race loading's probe
+    std::lock_guard<std::mutex> lock(g_prewarm_snap_mutex);
+    g_prewarm_snap = [this] { return PrewarmSnap(); };
+    g_lp_prewarm_t0 = std::chrono::steady_clock::now();
+  }
   freeze_thread = std::thread([this] { FreezeWatch(); });  // local change: the freeze probe
   g_prewarm_running = prewarm_threaded;
   Prewarm();  // the first slice before the first frame, which needs some of them
@@ -3574,7 +3873,15 @@ void DrawRenderer::Impl::PipelineWorker(bool saves, bool on_wait) {
   int priority = THREAD_PRIORITY_NORMAL;
   for (;;) {
     if (on_wait) {
-      pso_wait_cv.wait(lock, [this] { return pso_stopping || (pso_waiting && !pso_jobs.empty()); });
+      // Local change (04/12/2026, pgr4_native_prewarm_wait_all_workers): the prewarm's jobs too
+      // while a race's loading waits for them.
+      // Local change (05/12/2026, pgr4_native_precompile_all_workers): the launcher's precompile's
+      // jobs too (no frame waits then).
+      pso_wait_cv.wait(lock, [this] {
+        return pso_stopping || (pso_waiting && !pso_jobs.empty()) ||
+               (PrewarmWaitAllWorkers() && !prewarm_jobs.empty()) ||
+               (g_precompile_all.load(std::memory_order_relaxed) && !pso_jobs.empty());
+      });
     } else if (saves && library.dirty()) {
       // Save once no new pipeline came for 3 s (the burst is over); local change (22/11/2026): in
       // the menus only (pgr4_native_library_save_menus_only), looked at again 3 s later.
@@ -3592,13 +3899,16 @@ void DrawRenderer::Impl::PipelineWorker(bool saves, bool on_wait) {
     }
     if (pso_stopping) return;  // pending pipelines never get used
     const bool prewarm_job = pso_jobs.empty();
+    // A worker for the waiting frames takes the prewarm's jobs only while the loading waits.
+    if (on_wait && prewarm_job && !PrewarmWaitAllWorkers()) continue;
     std::deque<PipelineJob>& queue = prewarm_job ? prewarm_jobs : pso_jobs;
     if (queue.empty()) continue;
     const PipelineJob job = queue.front();
     queue.pop_front();
     if (prewarm_job) ++prewarm_jobs_running;  // local change (pgr4_native_prewarm_relaxed)
     lock.unlock();
-    if (const int want = prewarm_job && !g_prewarm_fast.load(std::memory_order_relaxed)
+    if (const int want = prewarm_job && (!g_prewarm_fast.load(std::memory_order_relaxed) ||
+                                         REXCVAR_GET(pgr4_native_prewarm_below_game))
                              ? THREAD_PRIORITY_BELOW_NORMAL
                              : THREAD_PRIORITY_NORMAL;
         want != priority) {
@@ -3607,6 +3917,16 @@ void DrawRenderer::Impl::PipelineWorker(bool saves, bool on_wait) {
     }
     ComPtr<ID3D12PipelineState> pso;
     bool loaded;
+    // Development (05/12/2026): the precompile's probe, the creations at once.
+    const bool pc_probe = !prewarm_job && g_pc_probe.load(std::memory_order_relaxed);
+    ULONG64 pc_c0 = 0;
+    if (pc_probe) {
+      const int now = ++g_pc_in_flight;
+      for (int top = g_pc_in_flight_max.load(); now > top &&
+                                                !g_pc_in_flight_max.compare_exchange_weak(top, now);) {
+      }
+      QueryThreadCycleTime(GetCurrentThread(), &pc_c0);
+    }
     const auto t0 = std::chrono::steady_clock::now();
     HRESULT hr;
     {
@@ -3622,6 +3942,17 @@ void DrawRenderer::Impl::PipelineWorker(bool saves, bool on_wait) {
     const uint64_t took_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                                           std::chrono::steady_clock::now() - t0)
                                           .count());
+    if (pc_probe) {
+      ULONG64 pc_c1 = 0;
+      QueryThreadCycleTime(GetCurrentThread(), &pc_c1);
+      --g_pc_in_flight;
+      const int kind = on_wait ? 1 : 0;
+      g_pc_cpu_us[kind] += TicksToNs(pc_c1 - pc_c0) / 1000;
+      ++g_pc_jobs[kind];
+      g_pc_busy_us[kind] += took_us;
+      if (loaded) ++g_pc_loaded[kind];
+      if (FAILED(hr)) ++g_pc_failed[kind];
+    }
     const bool made_fog = job.target->fog, made_twin = job.target->fog_twin_loaded;
     if (race_probe && !prewarm_job && !loaded)
       PGR4_LOG_FIRST(1000, INFO,
@@ -4645,7 +4976,30 @@ uint32_t DrawRenderer::Impl::SamplerDescriptor(const SamplerKey& k) {
   device->CreateSampler(&d, h);
   sampler_indices.emplace(key, index);
   ++stats.samplers_created;
+  if (aniso_report_frames.load(std::memory_order_relaxed)) [[unlikely]]
+    aniso_made[std::min<uint32_t>(k.aniso, 5)].fetch_add(1, std::memory_order_relaxed);
   return index;
+}
+
+void DrawRenderer::Impl::ApplyAnisotropy() {
+  const uint64_t t0 = Ticks();
+  WaitEncodeIdle(kWaitReset);  // the encode thread's draws read the memos below
+  aniso_before = min_aniso;
+  min_aniso = MinAniso();
+  const size_t dropped = sampler_indices.size();
+  sampler_indices.clear();
+  samplers_allocated = 0;  // the heap's slots made again from the first (the GPU is idle)
+  for (size_t i = 0; i < (size_t(1) << kSamplerMemoBits); ++i) sampler_memo[i] = SamplerMemo{};
+  // The binding memo's descriptor tables hold sampler indices (BindTextures).
+  for (size_t i = 0; i < (size_t(2) << bind_memo_bits); ++i) bind_memo[i].shader = nullptr;
+  for (ShaderSlots& ss : shader_slots) ss.last = nullptr;
+  for (auto& c : aniso_made) c.store(0, std::memory_order_relaxed);
+  aniso_report_frames.store(60, std::memory_order_relaxed);
+  REXLOG_INFO(
+      "PGR4 native draw: anisotropy x{} (minimum {} -> {}): {} samplers dropped, their memos "
+      "emptied, no pipeline made again ({:.2f} ms)",
+      REXCVAR_GET(pgr4_native_anisotropy), uint32_t(aniso_before), uint32_t(min_aniso), dropped,
+      TicksToNs(Ticks() - t0) / 1e6);
 }
 
 DrawRenderer::Impl::Pipeline* DrawRenderer::Impl::GetPipeline(uint64_t hash, const PipelineKey& key,
@@ -4738,6 +5092,8 @@ void DrawRenderer::Impl::ResumeAwaiting(Pipeline* p) {
       pso_jobs.push_back({p, p->await_desc, true});
     }
     pso_cv.notify_one();
+    // Local change (05/12/2026): and one of the others for the launcher's precompile.
+    if (g_precompile_all.load(std::memory_order_relaxed)) pso_wait_cv.notify_one();
   } else if (SUCCEEDED(device->CreateGraphicsPipelineState(&p->await_desc, IID_PPV_ARGS(&p->pso)))) {
     p->state.store(kReady, std::memory_order_relaxed);
   } else {
@@ -5136,15 +5492,33 @@ DrawRenderer::Impl::Pipeline* DrawRenderer::Impl::CreatePipeline(
   }
   if (!pso_threads.empty()) {
     p->prewarm = prewarm;
+    // Development: the race loading's probe (the draw thread's queuing of a prewarm job).
+    const bool lp = prewarm && g_pgr4_dev.load(std::memory_order_relaxed) &&
+                    g_prewarm_fast.load(std::memory_order_relaxed);
+    const auto tq = lp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     {
       std::lock_guard<std::mutex> lock(pso_mutex);
       (prewarm ? prewarm_jobs : pso_jobs).push_back({p, d, !prewarm});
     }
+    const auto tn = lp ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     // Local change: a prewarm job is the saving worker's alone (PipelineWorker).
     if (prewarm)
       pso_cv.notify_all();
     else
       pso_cv.notify_one();
+    // Local change (04/12/2026): and a worker for the waiting frames while the loading waits.
+    if (prewarm && PrewarmWaitAllWorkers()) pso_wait_cv.notify_one();
+    // Local change (05/12/2026): and one of them for the launcher's precompile.
+    if (!prewarm && g_precompile_all.load(std::memory_order_relaxed)) pso_wait_cv.notify_one();
+    if (lp) {
+      const auto te = std::chrono::steady_clock::now();
+      g_lp_pso_push_us.fetch_add(
+          uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(tn - tq).count()),
+          std::memory_order_relaxed);
+      g_lp_pso_notify_us.fetch_add(
+          uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(te - tn).count()),
+          std::memory_order_relaxed);
+    }
     return p;
   }
   HRESULT hr = device->CreateGraphicsPipelineState(&d, IID_PPV_ARGS(&p->pso));
@@ -5186,6 +5560,134 @@ std::string DriverName(ID3D12Device* device) {
 static bool FogVariantModification(const DxbcShader& ps, uint64_t mod, uint64_t* out);
 
 void DrawRenderer::Impl::PrecompileAndExit() {
+  // Local change (05/12/2026, pgr4_native_precompile_all_workers): every worker from the first job
+  // (CreatePipeline and ResumeAwaiting wake one of the others for each); the probe in development.
+  g_precompile_all = REXCVAR_GET(pgr4_native_precompile_all_workers);
+  g_pc_probe = g_pgr4_dev.load() && REXCVAR_GET(pgr4_native_precompile_probe);
+  const auto pc_t_start = std::chrono::steady_clock::now();
+  const size_t pc_hlsl0 = g_pc_probe ? replacer.CachedCount() : 0;
+  // Development (05/12/2026): the precompile's timeline, every 10 s until its pipelines are made
+  // (Tazz: the CPU stays cool while it compiles): our HLSL, the pipelines, the process's and the
+  // whole system's CPU, each value over the last 10 s.
+  std::atomic<bool> pc_stop{false};
+  std::thread pc_timeline;
+  if (g_pc_probe) {
+    pc_timeline = std::thread([this, &pc_stop, pc_t_start] {
+      auto ft = [](const FILETIME& f) {
+        return (uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime;
+      };
+      auto process_100ns = [&] {
+        FILETIME c, e, k, u;
+        GetProcessTimes(GetCurrentProcess(), &c, &e, &k, &u);
+        return ft(k) + ft(u);
+      };
+      auto system_100ns = [&](uint64_t* busy) {  // kernel time includes the idle time
+        FILETIME i, k, u;
+        GetSystemTimes(&i, &k, &u);
+        *busy = ft(k) + ft(u) - ft(i);
+      };
+      auto sum = [](std::atomic<uint64_t>(&a)[2]) { return a[0].load() + a[1].load(); };
+      ShaderReplacer::CompileTally h0 = replacer.Compiles();
+      PipelineLibrary::CallTally l0 = library.Calls();
+      uint64_t jobs0 = sum(g_pc_jobs), loaded0 = sum(g_pc_loaded), busy0 = sum(g_pc_busy_us),
+               cpu0 = sum(g_pc_cpu_us), proc0 = process_100ns(), sys0 = 0;
+      system_100ns(&sys0);
+      auto t_last = std::chrono::steady_clock::now();
+      const int cpus = HardwareThreads();
+      while (!pc_stop) {
+        for (int k = 0; k < 100 && !pc_stop; ++k) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        if (pc_stop) break;
+        const auto now = std::chrono::steady_clock::now();
+        const double dt = std::chrono::duration<double>(now - t_last).count();
+        const ShaderReplacer::CompileTally h1 = replacer.Compiles();
+        const PipelineLibrary::CallTally l1 = library.Calls();
+        // The library's calls over these 10 s: count, wall and CPU ms each.
+        std::string calls;
+        static const char* kCall[PipelineLibrary::kCallSlots] = {
+            "load found", "load missed", "driver", "store", "driver on the bypass",
+            "driver with the same pipeline already there", "driver joined by the same pipeline",
+            "driver alone with its pipeline"};
+        for (int k = 0; k < PipelineLibrary::kCallSlots; ++k) {
+          const uint64_t n = l1.calls[k] - l0.calls[k];
+          calls += fmt::format("{}{} {} ({:.1f} ms wall, {:.1f} ms CPU)", k ? ", " : "", kCall[k], n,
+                               n ? (l1.wall_us[k] - l0.wall_us[k]) / 1000.0 / n : 0.0,
+                               n ? (l1.cpu_us[k] - l0.cpu_us[k]) / 1000.0 / n : 0.0);
+        }
+        calls += fmt::format(", the busy lock waited {:.2f} s, {} bypassed (lock {})",
+                             (l1.busy_wait_us - l0.busy_wait_us) / 1e6, l1.bypassed - l0.bypassed,
+                             library.bypass_unlocked() ? "released" : "held");
+        // FAULT: the lock's waits over a worker per 10 hardware threads for the whole window (the
+        // serialized tail of 05/12 waited 66 to 82 s a window, 7 to 8 workers, on 24 threads).
+        if ((l1.busy_wait_us - l0.busy_wait_us) / 1e6 > 0.1 * cpus * dt)
+          calls += " FAULT: the workers wait on the library's lock";
+        // The driver's calls at once (averaged at their start, the run's peak), and the window's
+        // slowest call with its pipeline.
+        {
+          const uint64_t entered = (l1.calls[2] - l0.calls[2]) + (l1.calls[4] - l0.calls[4]);
+          calls += fmt::format("; the driver: {:.1f} calls at once on average, {} at most",
+                               entered ? double(l1.driver_at_once_sum - l0.driver_at_once_sum) / entered : 0.0,
+                               l1.driver_at_once_max);
+          const PipelineLibrary::SlowCall s = library.TakeSlowest();
+          if (s.wall_us)
+            calls += fmt::format(
+                "; its slowest call {:.1f} ms wall, {:.1f} ms CPU, pipeline {:016X} (VS {} B, PS {} B), "
+                "{}, {} at once at its start, {}",
+                s.wall_us / 1000.0, s.cpu_us / 1000.0, s.hash, s.vs_bytes, s.ps_bytes,
+                s.bypass ? "on the bypass" : "on the library's path", s.at_once,
+                s.joined ? "the same pipeline already in the driver"
+                         : s.was_joined ? "joined by the same pipeline" : "alone with its pipeline");
+          // FAULT: the driver's calls take over 3 times their CPU while under half the machine is
+          // busy (05/12 at 267 s: 685.5 ms wall for 113.7 ms CPU, the process at 3.7 of 24).
+          const uint64_t dw = (l1.wall_us[2] - l0.wall_us[2]) + (l1.wall_us[4] - l0.wall_us[4]);
+          const uint64_t dc = (l1.cpu_us[2] - l0.cpu_us[2]) + (l1.cpu_us[4] - l0.cpu_us[4]);
+          uint64_t sys_now = 0;
+          system_100ns(&sys_now);
+          if (entered && dw > 3 * dc && (sys_now - sys0) / 1e7 / dt < 0.5 * cpus)
+            calls += " FAULT: the driver waits with the CPU half idle";
+        }
+        // The process's reads, writes and page faults over the window (the driver's own disk cache).
+        {
+          IO_COUNTERS io{};
+          GetProcessIoCounters(GetCurrentProcess(), &io);
+          PROCESS_MEMORY_COUNTERS pm{};
+          pm.cb = sizeof(pm);
+          GetProcessMemoryInfo(GetCurrentProcess(), &pm, sizeof(pm));
+          static uint64_t rd0 = 0, wr0 = 0, pf0 = 0;
+          calls += fmt::format("; the process read {:.1f} MB, wrote {:.1f} MB, {} page faults",
+                               (io.ReadTransferCount - rd0) / 1048576.0,
+                               (io.WriteTransferCount - wr0) / 1048576.0, pm.PageFaultCount - pf0);
+          rd0 = io.ReadTransferCount;
+          wr0 = io.WriteTransferCount;
+          pf0 = pm.PageFaultCount;
+        }
+        const uint64_t jobs1 = sum(g_pc_jobs), loaded1 = sum(g_pc_loaded), busy1 = sum(g_pc_busy_us),
+                       cpu1 = sum(g_pc_cpu_us), proc1 = process_100ns();
+        uint64_t sys1 = 0;
+        system_100ns(&sys1);
+        const uint64_t dh = h1.done - h0.done, dj = jobs1 - jobs0;
+        REXLOG_INFO(
+            "PGR4 precompile timeline {:.0f} s: our HLSL {} done (+{}), {} compiling, {} queued, "
+            "{:.0f} ms wall and {:.0f} ms CPU each; pipelines {} made (+{}, {} by the driver), {} at "
+            "once now, {:.1f} ms wall and {:.1f} ms CPU each [{}]; CPU busy: the process {:.1f} cores, "
+            "the system {:.1f} of {}",
+            std::chrono::duration<double>(now - pc_t_start).count(), h1.done, dh, h1.active,
+            h1.queued, dh ? (h1.wall_us - h0.wall_us) / 1000.0 / dh : 0.0,
+            dh ? (h1.cpu_us - h0.cpu_us) / 1000.0 / dh : 0.0, jobs1, dj,
+            dj - (loaded1 - loaded0), g_pc_in_flight.load(),
+            dj ? (busy1 - busy0) / 1000.0 / dj : 0.0, dj ? (cpu1 - cpu0) / 1000.0 / dj : 0.0, calls,
+            (proc1 - proc0) / 1e7 / dt, (sys1 - sys0) / 1e7 / dt, cpus);
+        h0 = h1;
+        l0 = l1;
+        jobs0 = jobs1;
+        loaded0 = loaded1;
+        busy0 = busy1;
+        cpu0 = cpu1;
+        proc0 = proc1;
+        sys0 = sys1;
+        t_last = now;
+      }
+    });
+  }
   race_probe = false;  // development: the precompile's jobs are no draw's (before any is queued)
   dev_build = false;   // local change (24/11/2026): nor switched on again at a frame (T0)
   g_pgr4_vol_timing = false;
@@ -5402,8 +5904,14 @@ void DrawRenderer::Impl::PrecompileAndExit() {
   // one of ours without XeFog is only not used.
   {
     int threads = REXCVAR_GET(pgr4_native_precompile_translate_threads);
-    if (threads <= 0) threads = std::clamp(int(std::thread::hardware_concurrency()) / 2, 1, 8);
-    threads = std::clamp(threads, 1, 16);
+    if (threads <= 0) threads = AutoTranslateThreads();
+    threads = std::clamp(threads, 1, MaxTranslateThreads());
+    REXLOG_INFO("PGR4 native precompile: {} translating threads ({} hardware threads, {})",
+                threads, HardwareThreads(),
+                REXCVAR_GET(pgr4_native_precompile_translate_threads) > 0
+                    ? "set by pgr4_native_precompile_translate_threads"
+                : REXCVAR_GET(pgr4_native_threads_all_cores) ? "all but 2"
+                                                             : "half, at most 8");
     if (threads > 1) {
       std::vector<uint32_t> todo;
       for (size_t i = 0; i < list.size(); ++i) {
@@ -5444,6 +5952,7 @@ void DrawRenderer::Impl::PrecompileAndExit() {
                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
   }
+  const auto pc_t_queue = std::chrono::steady_clock::now();  // development: the precompile's probe
   for (int reflections = 0; reflections < 2; ++reflections) {
   replacer.ForceReflections(reflections != 0);
   for (size_t index = 0; index < list.size(); ++index) {
@@ -5604,6 +6113,9 @@ void DrawRenderer::Impl::PrecompileAndExit() {
     if (done == total) break;
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
   }
+  const auto pc_t_done = std::chrono::steady_clock::now();  // development: the precompile's probe
+  pc_stop = true;
+  if (pc_timeline.joinable()) pc_timeline.join();
   library.Save();
   // The compiled pipelines, read by the next precompile (pgr4_native_precompile_only_new): the GPU and
   // its driver's version (a new driver drops the library), the stamp, then per line a record's FNV-1a
@@ -5667,6 +6179,86 @@ void DrawRenderer::Impl::PrecompileAndExit() {
               "variants ({} ready) in {:.1f} s",
               made.size(), failed, fog_made.size(), fog_ready,
               std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+  // Development (05/12/2026): the precompile's probe (pgr4_native_precompile_all_workers): who
+  // created the pipelines, how many at once, the time of each part, the process's memory peaks.
+  if (g_pc_probe) {
+    auto secs = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
+    const auto pc_t_end = std::chrono::steady_clock::now();
+    PROCESS_MEMORY_COUNTERS_EX pmc = {};
+    pmc.cb = sizeof(pmc);
+    K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&pmc),
+                            sizeof(pmc));
+    const uint64_t jobs = g_pc_jobs[0] + g_pc_jobs[1];
+    const uint64_t loaded_n = g_pc_loaded[0] + g_pc_loaded[1];
+    const uint64_t failed_n = g_pc_failed[0] + g_pc_failed[1];
+    const uint64_t busy_us = g_pc_busy_us[0] + g_pc_busy_us[1];
+    const double make_s = secs(pc_t_queue, pc_t_done);
+    const int regular = g_lp_workers.load(), all = g_lp_workers_all.load();
+    std::string fault;
+    if (failed_n) fault += fmt::format(" FAULT: {} creations failed", failed_n);
+    const size_t pc_hlsl1 = replacer.CachedCount();
+    if (g_precompile_all && all > regular && jobs >= 64 && !g_pc_jobs[1])
+      fault += " FAULT: the switch on, yet the other workers created none";
+    if (!g_precompile_all && g_pc_jobs[1]) fault += " FAULT: the switch off, yet the other workers created some";
+    REXLOG_INFO(
+        "PGR4 precompile probe: all workers {}: {} creations on {} workers ({} regular: {} made, {} "
+        "from the library, {:.1f} s of work; {} others: {} made, {} from the library, {:.1f} s of "
+        "work), at most {} at once, {:.0f} us each; {} compiled by the driver, {} stored, {} beside "
+        "the library (the same pipeline on two workers); times: whole {:.1f} s, before the queue "
+        "{:.1f} s (stamp, sample, translations), queuing {:.1f} s, waiting for the last {:.1f} s, "
+        "saving and writing {:.1f} s; {:.0f} creations/s from the queue's start; our HLSL compiled "
+        "{} ({} -> {} in the cache); memory: peak working set {} MB, peak commit {} MB, private now "
+        "{} MB{}",
+        g_precompile_all ? "on" : "off", jobs, g_precompile_all ? all : regular, regular,
+        g_pc_jobs[0].load(), g_pc_loaded[0].load(), g_pc_busy_us[0] / 1e6, all - regular,
+        g_pc_jobs[1].load(), g_pc_loaded[1].load(), g_pc_busy_us[1] / 1e6, g_pc_in_flight_max.load(),
+        jobs ? double(busy_us) / double(jobs) : 0.0, jobs - loaded_n, library.stored(),
+        library.bypassed(), secs(pc_t_start, pc_t_end), secs(pc_t_start, pc_t_queue),
+        secs(pc_t_queue, t0), secs(t0, pc_t_done), secs(pc_t_done, pc_t_end),
+        make_s > 0 ? double(jobs) / make_s : 0.0, int64_t(pc_hlsl1) - int64_t(pc_hlsl0), pc_hlsl0,
+        pc_hlsl1, uint64_t(pmc.PeakWorkingSetSize) >> 20,
+        uint64_t(pmc.PeakPagefileUsage) >> 20, uint64_t(pmc.PrivateUsage) >> 20, fault);
+    // Development (05/12/2026): what the work took on the CPU, against its wall time.
+    const ShaderReplacer::CompileTally h = replacer.Compiles();
+    const uint64_t cpu_us = g_pc_cpu_us[0] + g_pc_cpu_us[1];
+    {
+      const PipelineLibrary::CallTally l = library.Calls();
+      static const char* kCall[PipelineLibrary::kCallSlots] = {
+          "load found", "load missed", "driver", "store", "driver on the bypass",
+          "driver with the same pipeline already there", "driver joined by the same pipeline",
+          "driver alone with its pipeline"};
+      std::string calls;
+      for (int k = 0; k < PipelineLibrary::kCallSlots; ++k)
+        calls += fmt::format("{}{} {}: {:.0f} s wall, {:.0f} s CPU ({:.1f} / {:.1f} ms each)", k ? "; " : "",
+                             kCall[k], l.calls[k], l.wall_us[k] / 1e6, l.cpu_us[k] / 1e6,
+                             l.calls[k] ? l.wall_us[k] / 1000.0 / l.calls[k] : 0.0,
+                             l.calls[k] ? l.cpu_us[k] / 1000.0 / l.calls[k] : 0.0);
+      // FAULT: waits over a worker per 50 hardware threads through the whole precompile (05/12,
+      // the lock held: 339 s on 24 threads in 315 s, the threshold 151 s).
+      REXLOG_INFO("PGR4 precompile probe: the library's calls: {}; the busy lock waited {:.1f} s, {} "
+                  "bypassed with the lock {}{}",
+                  calls, l.busy_wait_us / 1e6, l.bypassed, library.bypass_unlocked() ? "released" : "held",
+                  l.busy_wait_us / 1e6 > 0.02 * HardwareThreads() * secs(pc_t_start, pc_t_end) ? " FAULT: the workers waited on the library's lock" : "");
+      const uint64_t entered = l.calls[2] + l.calls[4];
+      const PipelineLibrary::SlowCall s = library.SlowestOfRun();
+      REXLOG_INFO(
+          "PGR4 precompile probe: the driver: {:.1f} calls at once on average, {} at most; the slowest "
+          "call {:.1f} ms wall, {:.1f} ms CPU, pipeline {:016X} (VS {} B, PS {} B), {}, {} at once at its "
+          "start, {}",
+          entered ? double(l.driver_at_once_sum) / entered : 0.0, l.driver_at_once_max,
+          s.wall_us / 1000.0, s.cpu_us / 1000.0, s.hash, s.vs_bytes, s.ps_bytes,
+          s.bypass ? "on the bypass" : "on the library's path", s.at_once,
+          s.joined ? "the same pipeline already in the driver"
+                   : s.was_joined ? "joined by the same pipeline" : "alone with its pipeline");
+    }
+    REXLOG_INFO(
+        "PGR4 precompile probe: our HLSL {} compiles, {:.0f} ms wall and {:.0f} ms CPU each, the "
+        "longest {:.0f} ms, {:.0f} s of CPU in all; the pipelines {:.1f} ms wall and {:.1f} ms CPU "
+        "each ({:.0f} s of CPU: {:.0f} s on the regular workers, {:.0f} s on the others)",
+        h.done, h.done ? h.wall_us / 1000.0 / h.done : 0.0, h.done ? h.cpu_us / 1000.0 / h.done : 0.0,
+        h.max_wall_us / 1000.0, h.cpu_us / 1e6, jobs ? busy_us / 1000.0 / jobs : 0.0,
+        jobs ? cpu_us / 1000.0 / jobs : 0.0, cpu_us / 1e6, g_pc_cpu_us[0] / 1e6, g_pc_cpu_us[1] / 1e6);
+  }
   std::_Exit(0);
 }
 
@@ -5805,9 +6397,61 @@ void DrawRenderer::Impl::PrewarmWorker() {
   // its translator, sharing the records then the fog variants by index; while the prewarm is
   // relaxed only the first translates, the others wait for a race's loading (fast).
   int threads = REXCVAR_GET(pgr4_native_prewarm_translate_threads);
-  if (threads <= 0) threads = std::clamp(int(std::thread::hardware_concurrency()) / 2, 1, 8);
-  threads = std::clamp(threads, 1, 16);
+  if (threads <= 0) threads = AutoTranslateThreads();
+  threads = std::clamp(threads, 1, MaxTranslateThreads());
   prewarm_translate_threads = threads;
+  REXLOG_INFO("PGR4 native pipelines: prewarm on {} translating threads ({} hardware threads, {}; "
+              "the first alone in the relaxed menus)",
+              threads, HardwareThreads(),
+              REXCVAR_GET(pgr4_native_prewarm_translate_threads) > 0
+                  ? "set by pgr4_native_prewarm_translate_threads"
+              : REXCVAR_GET(pgr4_native_threads_all_cores) ? "all but 2"
+                                                           : "half, at most 8");
+  // Local change (04/12/2026, pgr4_native_prewarm_shaders_first): the records' distinct shaders in
+  // the records' order (the hot first), each with the modifications they want and, a pixel
+  // shader, its records (their fog variants); fog_mod / fog_known: a record's fog variant found by
+  // the first pass (1 none, 2 fog_mod), read by the fog pass once the first pass is over. Taken
+  // kFirstChunk at a time; need_chunk: a record's shaders all made once the chunks before it and
+  // it are (first_watermark: the chunks done from the start, with no gap).
+  constexpr size_t kFirstChunk = 8;
+  const bool first = REXCVAR_GET(pgr4_native_prewarm_shaders_first);
+  const bool replace_ahead = REXCVAR_GET(pgr4_native_prewarm_replace_on_threads);
+  prewarm_replace_on = replace_ahead;
+  struct FirstJob {
+    uint64_t hash;
+    xenos::ShaderType type;
+    std::vector<uint64_t> mods;
+    std::vector<uint32_t> records;
+  };
+  std::vector<FirstJob> first_jobs;
+  std::vector<uint64_t> fog_mod(first ? hot : 0);
+  std::vector<uint8_t> fog_known(first ? hot : 0);
+  std::vector<uint32_t> need_chunk(first ? hot : 0);
+  if (first) {
+    std::unordered_map<uint64_t, size_t> at;
+    auto add = [&](uint64_t hash, xenos::ShaderType type, uint64_t mod, int64_t record) {
+      const auto [it, added] = at.try_emplace(hash, first_jobs.size());
+      if (added) first_jobs.push_back({hash, type, {}, {}});
+      FirstJob& job = first_jobs[it->second];
+      if (std::find(job.mods.begin(), job.mods.end(), mod) == job.mods.end())
+        job.mods.push_back(mod);
+      if (record >= 0) job.records.push_back(uint32_t(record));
+      return uint32_t(it->second / kFirstChunk);
+    };
+    for (size_t i = 0; i < hot; ++i) {
+      const PipelineStore::Pipeline& sp = list[i];
+      uint32_t need = add(sp.vs_hash, xenos::ShaderType::kVertex, sp.vs_mod, -1);
+      if (sp.ps_hash)
+        need = std::max(need, add(sp.ps_hash, xenos::ShaderType::kPixel, sp.ps_mod, int64_t(i)));
+      need_chunk[i] = need;
+    }
+  }
+  const size_t first_chunks = (first_jobs.size() + kFirstChunk - 1) / kFirstChunk;
+  std::unique_ptr<std::atomic<bool>[]> chunk_done(new std::atomic<bool>[first_chunks + 1]);
+  for (size_t c = 0; c <= first_chunks; ++c) chunk_done[c] = false;
+  std::atomic<size_t> next_chunk{0}, first_watermark{0}, first_done{0};
+  prewarm_first_on = first;
+  prewarm_first_total = first_jobs.size();
   std::atomic<size_t> next_record{0}, next_fog{0};
   std::atomic<int> records_left{threads}, fog_left{threads};
   std::atomic<bool> fog_started{false};
@@ -5831,6 +6475,7 @@ void DrawRenderer::Impl::PrewarmWorker() {
     prewarm_room_wait_us += us_since(w0);
     if (prewarm_stop) return false;
     prewarm_ready.push_back(std::move(item));
+    prewarm_ready_size = prewarm_ready.size();
     return true;
   };
   // Loaded, looked into and translated here (ShaderCache::Translate, this thread's translator);
@@ -5844,9 +6489,12 @@ void DrawRenderer::Impl::PrewarmWorker() {
     uint64_t ps_mod = sp.ps_mod;
     if (fog) {
       ta = std::chrono::steady_clock::now();
+      // pgr4_native_prewarm_shaders_first: the record's fog variant found by the first pass.
+      const uint8_t known = index < fog_known.size() ? fog_known[index] : 0;
+      if (known == 2) ps_mod = fog_mod[index];
       const bool none = !ps ||
                         (REXCVAR_GET(pgr4_native_volumetric_in_shader_no_sky) && IsSkyShader(sp.ps_hash)) ||
-                        !FogVariantModification(*ps, sp.ps_mod, &ps_mod);
+                        (known ? known == 1 : !FogVariantModification(*ps, sp.ps_mod, &ps_mod));
       prewarm_fogend_us += us_since(ta);
       if (none) {
         ++prewarm_thread_fog_skipped;
@@ -5870,6 +6518,28 @@ void DrawRenderer::Impl::PrewarmWorker() {
     std::memcpy(&item.key, sp.key.data(), sizeof(item.key));
     item.key.vs = vst;
     item.key.ps = pst;
+    // pgr4_native_prewarm_replace_on_threads: the replacement's code read here for the pipeline the
+    // draw thread will create (Prewarm's conditions: its motion vector items only with an upscaler
+    // on, a fog variant only if its replacement lays the fog: Prefetch; CreatePipeline's: a pixel
+    // shader drawn).
+    if (replace_ahead && pst && !item.key.disable_raster &&
+        (!item.motion || prewarm_upscaler.load(std::memory_order_relaxed))) {
+      const ShaderReplacer::LookupTally before = ShaderReplacer::ThreadLookups();
+      ta = std::chrono::steady_clock::now();
+      if (replacer.Prefetch(*pst, fog)) {
+        prewarm_replace_us += us_since(ta);
+        ++prewarm_replace_prefetches;
+        const ShaderReplacer::LookupTally& after = ShaderReplacer::ThreadLookups();
+        prewarm_replace_disk += after.lookups - before.lookups;
+        prewarm_replace_disk_us += after.us - before.us;
+        prewarm_replace_disk_cpu_ns += after.cpu_ns - before.cpu_ns;
+        prewarm_replace_body_us += after.body_us - before.body_us;
+        prewarm_replace_prelude_us += after.prelude_us - before.prelude_us;
+        prewarm_replace_includes_us += after.includes_us - before.includes_us;
+        prewarm_replace_cso_us += after.cso_us - before.cso_us;
+        prewarm_replace_includes_kept += after.includes_kept - before.includes_kept;
+      }
+    }
     if (!push(std::move(item))) return false;
     ++(fog ? prewarm_fog_pushed : prewarm_records_pushed);
     return true;
@@ -5878,12 +6548,21 @@ void DrawRenderer::Impl::PrewarmWorker() {
   // ones after the first wait while relaxed. False: stopping.
   auto run = [&](int k) {
     std::unique_ptr<DxbcShaderTranslator> own = shaders.MakeTranslator();
+    if (g_pgr4_dev.load(std::memory_order_relaxed)) {  // development: the race loading's probe
+      HANDLE h = nullptr;
+      if (DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &h,
+                          THREAD_QUERY_LIMITED_INFORMATION, FALSE, 0)) {
+        std::lock_guard<std::mutex> lock(g_lp_threads_mutex);
+        g_lp_threads.push_back(h);
+      }
+    }
     int priority = -100;
     auto ready = [&] {
       for (;;) {
         const bool relaxed = REXCVAR_GET(pgr4_native_prewarm_relaxed);
         const bool fast = g_prewarm_fast.load(std::memory_order_relaxed);
-        if (const int want = relaxed && !fast ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_NORMAL;
+        const bool below = relaxed && (!fast || REXCVAR_GET(pgr4_native_prewarm_below_game));
+        if (const int want = below ? THREAD_PRIORITY_BELOW_NORMAL : THREAD_PRIORITY_NORMAL;
             want != priority) {
           SetThreadPriority(GetCurrentThread(), want);
           priority = want;
@@ -5894,11 +6573,124 @@ void DrawRenderer::Impl::PrewarmWorker() {
           return false;
       }
     };
-    for (;;) {
-      if (!ready()) return;
-      const size_t index = next_record++;
-      if (index >= hot) break;
-      if (!make(index, false, own.get())) return;
+    // pgr4_native_prewarm_shaders_first: a chunk of shaders (added to the cache before this thread
+    // may wait in ready()), its parts timed (development: on the CPU too).
+    const bool dev = g_pgr4_dev.load(std::memory_order_relaxed);
+    const auto cycles = [dev] {
+      ULONG64 c = 0;
+      if (dev) QueryThreadCycleTime(GetCurrentThread(), &c);
+      return uint64_t(c);
+    };
+    auto do_chunk = [&](size_t chunk) {
+      std::vector<std::unique_ptr<DxbcShader>> mine;
+      {
+        const size_t from = chunk * kFirstChunk;
+        const size_t to = std::min(from + kFirstChunk, first_jobs.size());
+        const auto tf = std::chrono::steady_clock::now();
+        uint64_t part_us[5] = {}, part_cpu[5] = {};
+        auto timed = [&](int part, auto&& work) {
+          const auto t = std::chrono::steady_clock::now();
+          const uint64_t c = cycles();
+          work();
+          part_us[part] += us_since(t);
+          part_cpu[part] += cycles() - c;
+        };
+        const bool fog_on = REXCVAR_GET(pgr4_native_volumetric_effects) &&
+                            REXCVAR_GET(pgr4_native_prewarm_fog_variants) &&
+                            REXCVAR_GET(pgr4_native_volumetric) &&
+                            REXCVAR_GET(pgr4_native_volumetric_in_shader);
+        const bool no_sky = REXCVAR_GET(pgr4_native_volumetric_in_shader_no_sky);
+        ShaderCache::OwnedTally tally;
+        uint64_t known = 0;
+        for (size_t j = from; j < to; ++j) {
+          const FirstJob& job = first_jobs[j];
+          const PipelineStore::Shader* s = store.loaded_shader(job.hash);
+          if (!s || s->type != uint32_t(job.type) || s->ucode.empty()) continue;
+          std::unique_ptr<DxbcShader> shader;
+          timed(0, [&] {
+            shader = shaders.AnalyzeOwned(job.type, s->ucode.data(), uint32_t(s->ucode.size()),
+                                          tally);
+          });
+          if (!shader) {  // already loaded (a draw's): the records translate it, as before
+            ++known;
+            continue;
+          }
+          timed(1, [&] {
+            for (uint64_t mod : job.mods) shaders.TranslateOwned(*shader, mod, *own, tally);
+          });
+          if (fog_on && job.type == xenos::ShaderType::kPixel && !(no_sky && IsSkyShader(job.hash))) {
+            for (uint32_t i : job.records) {
+              uint64_t m = 0;
+              bool has = false;
+              timed(2, [&] { has = FogVariantModification(*shader, list[i].ps_mod, &m); });
+              if (has) {
+                fog_mod[i] = m;
+                fog_known[i] = 2;
+                timed(3, [&] { shaders.TranslateOwned(*shader, m, *own, tally); });
+              } else {
+                fog_known[i] = 1;
+              }
+            }
+          }
+          mine.push_back(std::move(shader));
+        }
+        size_t dropped = 0;
+        timed(4, [&] { dropped = shaders.Adopt(mine, tally); });
+        prewarm_first_dropped += dropped;
+        prewarm_first_known += known;
+        prewarm_first_translations += tally.translations;
+        prewarm_first_us += us_since(tf);
+        for (int p = 0; p < 5; ++p) {
+          prewarm_first_part_us[p] += part_us[p];
+          prewarm_first_part_cpu_ns[p] += TicksToNs(part_cpu[p]);
+        }
+        prewarm_first_done = first_done.fetch_add(to - from) + (to - from);
+      }
+      // The chunks done from the start: this one, then any after it another thread finished.
+      chunk_done[chunk] = true;
+      for (size_t w = first_watermark.load(); w < first_chunks && chunk_done[w].load();
+           w = first_watermark.load()) {
+        first_watermark.compare_exchange_weak(w, w + 1);
+      }
+    };
+    if (first) {
+      // A record whose shaders are made while the ready queue has room (the draw thread fed while
+      // the first pass goes on), else a chunk of shaders; none left: the records as their shaders
+      // are made (the push waits for room), this thread waiting meanwhile.
+      for (;;) {
+        if (!ready()) return;
+        size_t r = next_record.load();
+        if (r >= hot) break;
+        const bool made = need_chunk[r] < first_watermark.load();
+        if (made && prewarm_ready_size.load() < kPrewarmQueue) {
+          if (next_record.compare_exchange_weak(r, r + 1)) {
+            if (first_watermark.load() < first_chunks) ++prewarm_first_records_meanwhile;
+            if (!make(r, false, own.get())) return;
+          }
+          continue;
+        }
+        if (next_chunk.load() < first_chunks) {
+          const size_t c = next_chunk.fetch_add(1);
+          if (c < first_chunks) {
+            do_chunk(c);
+            continue;
+          }
+        }
+        if (made) {
+          if (next_record.compare_exchange_weak(r, r + 1) && !make(r, false, own.get())) return;
+          continue;
+        }
+        const auto tw = std::chrono::steady_clock::now();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        prewarm_first_wait_us += us_since(tw);
+      }
+    } else {
+      for (;;) {
+        if (!ready()) return;
+        const size_t index = next_record++;
+        if (index >= hot) break;
+        if (!make(index, false, own.get())) return;
+      }
     }
     if (--records_left == 0) {
       prewarm_records_us = us_since(t0);
@@ -5934,6 +6726,14 @@ void DrawRenderer::Impl::PrewarmWorker() {
     });
   run(0);
   for (std::thread& t : others) t.join();
+  {  // development: the race loading's probe keeps their CPU time
+    std::lock_guard<std::mutex> lock(g_lp_threads_mutex);
+    for (HANDLE h : g_lp_threads) {
+      g_lp_threads_ended_100ns += LpThreadCpu100ns(h);
+      CloseHandle(h);
+    }
+    g_lp_threads.clear();
+  }
 }
 
 void DrawRenderer::Impl::Prewarm() {
@@ -5943,6 +6743,7 @@ void DrawRenderer::Impl::Prewarm() {
     const auto t0 = std::chrono::steady_clock::now();
     const size_t hot = std::min(store.hot_count(), store.loaded_pipelines().size());
     g_prewarm_calls.fetch_add(1, std::memory_order_relaxed);
+    prewarm_upscaler.store(r.upscaler() != nullptr, std::memory_order_relaxed);
     if (g_prewarm_dev_log.exchange(false, std::memory_order_relaxed)) PrewarmDevLine("a race's loading");
     // Local change (22/11/2026, pgr4_native_prewarm_relaxed): a share of the time since the last
     // call, the same at any frame rate; at most 4 ms (relaxed) or 50 ms (fast) at once; a pipeline
@@ -5953,6 +6754,7 @@ void DrawRenderer::Impl::Prewarm() {
       prewarm_was_fast = fast;
       std::lock_guard<std::mutex> lock(pso_mutex);
       pso_cv.notify_all();  // the workers take the prewarm's jobs (has_work), or stop
+      pso_wait_cv.notify_all();  // local change (04/12/2026): those for the waiting frames too
     }
     double budget_ms = 1.0;
     if (relaxed) {
@@ -5966,8 +6768,12 @@ void DrawRenderer::Impl::Prewarm() {
       budget_ms = prewarm_credit_ms;
     }
     prewarm_last_call = t0;
+    int lp_end = 0;  // development (the race loading's probe): 1 the budget, 2 the empty queue
     for (;;) {
-      if (budget_ms <= 0.0) break;
+      if (budget_ms <= 0.0) {
+        lp_end = 1;
+        break;
+      }
       PrewarmItem item;
       // Local change (22/11/2026): the motion vector items kept, once an upscaler is on, after the
       // thread's own (their counters left alone: the passes' end counts those).
@@ -5978,11 +6784,13 @@ void DrawRenderer::Impl::Prewarm() {
         if (!prewarm_ready.empty()) {
           item = std::move(prewarm_ready.front());
           prewarm_ready.pop_front();
+          prewarm_ready_size = prewarm_ready.size();
         } else if (motion_redo && !prewarm_motion_skipped.empty()) {
           item = std::move(prewarm_motion_skipped.back());
           prewarm_motion_skipped.pop_back();
           redo = true;
         } else {
+          lp_end = 2;
           break;
         }
       }
@@ -6007,18 +6815,42 @@ void DrawRenderer::Impl::Prewarm() {
         // Keyed as SelectPipeline keys it: tagged when the pixel shader is replaced (ours made).
         const uint64_t hash = XXH3_64bits(&item.key, sizeof(item.key)) ^ ReplacedTag(item.ps);
         if (!pipelines.count(hash)) {
+          const auto tc = std::chrono::steady_clock::now();  // development: the loading's probe
+          const ShaderReplacer::LookupTally lookups = ShaderReplacer::ThreadLookups();
           CreatePipeline(hash, item.key, *static_cast<const DxbcShader::Translation*>(item.key.vs),
                          static_cast<const DxbcShader::Translation*>(item.key.ps), true,
                          item.fog ? PipelineStore::kNoEntry : uint32_t(item.index));
+          if (g_pgr4_dev && fast) {
+            const ShaderReplacer::LookupTally& since = ShaderReplacer::ThreadLookups();
+            g_lp_draw_disk.fetch_add(since.lookups - lookups.lookups, std::memory_order_relaxed);
+            g_lp_draw_disk_us.fetch_add(since.us - lookups.us, std::memory_order_relaxed);
+            g_lp_create_us.fetch_add(
+                uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - tc).count()),
+                std::memory_order_relaxed);
+            g_lp_creates.fetch_add(1, std::memory_order_relaxed);
+          }
           if (item.fog) ++prewarm_fog_made;
         }
       }
       if (std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count() >=
-          budget_ms)
+          budget_ms) {
+        lp_end = 1;
         break;
+      }
     }
     const double ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (g_pgr4_dev) {  // development: the race loading's probe
+      if (fast) {
+        g_lp_draw_us.fetch_add(uint64_t(ms * 1000.0), std::memory_order_relaxed);
+        g_lp_draw_calls.fetch_add(1, std::memory_order_relaxed);
+        if (lp_end == 1) g_lp_calls_budget.fetch_add(1, std::memory_order_relaxed);
+        if (lp_end == 2) g_lp_calls_empty.fetch_add(1, std::memory_order_relaxed);
+      }
+      g_lp_records_taken.store(prewarm_records_taken, std::memory_order_relaxed);
+      g_lp_fog_taken.store(prewarm_fog_taken, std::memory_order_relaxed);
+    }
     if (relaxed) {
       prewarm_credit_ms -= ms;
       (fast ? prewarm_fast_ms : prewarm_relaxed_ms) += ms;
@@ -7664,7 +8496,8 @@ struct FogEnding {
   int post_c = -1, post_comp = 0;
   std::string post_line;
 };
-static FogEnding ScanFogEnding(const DxbcShader& shader);
+static FogEnding ScanFogEnding(const std::string& text, bool fast);
+static FogEnding ScanFogEndingChecked(const DxbcShader& shader);
 // Local change (22/11/2026, pgr4_native_fog_ending_shared): found once for all the threads (a shader
 // by one thread at a time; the others wait for it), each thread keeping its copy (the reference
 // returned stays valid).
@@ -7673,7 +8506,7 @@ static const FogEnding& FindFogEnding(const DxbcShader& shader) {
   const uint64_t hash = shader.ucode_data_hash();
   if (const auto it = known.find(hash); it != known.end()) return it->second;
   if (!REXCVAR_GET(pgr4_native_fog_ending_shared))
-    return known.emplace(hash, ScanFogEnding(shader)).first->second;
+    return known.emplace(hash, ScanFogEndingChecked(shader)).first->second;
   static std::mutex shared_mutex;
   static std::condition_variable shared_cv;
   static std::unordered_map<uint64_t, FogEnding> shared;
@@ -7689,7 +8522,7 @@ static const FogEnding& FindFogEnding(const DxbcShader& shader) {
   lock.unlock();
   FogEnding e = [&] {
     pgr4::native::HangMark hang_mark(pgr4::native::HangWhat::kFogEndScan, hash);
-    return ScanFogEnding(shader);
+    return ScanFogEndingChecked(shader);
   }();
   lock.lock();
   shared.emplace(hash, e);
@@ -7697,7 +8530,135 @@ static const FogEnding& FindFogEnding(const DxbcShader& shader) {
   shared_cv.notify_all();
   return known.emplace(hash, std::move(e)).first->second;
 }
-static FogEnding ScanFogEnding(const DxbcShader& shader) {
+// Local change (04/12/2026, pgr4_native_fog_ending_fast_parse): the scan's matchers by hand, each
+// the same match as its regular expression (ECMAScript; \s, \w and \d of the classic locale), whose
+// backtracking cost most of the scan.
+namespace fog_parse {
+inline bool Space(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' || c == '\r';
+}
+inline bool Digit(char c) { return c >= '0' && c <= '9'; }
+inline bool Word(char c) {
+  return Digit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_';
+}
+// `(?:\((!?p0)\)\s+)?` at i: past it (and its spaces), or i.
+inline size_t Predicate(const std::string& s, size_t i) {
+  for (const char* pred : {"(!p0)", "(p0)"}) {
+    const size_t n = std::strlen(pred);
+    if (s.compare(i, n, pred) == 0 && i + n < s.size() && Space(s[i + n])) {
+      size_t j = i + n;
+      while (j < s.size() && Space(s[j])) ++j;
+      return j;
+    }
+  }
+  return i;
+}
+// `.*$` from i: '.' takes no line terminator.
+inline bool Rest(const std::string& s, size_t i) {
+  return s.find_first_of("\n\r", i) == std::string::npos;
+}
+// `(?:\((!?p0)\)\s+)?(\w+)\s+(.*)$` from i: the operation and the rest.
+inline bool Tail(const std::string& s, size_t i, std::string* op, std::string* rest) {
+  const size_t j = Predicate(s, i);
+  size_t k = j;
+  while (k < s.size() && Word(s[k])) ++k;
+  if (k == j || k >= s.size() || !Space(s[k])) return false;
+  size_t m = k;
+  while (m < s.size() && Space(s[m])) ++m;
+  if (!Rest(s, m)) return false;
+  *op = s.substr(j, k - j);
+  *rest = s.substr(m);
+  return true;
+}
+// num_re: `^/\*\s*(\d+)\s*\*/\s+` then Tail.
+inline bool Num(const std::string& s, int* address, std::string* op, std::string* rest) {
+  if (s.compare(0, 2, "/*") != 0) return false;
+  size_t i = 2;
+  while (i < s.size() && Space(s[i])) ++i;
+  const size_t d = i;
+  while (i < s.size() && Digit(s[i])) ++i;
+  if (i == d) return false;
+  const size_t de = i;
+  while (i < s.size() && Space(s[i])) ++i;
+  if (s.compare(i, 2, "*/") != 0) return false;
+  i += 2;
+  const size_t w = i;
+  while (i < s.size() && Space(s[i])) ++i;
+  if (i == w || !Tail(s, i, op, rest)) return false;
+  *address = std::stoi(s.substr(d, de - d));
+  return true;
+}
+// sca_re: `^\+\s+` then Tail.
+inline bool Sca(const std::string& s, std::string* op, std::string* rest) {
+  if (s.empty() || s[0] != '+') return false;
+  size_t i = 1;
+  while (i < s.size() && Space(s[i])) ++i;
+  return i > 1 && Tail(s, i, op, rest);
+}
+// `(?:r\d+|oC\d+|oDepth)\b` at i.
+inline bool OutputOrTemp(const std::string& s, size_t i) {
+  size_t k;
+  if (i < s.size() && s[i] == 'r') {
+    k = i + 1;
+  } else if (s.compare(i, 2, "oC") == 0) {
+    k = i + 2;
+  } else {
+    return s.compare(i, 6, "oDepth") == 0 && (i + 6 >= s.size() || !Word(s[i + 6]));
+  }
+  const size_t d = k;
+  while (k < s.size() && Digit(s[k])) ++k;
+  return k > d && (k >= s.size() || !Word(s[k]));
+}
+// bare_re: `^(?:\((!?p0)\)\s+)?([a-z][a-z_0-9]*)\s+((?:r\d+|oC\d+|oDepth)\b.*)$`.
+inline bool Bare(const std::string& s, std::string* op, std::string* rest) {
+  const size_t j = Predicate(s, 0);
+  if (j >= s.size() || s[j] < 'a' || s[j] > 'z') return false;
+  size_t k = j + 1;
+  while (k < s.size() && ((s[k] >= 'a' && s[k] <= 'z') || s[k] == '_' || Digit(s[k]))) ++k;
+  if (k >= s.size() || !Space(s[k])) return false;
+  size_t m = k;
+  while (m < s.size() && Space(s[m])) ++m;
+  if (!OutputOrTemp(s, m) || !Rest(s, m)) return false;
+  *op = s.substr(j, k - j);
+  *rest = s.substr(m);
+  return true;
+}
+// reg_re (searched, anchored): `^(r\d+|c\d+|oC\d+|oDepth)(?:\.([xyzw01_]{1,4}))?`; the swizzle
+// "xyzw" when none, as reg_of gives it.
+inline bool Reg(const std::string& o, std::string* reg, std::string* swizzle) {
+  size_t i;
+  if (o.size() >= 2 && (o[0] == 'r' || o[0] == 'c') && Digit(o[1])) {
+    i = 1;
+    while (i < o.size() && Digit(o[i])) ++i;
+  } else if (o.size() >= 3 && o[0] == 'o' && o[1] == 'C' && Digit(o[2])) {
+    i = 2;
+    while (i < o.size() && Digit(o[i])) ++i;
+  } else if (o.compare(0, 6, "oDepth") == 0) {
+    i = 6;
+  } else {
+    return false;
+  }
+  *reg = o.substr(0, i);
+  swizzle->clear();
+  if (i < o.size() && o[i] == '.') {
+    size_t j = i + 1;
+    while (j < o.size() && j - (i + 1) < 4 &&
+           (o[j] == 'x' || o[j] == 'y' || o[j] == 'z' || o[j] == 'w' || o[j] == '0' ||
+            o[j] == '1' || o[j] == '_'))
+      ++j;
+    if (j > i + 1) *swizzle = o.substr(i + 1, j - i - 1);
+  }
+  if (swizzle->empty()) *swizzle = "xyzw";
+  return true;
+}
+// exp_word (searched): `\bexp\b`.
+inline bool HasExpWord(const std::string& t) {
+  for (size_t p = t.find("exp"); p != std::string::npos; p = t.find("exp", p + 1))
+    if ((p == 0 || !Word(t[p - 1])) && (p + 3 >= t.size() || !Word(t[p + 3]))) return true;
+  return false;
+}
+}  // namespace fog_parse
+static FogEnding ScanFogEnding(const std::string& text, bool fast) {
   static const std::regex num_re(R"(^/\*\s*(\d+)\s*\*/\s+(?:\((!?p0)\)\s+)?(\w+)\s+(.*)$)");
   static const std::regex sca_re(R"(^\+\s+(?:\((!?p0)\)\s+)?(\w+)\s+(.*)$)");
   static const std::regex bare_re(
@@ -7726,6 +8687,11 @@ static FogEnding ScanFogEnding(const DxbcShader& shader) {
   auto reg_of = [&](std::string o) -> std::pair<std::string, std::string> {
     o = trim(o);
     while (!o.empty() && o[0] == '-') o.erase(0, 1);
+    if (fast) {
+      std::string r, sw;
+      if (!fog_parse::Reg(o, &r, &sw)) return {o, ""};
+      return {r, sw};
+    }
     std::smatch m;
     if (!std::regex_search(o, m, reg_re)) return {o, ""};
     return {m[1].str(), m[2].matched ? m[2].str() : std::string("xyzw")};
@@ -7736,7 +8702,6 @@ static FogEnding ScanFogEnding(const DxbcShader& shader) {
     std::vector<std::string> ops;
   };
   std::vector<Op> parsed;
-  const std::string& text = shader.ucode_disassembly();
   {
     int address = -1;
     size_t begin = 0;
@@ -7749,6 +8714,19 @@ static FogEnding ScanFogEnding(const DxbcShader& shader) {
       auto is_alu = [&](const std::string& op) {
         return !not_alu.count(op) && op.rfind("tfetch", 0) != 0 && op.rfind("vfetch", 0) != 0;
       };
+      if (fast) {
+        int a = 0;
+        std::string op, rest;
+        if (fog_parse::Num(line, &a, &op, &rest)) {
+          address = a;
+          if (is_alu(op)) parsed.push_back({address, op, line, split(rest)});
+        } else if (fog_parse::Sca(line, &op, &rest)) {
+          parsed.push_back({address, op, line, split(rest)});
+        } else if (fog_parse::Bare(line, &op, &rest) && is_alu(op)) {
+          parsed.push_back({address, op, line, split(rest)});
+        }
+        continue;
+      }
       if (std::regex_match(line, m, num_re)) {
         address = std::stoi(m[1].str());
         if (is_alu(m[3].str())) parsed.push_back({address, m[3].str(), line, split(m[4].str())});
@@ -7829,7 +8807,7 @@ static FogEnding ScanFogEnding(const DxbcShader& shader) {
     }
   }
   FogEnding e;
-  e.has_exp = std::regex_search(text, exp_word);
+  e.has_exp = fast ? fog_parse::HasExpWord(text) : std::regex_search(text, exp_word);
   e.has_c10 = text.find("c10") != std::string::npos;
   e.has_c11 = text.find("c11") != std::string::npos;
   const std::vector<Match>* pick = !normal.empty() ? &normal : !shadow.empty() ? &shadow
@@ -7922,6 +8900,36 @@ static FogEnding ScanFogEnding(const DxbcShader& shader) {
       }
       if (!followed) break;
     }
+  }
+  return e;
+}
+// The scan (pgr4_native_fog_ending_fast_parse); development: 1 shader in 16 scanned again with
+// std::regex and compared field by field.
+static FogEnding ScanFogEndingChecked(const DxbcShader& shader) {
+  const bool fast = REXCVAR_GET(pgr4_native_fog_ending_fast_parse);
+  FogEnding e = ScanFogEnding(shader.ucode_disassembly(), fast);
+  if (fast && g_pgr4_dev.load(std::memory_order_relaxed) && (shader.ucode_data_hash() & 15) == 0) {
+    const auto t = std::chrono::steady_clock::now();
+    const FogEnding o = ScanFogEnding(shader.ucode_disassembly(), false);
+    g_fog_parse_check_us.fetch_add(uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                                std::chrono::steady_clock::now() - t)
+                                                .count()),
+                                   std::memory_order_relaxed);
+    g_fog_parse_checked.fetch_add(1, std::memory_order_relaxed);
+    const bool same = e.form == o.form && e.address == o.address &&
+                      e.candidates == o.candidates && e.line == o.line && e.f == o.f &&
+                      e.b_writer == o.b_writer && e.has_exp == o.has_exp &&
+                      e.has_c10 == o.has_c10 && e.has_c11 == o.has_c11 && e.post_c == o.post_c &&
+                      e.post_comp == o.post_comp && e.post_line == o.post_line;
+    if (!same && g_fog_parse_different.fetch_add(1, std::memory_order_relaxed) < 8)
+      REXLOG_WARN(
+          "PGR4 fog ending fast parse: FAULT {:016X} differs: fast form {} at {} ({} candidates, "
+          "f {}, b {}, exp {}, c10 {}, c11 {}, post c{}.{} '{}') '{}'; std::regex form {} at {} ({} "
+          "candidates, f {}, b {}, exp {}, c10 {}, c11 {}, post c{}.{} '{}') '{}'",
+          shader.ucode_data_hash(), e.form, e.address, e.candidates, e.f, e.b_writer, e.has_exp,
+          e.has_c10, e.has_c11, e.post_c, e.post_comp, e.post_line, e.line, o.form, o.address,
+          o.candidates, o.f, o.b_writer, o.has_exp, o.has_c10, o.has_c11, o.post_c, o.post_comp,
+          o.post_line, o.line);
   }
   return e;
 }
@@ -11310,13 +12318,24 @@ void DrawRenderer::Impl::WriteSnapshots(uint64_t completed_fence) {
   if (snaps.empty() || completed_fence < snap_fence) return;
   for (Snap& s : snaps) {
     void* data = nullptr;
-    const D3D12_RANGE range = {0, size_t(s.layout.Footprint.RowPitch) * s.rows};
-    if (FAILED(s.readback->Map(0, &range, &data))) continue;
+    // Local change (04/12/2026, the game's exposure read in each view): the buffer's own size,
+    // (rows - 1) x the pitch + a row's bytes (GetCopyableFootprints' total): RowPitch x rows
+    // went past its end (a 1 x 1 target: 256 bytes asked of 4), Map failed and no file was ever
+    // written, silently.
+    const D3D12_RANGE range = {0, size_t(s.layout.Offset) +
+                                      size_t(s.layout.Footprint.RowPitch) * (s.rows ? s.rows - 1 : 0) +
+                                      size_t(s.row_bytes)};
+    if (const HRESULT hr = s.readback->Map(0, &range, &data); FAILED(hr)) {
+      REXLOG_WARN("PGR4 native draw: snapshot {} not read back ({:08X})", s.stem, uint32_t(hr));
+      continue;
+    }
     if (std::FILE* f = std::fopen((s.stem + ".bin").c_str(), "wb")) {
       for (uint32_t y = 0; y < s.rows; ++y)
         std::fwrite(static_cast<const uint8_t*>(data) + size_t(y) * s.layout.Footprint.RowPitch, 1,
                     size_t(s.row_bytes), f);
       std::fclose(f);
+    } else {
+      REXLOG_WARN("PGR4 native draw: snapshot {}.bin not written", s.stem);
     }
     const D3D12_RANGE none = {0, 0};
     s.readback->Unmap(0, &none);
@@ -11490,6 +12509,7 @@ void DrawRenderer::SetEncodeWrites(const RegWrite* writes, uint32_t n) {
 void DrawRenderer::BeginDrawSide(const uint32_t* regs) { impl_->BeginDrawSide(regs); }
 void DrawRenderer::EndDrawSide() { impl_->EndDrawSide(); }
 void DrawRenderer::FlushEncode() { impl_->FlushEncode(); }
+void DrawRenderer::ApplyAnisotropy() { impl_->ApplyAnisotropy(); }
 void DrawRenderer::ApplyEncodeWrites(const RegWrite* writes, uint32_t n) {
   if (n) impl_->ApplyEncodeWrites(writes, n);
 }
@@ -11679,6 +12699,25 @@ void DrawRenderer::RecordFrameTextures(const std::filesystem::path& path) {
 
 void DrawRenderer::EndFrame(uint64_t completed_fence) {
   g_hang_frames.fetch_add(1, std::memory_order_relaxed);  // local change: the freeze probe
+  // Local change (08/12/2026): ApplyAnisotropy's samplers made again, 60 frames after it. FAULT:
+  // a raised minimum that no linearly filtered texture with mips reached while samplers were made.
+  if (const uint32_t f = impl_->aniso_report_frames.load(std::memory_order_relaxed)) [[unlikely]] {
+    impl_->aniso_report_frames.store(f - 1, std::memory_order_relaxed);
+    if (f == 1) {
+      uint32_t c[6], total = 0, at_min = 0;
+      for (int i = 0; i < 6; ++i) {
+        c[i] = impl_->aniso_made[i].load(std::memory_order_relaxed);
+        total += c[i];
+        if (i >= int(impl_->min_aniso)) at_min += c[i];
+      }
+      const bool fault = impl_->min_aniso != xenos::AnisoFilter::kDisabled && total && !at_min;
+      REXLOG_INFO(
+          "PGR4 native draw: anisotropy applied, samplers made in the 60 frames after it: {} "
+          "(off {}, x1 {}, x2 {}, x4 {}, x8 {}, x16 {}); {} at the minimum {} or more{}",
+          total, c[0], c[1], c[2], c[3], c[4], c[5], at_min, uint32_t(impl_->min_aniso),
+          fault ? "; FAULT: none at the new minimum" : "");
+    }
+  }
   // Local change (pgr4 project): the texture catalog, rewritten every 300 frames while it grows.
   if (!impl_->catalog.empty() && ++impl_->catalog_frames >= 300) {
     impl_->catalog_frames = 0;
@@ -11999,10 +13038,259 @@ void DrawRenderer::EndFrame(uint64_t completed_fence) {
 // loading thread, src/pgr4_hooks.cpp) waits until the prewarm has nothing left, fast meanwhile; the
 // loading screen goes on (the draw thread). At most pgr4_native_prewarm_race_load_max_s; the draw
 // thread making no frame for 3 s ends it too. One line in the log when it waited.
+// Development (the race loading's probe, g_pgr4_dev): everything the wait measures at one time.
+struct RaceLoadProbeTake {
+  std::chrono::steady_clock::time_point at;
+  PrewarmSnapshot s;
+  bool has_s = false;
+  uint64_t load_calls = 0, load_new = 0, load_lock_us = 0, load_other_us = 0, analyze_us = 0;
+  uint64_t load_shared_hits = 0, load_shared_us = 0;
+  uint64_t load_hold_us = 0, load_hold_max_us = 0, load_holds = 0, load_relock_us = 0,
+           load_write_us = 0;
+  uint64_t hold_cpu_ns = 0, hold_find_ns = 0, hold_make_ns = 0, hold_insert_ns = 0,
+           hold_notify_ns = 0, hold_emplace_ns = 0, load_cv_checks = 0;
+  // The translating threads' CPU time, the process's, the machine's idle and total (100 ns).
+  uint64_t threads_cpu = 0, process_cpu = 0, machine_idle = 0, machine_all = 0;
+  uint64_t tr_calls = 0, tr_new = 0, tr_lock_us = 0, tr_other_us = 0, translate_us = 0;
+  uint64_t draw_us = 0, draw_calls = 0, calls_budget = 0, calls_empty = 0, create_us = 0,
+           creates = 0, records_taken = 0, fog_taken = 0;
+  uint64_t draw_disk = 0, draw_disk_us = 0, pso_push_us = 0, pso_notify_us = 0;
+};
+static RaceLoadProbeTake RaceLoadProbeNow() {
+  RaceLoadProbeTake t;
+  {
+    std::lock_guard<std::mutex> lock(g_prewarm_snap_mutex);
+    if (g_prewarm_snap) {
+      t.s = g_prewarm_snap();
+      t.has_s = true;
+    }
+  }
+  t.at = std::chrono::steady_clock::now();
+  const ShaderCacheTimes& c = g_shader_cache_times;
+  t.load_calls = c.load_calls.load();
+  t.load_new = c.load_new.load();
+  t.load_lock_us = c.load_lock_us.load();
+  t.load_other_us = c.load_other_us.load();
+  t.analyze_us = c.analyze_us.load();
+  t.load_shared_hits = c.load_shared_hits.load();
+  t.load_shared_us = c.load_shared_us.load();
+  t.load_hold_us = c.load_hold_us.load();
+  t.load_hold_max_us = c.load_hold_max_us.load();
+  t.load_holds = c.load_holds.load();
+  t.load_relock_us = c.load_relock_us.load();
+  t.load_write_us = c.load_write_us.load();
+  t.hold_cpu_ns = c.hold_cpu_ns.load();
+  t.hold_find_ns = c.hold_find_ns.load();
+  t.hold_make_ns = c.hold_make_ns.load();
+  t.hold_insert_ns = c.hold_insert_ns.load();
+  t.hold_notify_ns = c.hold_notify_ns.load();
+  t.hold_emplace_ns = c.hold_emplace_ns.load();
+  t.load_cv_checks = c.load_cv_checks.load();
+  t.threads_cpu = LpThreadsCpu100ns();
+  const auto ft = [](const FILETIME& f) {
+    return (uint64_t(f.dwHighDateTime) << 32) | f.dwLowDateTime;
+  };
+  FILETIME pc, pe, pk, pu;
+  if (GetProcessTimes(GetCurrentProcess(), &pc, &pe, &pk, &pu)) t.process_cpu = ft(pk) + ft(pu);
+  FILETIME si, sk, su;
+  if (GetSystemTimes(&si, &sk, &su)) {
+    t.machine_idle = ft(si);
+    t.machine_all = ft(sk) + ft(su);  // the kernel's time includes the idle's
+  }
+  t.tr_calls = c.tr_calls.load();
+  t.tr_new = c.tr_new.load();
+  t.tr_lock_us = c.tr_lock_us.load();
+  t.tr_other_us = c.tr_other_us.load();
+  t.translate_us = c.translate_us.load();
+  t.draw_us = g_lp_draw_us.load();
+  t.draw_calls = g_lp_draw_calls.load();
+  t.calls_budget = g_lp_calls_budget.load();
+  t.calls_empty = g_lp_calls_empty.load();
+  t.create_us = g_lp_create_us.load();
+  t.creates = g_lp_creates.load();
+  t.records_taken = g_lp_records_taken.load();
+  t.fog_taken = g_lp_fog_taken.load();
+  t.draw_disk = g_lp_draw_disk.load();
+  t.draw_disk_us = g_lp_draw_disk_us.load();
+  t.pso_push_us = g_lp_pso_push_us.load();
+  t.pso_notify_us = g_lp_pso_notify_us.load();
+  return t;
+}
+// The queues sampled every 10 ms between two takes: sum and max (ready, the workers', the draws').
+struct RaceLoadProbeQueues {
+  uint64_t samples = 0, ready_sum = 0, jobs_sum = 0, draw_jobs_sum = 0;
+  size_t ready_max = 0, jobs_max = 0, draw_jobs_max = 0;
+  void Add(const PrewarmSnapshot& s) {
+    ++samples;
+    ready_sum += s.ready;
+    jobs_sum += s.jobs;
+    draw_jobs_sum += s.draw_jobs;
+    ready_max = std::max(ready_max, s.ready);
+    jobs_max = std::max(jobs_max, s.jobs);
+    draw_jobs_max = std::max(draw_jobs_max, s.draw_jobs);
+  }
+};
+// One line from a to b: every part's time over the span, in seconds, and which part holds the rest
+// back. The verdict: the ready queue mostly full while the draw thread's calls end on their
+// budget, the draw thread; the workers' queue long while they work most of the span, the workers;
+// else the translating threads, the largest part of their time named.
+static void RaceLoadProbeLine(const char* what, const RaceLoadProbeTake& a,
+                              const RaceLoadProbeTake& b, const RaceLoadProbeQueues& q) {
+  const double span = std::max(1e-6, std::chrono::duration<double>(b.at - a.at).count());
+  const auto sec = [](uint64_t from, uint64_t to) {
+    return to >= from ? double(to - from) / 1e6 : 0.0;
+  };
+  const auto n = [](uint64_t from, uint64_t to) { return to >= from ? to - from : 0; };
+  const PrewarmSnapshot& sa = a.s;
+  const PrewarmSnapshot& sb = b.s;
+  const int threads = std::max(1, sb.threads);
+  const double thread_s = threads * span;
+  const double load = sec(sa.load_us, sb.load_us), fogend = sec(sa.fogend_us, sb.fogend_us),
+               translate = sec(sa.translate_us, sb.translate_us), room = sec(sa.room_us, sb.room_us);
+  const double first_s = sec(sa.first_us, sb.first_us), first_wait = sec(sa.first_wait_us, sb.first_wait_us);
+  const double rest =
+      std::max(0.0, thread_s - first_s - first_wait - load - fogend - translate - room);
+  // The CPU: the translating threads on it, the process's cores, the machine busy.
+  const double threads_cpu = double(n(a.threads_cpu, b.threads_cpu)) / 1e7;
+  const double process_cores = double(n(a.process_cpu, b.process_cpu)) / 1e7 / span;
+  const uint64_t m_all = n(a.machine_all, b.machine_all), m_idle = n(a.machine_idle, b.machine_idle);
+  const double machine_busy = m_all ? 100.0 * double(m_all - std::min(m_all, m_idle)) / double(m_all) : 0.0;
+  const uint64_t holds = n(a.load_holds, b.load_holds);
+  const double draw = sec(a.draw_us, b.draw_us), create = sec(a.create_us, b.create_us);
+  const uint64_t calls = n(a.draw_calls, b.draw_calls), budget = n(a.calls_budget, b.calls_budget),
+                 empty = n(a.calls_empty, b.calls_empty);
+  const bool all_workers = REXCVAR_GET(pgr4_native_prewarm_wait_all_workers);
+  const int workers = std::max(1, all_workers ? g_lp_workers_all.load() : g_lp_workers.load());
+  const double work = sec(sa.job_us, sb.job_us);
+  const double samples = double(std::max<uint64_t>(q.samples, 1));
+  const double ready_avg = double(q.ready_sum) / samples, jobs_avg = double(q.jobs_sum) / samples,
+               draw_jobs_avg = double(q.draw_jobs_sum) / samples;
+  const char* verdict;
+  std::string part;
+  if (ready_avg >= 0.75 * 4096.0 && calls && budget * 2 >= calls) {
+    verdict = "the draw thread (alone making the pipelines, at its budget)";
+  } else if (jobs_avg >= 64.0 && work >= 0.8 * workers * span) {
+    verdict = "the pipeline workers (the library's loads and the driver's compiles)";
+  } else {
+    verdict = "the translating threads";
+    const std::pair<double, const char*> parts[] = {
+        {first_s, "the shaders first (analysis, translations, fog endings)"},
+        {first_wait, "waiting for a record's shaders"},
+        {load, "loading the shaders"}, {translate, "translating"}, {fogend, "the fog endings"},
+        {room, "waiting for room"}, {rest, "the rest (idle, hashing, handing over)"}};
+    const std::pair<double, const char*>* top = &parts[0];
+    for (const auto& p : parts)
+      if (p.first > top->first) top = &p;
+    part = fmt::format(", most of their time {} ({:.0f} %)", top->second,
+                       100.0 * top->first / thread_s);
+  }
+  if (machine_busy >= 95.0)
+    part += fmt::format(" (the machine's CPU saturated, {:.0f} % busy)", machine_busy);
+  REXLOG_INFO(
+      "PGR4 race loading probe: {} over {:.2f} s: translating threads {} ({:.1f} s of thread time): "
+      "shaders first {} of {} ({}): {:.1f} s (analysis {:.1f} s, {:.1f} on the CPU; translations "
+      "{:.1f} s, {:.1f}; fog endings {:.1f} s, {:.1f}; fog variants' translations {:.1f} s, {:.1f}; "
+      "adds {:.2f} s, {:.2f}), waiting for a record's shaders {:.1f} s, {} translations, {} "
+      "already loaded, {} dropped, {} records made meanwhile; then loading the shaders {:.1f} s, translating {:.1f} s, the fog endings {:.1f} s, waiting for "
+      "room {:.1f} s, the rest {:.1f} s; on the CPU {:.1f} s of it; the process {:.1f} cores, the "
+      "machine {:.0f} % busy ({} hardware threads); the shader cache (every caller): found under "
+      "the shared lock {} ({}, its wait {:.1f} s), analysis {:.1f} s (AnalyzeUcode alone) for {} "
+      "new of {} loads under the load lock, another's analysis waited {:.1f} s, the load lock "
+      "{:.1f} s, held {:.2f} s over {} holds ({:.0f} us on average, at most {} us since the "
+      "start; of it on the CPU {:.3f} s, the find {:.3f} s, the new shader {:.3f} s, the loading "
+      "mark {:.3f} s, its end and the wake-up {:.3f} s, the add {:.3f} s), the wait for another's "
+      "analysis re-checked {} times after a wake-up, taken back after an analysis {:.1f} s, the "
+      "shared lock's exclusive wait {:.2f} s, translation "
+      "{:.1f} s for {} new of {} calls, another's translation waited {:.1f} s, the translate lock "
+      "{:.1f} s; handed over {} records and {} fog variants, the ready queue {:.0f} on average, at "
+      "most {} of 4096; the draw thread {:.2f} s ({:.0f} % of the span) over {} calls, {} ended by "
+      "the budget, {} by the empty queue, CreatePipeline {:.2f} s for {} (of it the replacements "
+      "read from the cache {} in {:.2f} s, the workers' lock and queue {:.2f} s, their wake-up "
+      "{:.2f} s, the rest {:.2f} s); the replacements read ahead ({}) on the translating threads "
+      "{} in {:.1f} s of thread time, of them read from the cache {} in {:.1f} s ({:.1f} on the "
+      "CPU; the .hlsl {:.1f} s, the prelude {:.1f} s, the included files {:.1f} s ({} kept, fast "
+      "lookup {}), the .cso {:.1f} s); taken {} records and {} fog variants; the {} workers (all on the wait {}) {} pipelines in {:.1f} s of work ({:.0f} us each, {:.0f} % of them), {} "
+      "compiled by the driver, their queue {:.0f} on average, at most {}, {} running; the draws' "
+      "own jobs {:.1f} on average, at most {}; left: records {} of {} ({}), fog variants {} ({}); "
+      "BOTTLENECK: {}{}",
+      what, span, threads, thread_s, sb.first_done, sb.first_total, sb.first_on ? "on" : "off",
+      first_s, sec(sa.first_part_us[0], sb.first_part_us[0]),
+      sec(sa.first_part_cpu_ns[0], sb.first_part_cpu_ns[0]) / 1e3,
+      sec(sa.first_part_us[1], sb.first_part_us[1]),
+      sec(sa.first_part_cpu_ns[1], sb.first_part_cpu_ns[1]) / 1e3,
+      sec(sa.first_part_us[2], sb.first_part_us[2]),
+      sec(sa.first_part_cpu_ns[2], sb.first_part_cpu_ns[2]) / 1e3,
+      sec(sa.first_part_us[3], sb.first_part_us[3]),
+      sec(sa.first_part_cpu_ns[3], sb.first_part_cpu_ns[3]) / 1e3,
+      sec(sa.first_part_us[4], sb.first_part_us[4]),
+      sec(sa.first_part_cpu_ns[4], sb.first_part_cpu_ns[4]) / 1e3, first_wait,
+      n(sa.first_translations, sb.first_translations),
+      sb.first_known, sb.first_dropped,
+      n(sa.first_records_meanwhile, sb.first_records_meanwhile), load, translate, fogend, room, rest, threads_cpu,
+      process_cores, machine_busy, HardwareThreads(),
+      n(a.load_shared_hits, b.load_shared_hits),
+      REXCVAR_GET(pgr4_native_shader_load_shared_lookup) ? "on" : "off",
+      sec(a.load_shared_us, b.load_shared_us), sec(a.analyze_us, b.analyze_us), n(a.load_new, b.load_new), n(a.load_calls, b.load_calls),
+      sec(a.load_other_us, b.load_other_us), sec(a.load_lock_us, b.load_lock_us),
+      sec(a.load_hold_us, b.load_hold_us), holds,
+      holds ? double(n(a.load_hold_us, b.load_hold_us)) / double(holds) : 0.0, b.load_hold_max_us,
+      sec(a.hold_cpu_ns, b.hold_cpu_ns) / 1e3, sec(a.hold_find_ns, b.hold_find_ns) / 1e3,
+      sec(a.hold_make_ns, b.hold_make_ns) / 1e3, sec(a.hold_insert_ns, b.hold_insert_ns) / 1e3,
+      sec(a.hold_notify_ns, b.hold_notify_ns) / 1e3, sec(a.hold_emplace_ns, b.hold_emplace_ns) / 1e3,
+      n(a.load_cv_checks + n(a.load_calls, b.load_calls), b.load_cv_checks),
+      sec(a.load_relock_us, b.load_relock_us), sec(a.load_write_us, b.load_write_us),
+      sec(a.translate_us, b.translate_us), n(a.tr_new, b.tr_new), n(a.tr_calls, b.tr_calls),
+      sec(a.tr_other_us, b.tr_other_us), sec(a.tr_lock_us, b.tr_lock_us),
+      n(sa.records_pushed, sb.records_pushed), n(sa.fog_pushed, sb.fog_pushed), ready_avg,
+      q.ready_max, draw, 100.0 * draw / span, calls, budget, empty, create,
+      n(a.creates, b.creates), n(a.draw_disk, b.draw_disk), sec(a.draw_disk_us, b.draw_disk_us),
+      sec(a.pso_push_us, b.pso_push_us), sec(a.pso_notify_us, b.pso_notify_us),
+      std::max(0.0, create - sec(a.draw_disk_us, b.draw_disk_us) - sec(a.pso_push_us, b.pso_push_us) -
+                        sec(a.pso_notify_us, b.pso_notify_us)),
+      sb.replace_on ? "on" : "off", n(sa.replace_prefetches, sb.replace_prefetches),
+      sec(sa.replace_us, sb.replace_us), n(sa.replace_disk, sb.replace_disk),
+      sec(sa.replace_disk_us, sb.replace_disk_us),
+      sec(sa.replace_disk_cpu_ns, sb.replace_disk_cpu_ns) / 1e3,
+      sec(sa.replace_body_us, sb.replace_body_us), sec(sa.replace_prelude_us, sb.replace_prelude_us),
+      sec(sa.replace_includes_us, sb.replace_includes_us),
+      n(sa.replace_includes_kept, sb.replace_includes_kept),
+      REXCVAR_GET(pgr4_native_shader_replace_fast_lookup) ? "on" : "off",
+      sec(sa.replace_cso_us, sb.replace_cso_us),
+      n(a.records_taken, b.records_taken), n(a.fog_taken, b.fog_taken),
+      workers, all_workers ? "on" : "off", n(sa.job_count, sb.job_count), work,
+      n(sa.job_count, sb.job_count) ? work * 1e6 / double(n(sa.job_count, sb.job_count)) : 0.0,
+      100.0 * work / (workers * span),
+      n(sa.job_compiled, sb.job_compiled), jobs_avg, q.jobs_max, sb.running, draw_jobs_avg,
+      q.draw_jobs_max, n(b.records_taken, sb.hot), sb.hot,
+      sb.records_done ? "all translated" : "translating", n(b.fog_taken, sb.hot),
+      sb.fog_done ? "all translated" : "translating", verdict, part);
+}
+
 void PrewarmAtRaceLoad() {
   if (!REXCVAR_GET(pgr4_native_prewarm_relaxed) || !g_prewarm_running.load() ||
-      g_prewarm_complete.load())
+      g_prewarm_complete.load()) {
+    if (g_pgr4_dev.load())
+      REXLOG_INFO("PGR4 race loading probe: no wait (the prewarm {})",
+                  !REXCVAR_GET(pgr4_native_prewarm_relaxed) ? "not relaxed"
+                  : !g_prewarm_running.load()               ? "not running"
+                                                            : "already complete");
     return;
+  }
+  // Development: the race loading's probe (see g_prewarm_snap).
+  const bool lp = g_pgr4_dev.load();
+  RaceLoadProbeTake lp_first, lp_last;
+  RaceLoadProbeQueues lp_all, lp_part;
+  if (lp) {
+    lp_first = lp_last = RaceLoadProbeNow();
+    const PrewarmSnapshot& s = lp_first.s;
+    REXLOG_INFO("PGR4 race loading probe: the wait starts {:.1f} s after the prewarm began; done "
+                "before it: {} of {} records and {} fog variants taken by the draw thread, {} "
+                "pipelines created by the workers ({} compiled by the driver); {} translating "
+                "threads, {} workers",
+                std::chrono::duration<double>(lp_first.at - g_lp_prewarm_t0).count(),
+                lp_first.records_taken, s.hot, lp_first.fog_taken, s.job_count, s.job_compiled,
+                s.threads, g_lp_workers.load());
+  }
   const auto t0 = std::chrono::steady_clock::now();
   HangMark hang_mark(HangWhat::kRaceLoadWait);  // local change: the freeze probe
   const double max_s = std::max(0.0, REXCVAR_GET(pgr4_native_prewarm_race_load_max_s));
@@ -12013,6 +13301,16 @@ void PrewarmAtRaceLoad() {
   for (;;) {
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
     const auto now = std::chrono::steady_clock::now();
+    if (lp) {  // development: the race loading's probe, its queues every 10 ms, a line every 2 s
+      const RaceLoadProbeTake t = RaceLoadProbeNow();
+      lp_all.Add(t.s);
+      lp_part.Add(t.s);
+      if (t.at - lp_last.at >= std::chrono::seconds(2)) {
+        RaceLoadProbeLine("2 s", lp_last, t, lp_part);
+        lp_last = t;
+        lp_part = {};
+      }
+    }
     if (g_prewarm_complete.load()) break;
     if (!g_prewarm_running.load()) {
       why = "the renderer stopping";
@@ -12029,6 +13327,16 @@ void PrewarmAtRaceLoad() {
       why = "no frame drawn for 3 s";
       break;
     }
+  }
+  if (lp) {
+    RaceLoadProbeLine("the whole wait", lp_first, RaceLoadProbeNow(), lp_all);
+    // Development (04/12/2026, pgr4_native_fog_ending_fast_parse): its check against std::regex.
+    const uint64_t checked = g_fog_parse_checked.load(), different = g_fog_parse_different.load();
+    REXLOG_INFO("PGR4 race loading probe: the fog endings' fast parse {}: {} shaders scanned again "
+                "with std::regex (1 in 16) in {:.2f} s, {} different{}",
+                REXCVAR_GET(pgr4_native_fog_ending_fast_parse) ? "on" : "off", checked,
+                g_fog_parse_check_us.load() / 1e6, different,
+                different ? " FAULT: the fast parse differs (its lines above)" : "");
   }
   g_prewarm_fast = false;
   REXLOG_INFO("PGR4 native pipelines: the race's loading waited {:.2f} s for the prewarm ({})",

@@ -256,6 +256,27 @@ enum Text : uint32_t {
   kAchHelp,
   kAchLocked,
   kAchUnlocked,
+  // Local change (04/12/2026, issue 43): the game's Vibration row's ENHANCED and ORIGINAL
+  // (VibrationModesLua), in each language agreeing with the game's own word for the row
+  // (PGR4GameStrings.loc, 0x847F1451: VIBRACE, VIBRACIÓN, VIBRAZIONE and ВИБРАЦИЯ feminine,
+  // WIBRACJE plural).
+  kVibEnhanced,
+  kVibOriginal,
+  // Local change (05/12/2026, Tazz: « retirer le mode arcade de adaptive trigger dans les menus,
+  // changer simulation par activé et renommer adaptive trigger par DualSense Effects »): the row's
+  // name DUALSENSE EFFECTS in each language (DUALSENSE kept as the name; every glyph checked
+  // against the game's own texts of each language, work/loc_dump/check_dualsense_effects.py, all
+  // ok), its value OFF agreeing with it (effects: French's, Spanish's and Italian's masculine
+  // plural).
+  kDsEffectsRow,
+  kDsEffectsOff,
+  // Local change (06/12/2026 14:30, Tazz: « le menu dualsense effects proposera les presets plutôt
+  // que on / off », « sans off »): DualSense Gamepad Assist's presets by its own names in every
+  // language, as ORIGINAL, HIGH and ULTRA are (every glyph checked against the game's own texts of
+  // each language, work/loc_dump/check_ds_presets.py, all ok).
+  kDsPresetBalanced,
+  kDsPresetComfort,
+  kDsPresetStrong,
   kTextCount
 };
 // IDS_OVER_A_SYSTEM_LINK_HELP (PGR4UIStrings.loc), the Multiplayer menu's system link line:
@@ -277,7 +298,7 @@ const char16_t* const kTexts[kTextCount] = {
     nullptr,  nullptr,  nullptr,  nullptr,  nullptr,  nullptr,  nullptr, nullptr,
     nullptr,  u"X2",    u"X3",    u"X4",    u"X5",    u"X6",    u"MSAA",
     u"DLSS FRAME GENERATION", u"FSR FRAME GENERATION", nullptr, u"60%", u"70%", u"80%", u"90%",
-    u"100%", u"110%", u"120%", u"130%", u"140%", u"150%", u"V1.70 (TAZZ)",
+    u"100%", u"110%", u"120%", u"130%", u"140%", u"150%", u"V1.80 (TAZZ)",
 };
 
 // The others, in each of the game's languages (the loc folders' order), every glyph one the game's
@@ -297,7 +318,8 @@ constexpr Text kLocalized[] = {kTitle,     kUpscaler,     kUpscalerOff, kQuality
                                kRestartTitle, kRestartMessage,
                                kAspectRow, kVolumetricRow, kSplitRow, kSplitHorizontal,
                                kSplitVertical, kSplitNextRace, kDeleteHint, kDeletePhoto,
-                               kDeleteReplay, kAchEntry, kAchHelp, kAchLocked, kAchUnlocked};
+                               kDeleteReplay, kAchEntry, kAchHelp, kAchLocked, kAchUnlocked,
+                               kVibEnhanced, kVibOriginal};
 constexpr size_t kLocalizedCount = std::size(kLocalized);
 const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
     {  // cz
@@ -362,6 +384,8 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Seznam herních úspěchů a jak je získat",
         u"Zatím nezískáno",
         u"Získáno",
+        u"VYLEPŠENÁ",
+        u"PŮVODNÍ",
     },
     {  // de
         u"GRAFIK",
@@ -425,6 +449,8 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Alle Erfolge und wie man sie freischaltet",
         u"Noch nicht freigeschaltet",
         u"Freigeschaltet am",
+        u"VERBESSERT",
+        u"ORIGINAL",
     },
     {  // en
         u"GRAPHICS",
@@ -488,6 +514,8 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Every achievement and how to unlock it",
         u"Not unlocked yet",
         u"Unlocked on",
+        u"ENHANCED",
+        u"ORIGINAL",
     },
     {  // es
         u"GRÁFICOS",
@@ -551,6 +579,8 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Todos los logros y cómo conseguirlos",
         u"Aún no conseguido",
         u"Conseguido el",
+        u"MEJORADA",
+        u"ORIGINAL",
     },
     {  // fr
         u"GRAPHISMES",
@@ -614,6 +644,8 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"La liste des succès et comment les débloquer",
         u"Pas encore débloqué",
         u"Débloqué le",
+        u"AMÉLIORÉE",
+        u"ORIGINALE",
     },
     {  // hu
         u"GRAFIKA",
@@ -677,6 +709,8 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Az összes eredmény és a megszerzésük módja",
         u"Még nincs megszerezve",
         u"Megszerezve:",
+        u"JAVÍTOTT",
+        u"EREDETI",
     },
     {  // it
         u"GRAFICA",
@@ -740,6 +774,8 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Tutti gli obiettivi e come sbloccarli",
         u"Non ancora sbloccato",
         u"Sbloccato il",
+        u"MIGLIORATA",
+        u"ORIGINALE",
     },
     {  // ja
         u"グラフィック",
@@ -803,6 +839,8 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"すべての実績と獲得の条件",
         u"未獲得",
         u"獲得日:",
+        u"高品質",
+        u"オリジナル",
     },
     {  // ko
         u"그래픽",
@@ -866,6 +904,8 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"모든 도전 과제와 달성 방법",
         u"아직 달성하지 않음",
         u"달성일:",
+        u"향상됨",
+        u"오리지널",
     },
     {  // pl
         u"GRAFIKA",
@@ -929,6 +969,8 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Wszystkie osiągnięcia i sposób ich zdobycia",
         u"Jeszcze nie zdobyte",
         u"Zdobyto",
+        u"ULEPSZONE",
+        u"ORYGINALNE",
     },
     {  // ru
         u"ГРАФИКА",
@@ -992,6 +1034,8 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Все достижения и способы их получения",
         u"Ещё не получено",
         u"Получено",
+        u"УЛУЧШЕННАЯ",
+        u"ОРИГИНАЛЬНАЯ",
     },
     {  // sc
         u"图形",
@@ -1055,6 +1099,8 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"所有成就及其解锁方法",
         u"尚未解锁",
         u"解锁日期：",
+        u"增强",
+        u"原版",
     },
     {  // tc
         u"視訊",
@@ -1118,6 +1164,8 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"所有成就及其解鎖方法",
         u"尚未解鎖",
         u"解鎖日期：",
+        u"增強",
+        u"原版",
     },
 };
 
@@ -1306,6 +1354,22 @@ const char16_t* TextIn(Lang lang, Text t) {
     if (lang == kEs) return kSpanish[t - kOffFemPlural];
     if (lang == kIt) return kItalian[t - kOffFemPlural];
     return TextIn(lang, (t - kOffFemPlural) % 2 == 0 ? kOff : kOn);
+  }
+  if (t == kDsEffectsRow) {
+    static constexpr const char16_t* kName[kLangCount] = {
+        u"EFEKTY DUALSENSE",  u"DUALSENSE-EFFEKTE",  u"DUALSENSE EFFECTS", u"EFECTOS DUALSENSE",
+        u"EFFETS DUALSENSE",  u"DUALSENSE EFFEKTEK", u"EFFETTI DUALSENSE", u"DUALSENSE エフェクト",
+        u"DUALSENSE 효과",    u"EFEKTY DUALSENSE",   u"ЭФФЕКТЫ DUALSENSE", u"DUALSENSE 效果",
+        u"DUALSENSE 效果"};
+    return kName[lang];
+  }
+  if (t == kDsPresetBalanced) return u"BALANCED";
+  // 08/12/2026 17:35 (Tazz: « dur / équilbré / léger / off »): COMFORT shown as LIGHT.
+  if (t == kDsPresetComfort) return u"LIGHT";
+  if (t == kDsPresetStrong) return u"STRONG";
+  if (t == kDsEffectsOff) {
+    if (lang == kFr || lang == kEs || lang == kIt) return TextIn(lang, kOffMascPlural);
+    return TextIn(lang, kOff);
   }
   if (t == kGtaoRow) return u"GTAO";
   if (t == kVsyncRow) return u"VSYNC";
@@ -2040,7 +2104,7 @@ void ApplyPage(const Values& want, const Values& opened, bool restart = false) {
   if (want.sharp[2] != opened.sharp[2])
     REXCVAR_SET(pgr4_native_sharpen_fsr, want.sharp[2] * 0.05);
   r->QueueSettings([r, want, opened, changes, restart] {
-    bool recreate = false, rebuild = false, msaa = false;
+    bool recreate = false, rebuild = false, msaa = false, aniso = false;
     if (want.upscaler != opened.upscaler) {
       if (want.upscaler) {
         const bool dlss = want.upscaler == 1;
@@ -2095,7 +2159,7 @@ void ApplyPage(const Values& want, const Values& opened, bool restart = false) {
     }
     if (want.aniso != opened.aniso) {
       REXCVAR_SET(pgr4_native_anisotropy, kAniso[want.aniso]);
-      rebuild = true;
+      aniso = true;  // local change (08/12/2026): the samplers only (RequestAnisotropy)
     }
     // The render scale asked for a restart: saved, the game started again (no launcher: live).
     // The upscaler as chosen, or as it is now when the page left it (its switch above is
@@ -2111,6 +2175,7 @@ void ApplyPage(const Values& want, const Values& opened, bool restart = false) {
     if (recreate) r->RequestUpscalerRecreate();
     if (msaa) r->RequestMsaa();
     if (rebuild) r->RequestRebuild();
+    if (aniso) r->RequestAnisotropy();  // RebuildPipeline drops it when both
   });
 }
 
@@ -2313,6 +2378,372 @@ function Init()
   UIButtons.SetMenuItemActive = set_active
 end
 )lua");
+}
+
+// Local change (04/12/2026, issue 43, Tazz: « enhanced / original (à la place de oui) / non »,
+// the game's own row): Options\General.lua's VIBRATION row (GUI.vibration_select_ID, made by
+// SetupVariableSpinner then UIButtons.AddItem(row, 0, IDS_OFF, false) and (row, 1, IDS_ON, false),
+// its value opts.Vibration from Profile.GetOptionsVars, saved by SetOptionsVars) with ORIGINAL (2)
+// and ENHANCED (1) in place of ON: OFF, ORIGINAL, ENHANCED in the spinner's order, ORIGINAL
+// between the two others whichever way it turns. The script's chunk makes GUI anew, so the row's
+// id is this page's. The values' meaning: VibrationEnhanced (pgr4_hooks.cpp).
+std::string VibrationModesLua() {
+  return R"lua(
+local pgr4_vib_init = Init
+function Init()
+  local add = UIButtons.AddItem
+  UIButtons.AddItem = function(menu, item, text, ...)
+    if GUI.vibration_select_ID ~= nil and menu == GUI.vibration_select_ID and item == 1 then
+      add(menu, 2, )lua" +
+         Id(kVibOriginal) + R"lua(, ...)
+      return add(menu, 1, )lua" +
+         Id(kVibEnhanced) + R"lua(, ...)
+    end
+    return add(menu, item, text, ...)
+  end
+  pgr4_vib_init()
+  UIButtons.AddItem = add
+end
+)lua";
+}
+
+// Local change (04/12/2026, Tazz: « ajouter le choix vibration dans le menu options de la pause en
+// course », « ajouter en dessous de vibration dans les deux menu (course et principal) une option
+// sous vibration »): the race pause's OPTIONS get the VIBRATION row of OPTIONS > GENERAL (its same
+// values, saved with the page's A), and both pages the DualSense row under VIBRATION.
+REXCVAR_DECLARE(bool, pgr4_rumble_pad_dualsense);  // pgr4_hooks.cpp
+// Local change (05/12/2026, Tazz: « et comme on sait reconaitre les manette tu va le griser de la
+// même manière que sur originale quand la manette n'est pas une dual sense »): the DualSense row
+// shown OFF, faded and passed by UP and DOWN (AdaptiveRowLua, as VIBRATION not on ENHANCED does)
+// while no DualSense is connected (rex::input::DualSenseConnected: any pad of SDL's type PS5, the
+// Edge too; a DualShock 4 has no adaptive triggers), read as the page opens; the player's value
+// kept and saved as it is.
+// Local change (05/12/2026, Tazz: « renommer adaptive trigger par DualSense Effects »), then
+// (08/12/2026 17:09, Tazz: « on va créer 3 profils dualsenses effect a la place de ON, equilibré /
+// confort / dur [...] equilibré sera notre profil actuelle »; 17:35: « l'ordre de dualsenses effect
+// doit être dur / équilbré / léger / off », COMFORT named LIGHT): the row DUALSENSE EFFECTS
+// (kDsEffectsRow) offers STRONG, BALANCED, LIGHT (kDsPresetFirst + 2, + 0, + 1:
+// pgr4_rumble_ds_preset, which picks the triggers' resistance tops: pgr4_haptics.cpp) and OFF (0:
+// pgr4_rumble_pad_dualsense false, both adaptive triggers freed). BALANCED is the former ON.
+REXCVAR_DECLARE(int32_t, pgr4_rumble_ds_preset);  // pgr4_hooks.cpp
+// The presets' values in the row (apart from 0, OFF; 1 and 2 were the former ON and ARCADE).
+constexpr int kDsPresetFirst = 11;
+// The row's state as the page opens, for its log line: no DualSense connected.
+bool AdaptiveNoDualSense() { return !rex::input::DualSenseConnected(); }
+// The row's value and state as the page opens, for its log line (the VIBRATION row may fade it
+// too, in the page's Lua).
+std::string AdaptiveRowState() {
+  static const char* const kPresetNames[3] = {"balanced", "light", "strong"};
+  const int preset = std::clamp(int(REXCVAR_GET(pgr4_rumble_ds_preset)), 0, 2);
+  const char* value = REXCVAR_GET(pgr4_rumble_pad_dualsense) ? kPresetNames[preset] : "off";
+  return fmt::format("(the player's {}; a DualSense {}; {})", value,
+                     rex::input::DualSenseConnected() ? "connected" : "not connected",
+                     AdaptiveNoDualSense() ? "shown OFF, faded" : "shown as the player's");
+}
+// pgr4_hooks.cpp: DUALSENSE EFFECTS OFF (pgr4_rumble_pad_dualsense false), written to pgr4.toml
+// when it changes.
+void Pgr4SetDualSenseEffectsOff(const char* page);
+// pgr4_hooks.cpp: the DUALSENSE EFFECTS preset 0-2 set (pgr4_rumble_ds_preset, and
+// pgr4_rumble_pad_dualsense on), written to pgr4.toml when it changes.
+void Pgr4SetDualSensePreset(int preset, const char* page);
+// The DUALSENSE EFFECTS rows' save, through PhotoMode.EnumeratePhotos(selection, kind, page)
+// (its hook, sub_825DEF08): page 1 OPTIONS > GENERAL, 2 the race pause's OPTIONS.
+constexpr double kAdaptiveKind = 94.0;
+
+// The DUALSENSE EFFECTS row made with the game's own SetupVariableSpinner (Screens\GUIBank.lua:
+// it only fills GUIBank.variable_spinner and adds the button) at y, its other arguments the row
+// above's: STRONG, BALANCED, LIGHT and OFF, the value pgr4_rumble_pad_dualsense (off 0) and
+// pgr4_rumble_ds_preset (kDsPresetFirst + preset) give as the page opens.
+// Tazz (04/12/2026): « en original il faut bien sur que gachette adapative devienne une option non
+// accessible car forcement désactivé ». The triggers run with ENHANCED alone (pgr4_hooks.cpp,
+// pad_ds: pgr4_rumble_pad_dualsense and VibrationEnhanced), so with VIBRATION on another value
+// (read from its row as it is now: at the page's Init, after each message and each frame) the row
+// shows OFF, faded as the game fades what cannot be chosen (UIButtons.ChangeButtonColour(id,
+// "128 255 255 255"), back with "255 255 255 255": MedalPursuitEventEndOfEventMenu.lua's
+// fadedOutColour), and UP and DOWN go past it; the player's own value is kept, shown again with
+// ENHANCED and the one saved.
+std::string AdaptiveRowLua() {
+  const int preset = std::clamp(int(REXCVAR_GET(pgr4_rumble_ds_preset)), 0, 2);
+  return std::string("\nlocal pgr4_adaptive_no_dualsense = ") +
+         (AdaptiveNoDualSense() ? "true" : "false") +
+         R"lua(
+local function pgr4_adaptive_row(spinner, y, ...)
+  local id = spinner()lua" +
+         Id(kDsEffectsRow) + R"lua(, y, ...)
+  UIButtons.AddItem(id, )lua" + std::to_string(kDsPresetFirst + 2) + ", " + Id(kDsPresetStrong) + R"lua(, false)
+  UIButtons.AddItem(id, )lua" + std::to_string(kDsPresetFirst) + ", " + Id(kDsPresetBalanced) + R"lua(, false)
+  UIButtons.AddItem(id, )lua" + std::to_string(kDsPresetFirst + 1) + ", " + Id(kDsPresetComfort) + R"lua(, false)
+  UIButtons.AddItem(id, 0, )lua" + Id(kDsEffectsOff) +
+         R"lua(, false)
+  GUI.pgr4_adaptive_choice = )lua" +
+         (!REXCVAR_GET(pgr4_rumble_pad_dualsense) ? std::string("0")
+                                                  : std::to_string(kDsPresetFirst + preset)) +
+         R"lua(
+  GUI.pgr4_adaptive_open = true
+  UIButtons.SetSelection(id, GUI.pgr4_adaptive_choice)
+  return id
+end
+local function pgr4_adaptive_allowed(v)
+  if pgr4_adaptive_no_dualsense then return false end
+  if type(v) ~= "number" then return true end
+  return v == 1
+end
+local function pgr4_adaptive_refresh(v)
+  local id = GUI.pgr4_adaptive_ID
+  if id == nil then return end
+  local open = pgr4_adaptive_allowed(v)
+  if open == GUI.pgr4_adaptive_open then return end
+  GUI.pgr4_adaptive_open = open
+  if open then
+    UIButtons.SetSelection(id, GUI.pgr4_adaptive_choice)
+    UIButtons.ChangeButtonColour(id, "255 255 255 255")
+  else
+    GUI.pgr4_adaptive_choice = UIButtons.GetSelection(id)
+    UIButtons.SetSelection(id, 0)
+    UIButtons.ChangeButtonColour(id, "128 255 255 255")
+  end
+end
+local function pgr4_adaptive_saved()
+  if GUI.pgr4_adaptive_open then return UIButtons.GetSelection(GUI.pgr4_adaptive_ID) end
+  return GUI.pgr4_adaptive_choice
+end
+)lua";
+}
+
+// Options\General.lua (Screens_Options_General: rows 0 to 6 at y + options_cr each, VIBRATION
+// the last, made by SetupVariableSpinner(IDS_VIBRATION, y, 320, x, 1); GUI.maxOption 6, UP and
+// DOWN wrapping around it; ActivateOptions deselecting the seven by name and selecting
+// GUI.optionChosen 0 to 6; BUTTON_NEXT saving when GUI.finished is not set): the DUALSENSE
+// EFFECTS row 7 made just after VIBRATION's, one options_cr under it, GUI.maxOption 7,
+// ActivateOptions selecting it at 7, BUTTON_NEXT handing its value over before the game's save.
+// Not open (AdaptiveRowLua): DOWN from VIBRATION wraps to row 0, UP from row 0 stops on VIBRATION.
+// Tazz (04/12/2026): « tu as oublié de mettre le scroll comme on l'a mis sur display »: the eight
+// rows scrolled as our DISPLAY page scrolls (PageScript's PN_Place, the same frame,
+// GetDefaultFrame(113.33, safe_top, 453.33, safe_bottom - 30), taken from the page's
+// SetupFrameTitle(frame, ...)): each row's place noted after Init (UIButtons.GetPosition), the
+// rows the frame holds from the first row's place down to its bottom, and at each ActivateOptions
+// those shown one under the other from the first row's place, with a row more past the chosen one,
+// the others out of the frame (y -4000). All of them held: placed as the game placed them.
+std::string AdaptiveGeneralLua() {
+  return AdaptiveRowLua() + R"lua(
+local function pgr4_adaptive_vibration()
+  if GUI.vibration_select_ID == nil then return nil end
+  return UIButtons.GetSelection(GUI.vibration_select_ID)
+end
+local pgr4_general_rows = {"speedo_select_ID", "garage_stick_select_ID",
+  "names_above_cars_select_ID", "gears_select_ID", "garage_y_select_ID", "language_select_ID",
+  "vibration_select_ID", "pgr4_adaptive_ID"}
+local function pgr4_general_scroll_setup()
+  GUI.pgr4_pos = nil
+  local pos = {}
+  for i = 1, #pgr4_general_rows do
+    local id = GUI[pgr4_general_rows[i]]
+    if id == nil then return end
+    local px, py, pz = UIButtons.GetPosition(id)
+    pos[i] = {px, py, pz}
+  end
+  local dy = pos[2][2] - pos[1][2]
+  local f = GUI.pgr4_frame
+  if dy <= 0 or f == nil or f.y == nil or f.height == nil then return end
+  GUI.pgr4_row_dy = dy
+  GUI.pgr4_capacity = math.max(4, math.floor((f.y + f.height - pos[1][2]) / dy))
+  GUI.pgr4_scroll = 0
+  GUI.pgr4_pos = pos
+end
+local function pgr4_general_place()
+  local pos = GUI.pgr4_pos
+  if pos == nil then return end
+  local n = #pgr4_general_rows
+  local capacity = GUI.pgr4_capacity
+  if capacity >= n then return end
+  local margin = 0
+  if capacity >= 3 then margin = 1 end
+  local chosen = GUI.optionChosen
+  if chosen - margin < GUI.pgr4_scroll then GUI.pgr4_scroll = chosen - margin end
+  if chosen + margin >= GUI.pgr4_scroll + capacity then GUI.pgr4_scroll = chosen + margin - capacity + 1 end
+  if GUI.pgr4_scroll < 0 then GUI.pgr4_scroll = 0 end
+  if GUI.pgr4_scroll > n - capacity then GUI.pgr4_scroll = n - capacity end
+  for i = 1, n do
+    local p = pos[i]
+    local s = i - 1 - GUI.pgr4_scroll
+    if s >= 0 and s < capacity then
+      UIButtons.ChangePosition(GUI[pgr4_general_rows[i]], p[1], pos[1][2] + s * GUI.pgr4_row_dy, p[3])
+    else
+      UIButtons.ChangePosition(GUI[pgr4_general_rows[i]], p[1], -4000, p[3])
+    end
+  end
+end
+local pgr4_adaptive_init = Init
+function Init()
+  local spinner, title = SetupVariableSpinner, SetupFrameTitle
+  SetupFrameTitle = function(frame, ...)
+    GUI.pgr4_frame = frame
+    return title(frame, ...)
+  end
+  SetupVariableSpinner = function(text, y, ...)
+    local id = spinner(text, y, ...)
+    if text == UIText.IDS_VIBRATION and GUI.pgr4_adaptive_ID == nil then
+      GUI.pgr4_adaptive_ID = pgr4_adaptive_row(spinner, y + UIGlobals.options_cr, ...)
+    end
+    return id
+  end
+  pgr4_adaptive_init()
+  SetupVariableSpinner, SetupFrameTitle = spinner, title
+  if GUI.pgr4_adaptive_ID ~= nil then
+    GUI.pgr4_adaptive_index = GUI.maxOption + 1
+    GUI.maxOption = GUI.pgr4_adaptive_index
+    pgr4_adaptive_refresh(pgr4_adaptive_vibration())
+    pgr4_general_scroll_setup()
+    ActivateOptions()
+  end
+end
+local pgr4_adaptive_activate = ActivateOptions
+function ActivateOptions()
+  pgr4_adaptive_activate()
+  if GUI.pgr4_adaptive_ID ~= nil then
+    UIButtons.SetSelected(GUI.pgr4_adaptive_ID, GUI.optionChosen == GUI.pgr4_adaptive_index)
+    pgr4_general_place()
+  end
+end
+local pgr4_adaptive_message = MessageUpdate
+function MessageUpdate(msg, ...)
+  if msg == "BUTTON_NEXT" and GUI.finished ~= true and GUI.pgr4_adaptive_ID ~= nil then
+    PhotoMode.EnumeratePhotos(pgr4_adaptive_saved(), )lua" +
+         std::to_string(int(kAdaptiveKind)) + R"lua(, 1)
+  end
+  local r = pgr4_adaptive_message(msg, ...)
+  if GUI.pgr4_adaptive_ID ~= nil then
+    pgr4_adaptive_refresh(pgr4_adaptive_vibration())
+    if not GUI.pgr4_adaptive_open and GUI.optionChosen == GUI.pgr4_adaptive_index then
+      if msg == "BUTTON_DOWN" then
+        GUI.optionChosen = 0
+      else
+        GUI.optionChosen = GUI.pgr4_adaptive_index - 1
+      end
+      ActivateOptions()
+    end
+  end
+  return r
+end
+local pgr4_adaptive_frame = FrameUpdate
+function FrameUpdate(...)
+  local r = pgr4_adaptive_frame(...)
+  if GUI.pgr4_adaptive_ID ~= nil then pgr4_adaptive_refresh(pgr4_adaptive_vibration()) end
+  return r
+end
+)lua";
+}
+
+// Ingame\IngameOptions.lua, the race pause's OPTIONS (Screens_InGame_IngameOptions: its rows,
+// each there or not by race, made by SetupVariableSpinner(text, y, 320, x) at y + options_cr
+// each inside GUI.effects_scroll_group, put in GUI.options_ID[GUI.maxOption] (from 1) with
+// GUI.maxOption + 1; then SetupGroupEnd twice, the first ending the scrolling group, and
+// GUI.lower_clip from the last y; the scroll bar's thumb from the rows' count,
+// SetupFrameScrollBar(frame, true, (h / (options_cr n)) h, ...) with h = frame.height -
+// frame_mainbox_offset_y - 28; A saving a table of its own rows through
+// Profile.SetOptionsVars, which writes only the fields given (sub_825E2388, read in full),
+// B leaving; UP and DOWN stopping at the first and last rows; the values from
+// currentHUDOptions, Profile.GetOptionsVars(-1)). Here, at the first SetupGroupEnd after its
+// rows (GUIBank's helpers never call it), VIBRATION (as OPTIONS > GENERAL's: OFF, ORIGINAL,
+// ENHANCED) and DUALSENSE EFFECTS one options_cr
+// under the last row, each in GUI.options_ID; lower_clip and the thumb for them; A saving
+// Vibration as OPTIONS > GENERAL does (Profile.SetOptionsVars, then
+// Profile.ChangeControllerRumble: sub_825E4020, which only copies the main profile's byte to its
+// pad, sub_8230FE08) and handing DUALSENSE EFFECTS' value over, after the game's own save.
+// DUALSENSE EFFECTS not open (AdaptiveRowLua), the last row: DOWN stops on the one above it.
+std::string PauseOptionsLua() {
+  const std::string vib_items = "        UIButtons.AddItem(id, 2, " + Id(kVibOriginal) +
+                                ", false)\n        UIButtons.AddItem(id, 1, " + Id(kVibEnhanced) +
+                                ", false)\n";
+  return AdaptiveRowLua() + R"lua(
+local function pgr4_pause_profile_vibration()
+  local v = currentHUDOptions ~= nil and currentHUDOptions.Vibration or 1
+  if type(v) ~= "number" then v = 1 end
+  return v
+end
+local function pgr4_pause_vibration_now()
+  if GUI.pgr4_vibration_ID ~= nil then return UIButtons.GetSelection(GUI.pgr4_vibration_ID) end
+  return pgr4_pause_profile_vibration()
+end
+local pgr4_pause_init = Init
+function Init()
+  local spinner, group_end, scroll = SetupVariableSpinner, SetupGroupEnd, SetupFrameScrollBar
+  local extra = 2
+  local last_y, last_a, last_b, last_c, added = nil, nil, nil, nil, false
+  SetupFrameScrollBar = function(frame, flag, size, ...)
+    if type(size) == "number" and size > 0 and type(frame) == "table" and frame.height ~= nil then
+      local h = (frame.height - UIGlobals.frame_mainbox_offset_y) - 28
+      local n = (h * h) / (UIGlobals.options_cr * size)
+      size = size * n / (n + extra)
+    end
+    return scroll(frame, flag, size, ...)
+  end
+  SetupVariableSpinner = function(text, y, a, b, c)
+    last_y, last_a, last_b, last_c = y, a, b, c
+    return spinner(text, y, a, b, c)
+  end
+  SetupGroupEnd = function(...)
+    if last_y ~= nil and not added then
+      added = true
+      local y = last_y
+      do
+        y = y + UIGlobals.options_cr
+        local id = spinner(UIText.IDS_VIBRATION, y, last_a, last_b, last_c)
+        UIButtons.AddItem(id, 0, UIText.IDS_OFF, false)
+)lua" + vib_items + R"lua(        UIButtons.SetSelection(id, pgr4_pause_profile_vibration())
+        GUI.options_ID[GUI.maxOption] = id
+        GUI.maxOption = GUI.maxOption + 1
+        GUI.pgr4_vibration_ID = id
+      end
+      do
+        y = y + UIGlobals.options_cr
+        local id = pgr4_adaptive_row(spinner, y, last_a, last_b, last_c)
+        GUI.pgr4_adaptive_index = GUI.maxOption
+        GUI.options_ID[GUI.maxOption] = id
+        GUI.maxOption = GUI.maxOption + 1
+        GUI.pgr4_adaptive_ID = id
+      end
+    end
+    return group_end(...)
+  end
+  pgr4_pause_init()
+  SetupVariableSpinner, SetupGroupEnd, SetupFrameScrollBar = spinner, group_end, scroll
+  if added and GUI.lower_clip ~= nil then
+    GUI.lower_clip = GUI.lower_clip + extra * UIGlobals.options_cr
+  end
+  pgr4_adaptive_refresh(pgr4_pause_vibration_now())
+end
+local pgr4_pause_message = MessageUpdate
+function MessageUpdate(msg, ...)
+  local saving = msg == "BUTTON_A" and GUI.finished ~= true
+  local r = pgr4_pause_message(msg, ...)
+  if saving then
+    if GUI.pgr4_vibration_ID ~= nil then
+      Profile.SetOptionsVars({Vibration = UIButtons.GetSelection(GUI.pgr4_vibration_ID)})
+      Profile.ChangeControllerRumble()
+    end
+    if GUI.pgr4_adaptive_ID ~= nil then
+      PhotoMode.EnumeratePhotos(pgr4_adaptive_saved(), )lua" +
+         std::to_string(int(kAdaptiveKind)) + R"lua(, 2)
+    end
+  end
+  if GUI.pgr4_adaptive_ID ~= nil then
+    pgr4_adaptive_refresh(pgr4_pause_vibration_now())
+    if not GUI.pgr4_adaptive_open and GUI.optionChosen == GUI.pgr4_adaptive_index and
+       GUI.pgr4_adaptive_index > 1 then
+      GUI.optionChosen = GUI.pgr4_adaptive_index - 1
+      ActivateOptions()
+    end
+  end
+  return r
+end
+local pgr4_pause_frame = FrameUpdate
+function FrameUpdate(...)
+  local r = pgr4_pause_frame(...)
+  if GUI.pgr4_adaptive_ID ~= nil then pgr4_adaptive_refresh(pgr4_pause_vibration_now()) end
+  return r
+end
+)lua";
 }
 
 // The career's home (CareerMode\CareerHome.lua) with --pgr4_unlock_all: its Init adds the test
@@ -3790,6 +4221,29 @@ REX_HOOK_RAW(sub_82883CC0) {
       return;
     }
   }
+  // Local change (04/12/2026, issue 43): the game's VIBRATION row (VibrationModesLua) and, under
+  // it, DUALSENSE EFFECTS (AdaptiveGeneralLua).
+  if (EndsWithNoCase(name, "Options\\General.lua")) {
+    if (std::string script =
+            WrapGameScript(ctx, base, name, VibrationModesLua() + AdaptiveGeneralLua());
+        !script.empty()) {
+      REXLOG_INFO("PGR4 menu: {}: its VIBRATION row OFF, ORIGINAL and ENHANCED, DUALSENSE "
+                  "EFFECTS under it {}",
+                  name, AdaptiveRowState());
+      g_script = std::move(script);
+      return;
+    }
+  }
+  // Local change (04/12/2026): the race pause's OPTIONS with VIBRATION and DUALSENSE EFFECTS
+  // (PauseOptionsLua); our DISPLAY and GRAPHICS pages served above.
+  if (EndsWithNoCase(name, "Ingame\\IngameOptions.lua")) {
+    if (std::string script = WrapGameScript(ctx, base, name, PauseOptionsLua()); !script.empty()) {
+      REXLOG_INFO("PGR4 menu: {}: VIBRATION and DUALSENSE EFFECTS {} added under its rows", name,
+                  AdaptiveRowState());
+      g_script = std::move(script);
+      return;
+    }
+  }
   if (EndsWithNoCase(name, "CareerMode\\CareerHome.lua") && REXCVAR_GET(pgr4_unlock_all)) {
     if (std::string script = CareerHomeTestTrack(ctx, base, name); !script.empty()) {
       REXLOG_INFO("PGR4 menu: the test track in the career's home");
@@ -4241,6 +4695,26 @@ REX_HOOK_RAW(sub_825DEF08) {
       ctx.r3.u64 = 0;
       return;
     }
+  }
+  // Local change (04/12/2026): the DUALSENSE EFFECTS rows' save (AdaptiveGeneralLua,
+  // PauseOptionsLua): the selection (0 OFF, kDsPresetFirst + 0-2 a preset) and the page; nothing
+  // enumerated, no results.
+  if (LuaNumber(ctx, base, ctx.r3.u32, 2) == kAdaptiveKind) {
+    const double selection = LuaNumber(ctx, base, ctx.r3.u32, 1);
+    const double page = LuaNumber(ctx, base, ctx.r3.u32, 3);
+    const char* from = page == 2.0 ? "the race pause's OPTIONS" : "OPTIONS > GENERAL";
+    const double top = double(kDsPresetFirst + 2);
+    if (std::isnan(selection) || selection < 0.0 || selection > top ||
+        (selection != 0.0 && selection < double(kDsPresetFirst)))
+      REXLOG_WARN("PGR4 menu: DUALSENSE EFFECTS saved from {} without a selection 0 or {}-{} ({}): "
+                  "left as it is",
+                  from, kDsPresetFirst, top, selection);
+    else if (selection == 0.0)
+      Pgr4SetDualSenseEffectsOff(from);
+    else
+      Pgr4SetDualSensePreset(int(selection) - kDsPresetFirst, from);
+    ctx.r3.u64 = 0;
+    return;
   }
   if (REXCVAR_GET(pgr4_menu_delete_content)) {
     const uint32_t L = ctx.r3.u32;

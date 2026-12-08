@@ -194,6 +194,9 @@ class NativeRenderer {
     upscaler_recreate_requested_.store(true, std::memory_order_relaxed);
   }
   void RequestRebuild() { rebuild_requested_.store(true, std::memory_order_relaxed); }
+  // Local change (08/12/2026): --pgr4_native_anisotropy changed. With --pgr4_native_aniso_live
+  // the samplers only, between frames (ApplyAnisotropy); off: the whole pipeline (RequestRebuild).
+  void RequestAnisotropy();
   void RequestMsaa() { msaa_requested_.store(true, std::memory_order_relaxed); }
   // FidelityFX's frame generation follows --pgr4_native_frame_generation from the next frame;
   // possible with the frame pacer only.
@@ -298,6 +301,7 @@ class NativeRenderer {
   bool CreatePipeline();
   bool RebuildPipeline();
   void ApplyMsaa();
+  void ApplyAnisotropy();
   void ApplyFsrFrameGeneration();
   // Local change (pgr4 project): the frame's begin held back to the frame rate limit
   // (pgr4_native_present_interval: the present's sync interval, or with frame generation a pace),
@@ -314,6 +318,7 @@ class NativeRenderer {
   bool overlay_bound_ = false;
   std::atomic<bool> upscaler_recreate_requested_{false};
   std::atomic<bool> rebuild_requested_{false}, msaa_requested_{false}, fsr_fg_requested_{false};
+  std::atomic<bool> aniso_requested_{false};  // RequestAnisotropy's
   bool paced_ = false;  // Initialize's: frames paced on the display
   std::atomic<bool> last_frame_scene_{false};  // LimitFrameRate
   // SplitScreenUpscaler's (render thread).

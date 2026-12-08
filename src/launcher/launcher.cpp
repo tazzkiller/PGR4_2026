@@ -25,23 +25,44 @@
 #include <shlobj.h>
 #include <shobjidl.h>
 #include <wincodec.h>
+#include <winhttp.h>
+#include <bcrypt.h>
 #include <wrl/client.h>
 #include <xinput.h>
 
 #include <algorithm>
+#include <atomic>
+#include <cctype>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <cwctype>
+#include <memory>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iterator>
+#include <mutex>
 #include <string>
+#include <thread>
 #include <unordered_set>
 #include <vector>
 
 #include <SDL3/SDL.h>
+
+// Local change (05/12/2026): stb_image's zlib decoder inflates the release's zip (the update's);
+// static, its image loaders left out.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wunused-function"
+#define STB_IMAGE_STATIC
+#define STB_IMAGE_IMPLEMENTATION
+#define STBI_ONLY_PNG
+#define STBI_NO_STDIO
+#define STBI_NO_LINEAR
+#define STBI_NO_HDR
+#include <stb_image.h>
+#pragma clang diagnostic pop
 
 using Microsoft::WRL::ComPtr;
 namespace fs = std::filesystem;
@@ -119,6 +140,21 @@ enum Str {
   kMultithreadHelp,
   kOneOn,
   kOneOff,
+  // Local change (05/12/2026): a newer release (its row, its help, the help without its install),
+  // its download and install screens, the failure, the game running, the download's cancel.
+  kNewVersion,
+  kNewVersionHelp,
+  kNewVersionPageHelp,
+  kDownloading,
+  kInstalling,
+  kUpdateFailed,
+  kCloseGame,
+  kCancel,
+  // Local change (05/12/2026, Tazz: « voir le changelog et valider pour mettre à jour »): the
+  // release's changelog screen: its title, its A (the update) and its B (back to the menu).
+  kWhatsNew,
+  kInstallUpdate,
+  kReturn,
   kStrCount
 };
 
@@ -187,6 +223,17 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"The game's draws prepared on two processor threads: more frames per second when the processor holds the game back. Turn it off if you lose performance or the game crashes.",
         L"ON",
         L"OFF",
+        L"NEW VERSION",
+        L"A new version of PGR4 is out: A shows what is new in it, to confirm before it is downloaded and installed. Your settings, the HD pack, the DLC and the shaders already prepared are kept.",
+        L"A new version of PGR4 is out: A shows what is new in it, then opens its download page.",
+        L"Downloading the update",
+        L"Installing the update",
+        L"The update could not be installed and nothing was changed: its page opens so you can download it yourself.",
+        L"Close the game before updating.",
+        L"CANCEL",
+        L"UPDATE",
+        L"UPDATE",
+        L"BACK",
     },
     {  // fr
         L"JOUER",
@@ -252,6 +299,17 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Les dessins du jeu préparés sur deux fils du processeur : plus d'images par seconde quand le processeur limite le jeu. Désactivez-le en cas de perte de performances ou de plantage.",
         L"ACTIVÉ",
         L"DÉSACTIVÉ",
+        L"NOUVELLE VERSION",
+        L"Une nouvelle version de PGR4 est sortie : A montre ses nouveautés, à valider avant de la télécharger et de l'installer. Vos réglages, le pack HD, les DLC et les shaders déjà préparés sont gardés.",
+        L"Une nouvelle version de PGR4 est sortie : A montre ses nouveautés, puis ouvre sa page de téléchargement.",
+        L"Téléchargement de la mise à jour",
+        L"Installation de la mise à jour",
+        L"La mise à jour n'a pas pu s'installer et rien n'a été changé : sa page s'ouvre pour la télécharger vous-même.",
+        L"Fermez le jeu avant la mise à jour.",
+        L"ANNULER",
+        L"UPDATE",
+        L"METTRE À JOUR",
+        L"RETOUR",
     },
     {  // de
         L"SPIELEN",
@@ -317,6 +375,17 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Die Zeichenbefehle des Spiels werden auf zwei Prozessor-Threads vorbereitet: mehr Bilder pro Sekunde, wenn der Prozessor das Spiel ausbremst. Schalte es aus, wenn du Leistung verlierst oder das Spiel abstürzt.",
         L"EIN",
         L"AUS",
+        L"NEUE VERSION",
+        L"Eine neue Version von PGR4 ist erschienen: A zeigt ihre Neuerungen, die du bestätigst, bevor sie heruntergeladen und installiert wird. Deine Einstellungen, das HD-Paket, die DLC und die bereits vorbereiteten Shader bleiben erhalten.",
+        L"Eine neue Version von PGR4 ist erschienen: A zeigt ihre Neuerungen und öffnet dann ihre Download-Seite.",
+        L"Update wird heruntergeladen",
+        L"Update wird installiert",
+        L"Das Update konnte nicht installiert werden, es wurde nichts verändert: Seine Seite öffnet sich, damit du es selbst herunterladen kannst.",
+        L"Schließe das Spiel vor dem Update.",
+        L"ABBRECHEN",
+        L"UPDATE",
+        L"AKTUALISIEREN",
+        L"ZURÜCK",
     },
     {  // es
         L"JUGAR",
@@ -382,6 +451,17 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Los dibujos del juego se preparan en dos hilos del procesador: más imágenes por segundo cuando el procesador limita el juego. Desactívalo si pierdes rendimiento o si el juego se cierra inesperadamente.",
         L"ACTIVADO",
         L"DESACTIVADO",
+        L"NUEVA VERSIÓN",
+        L"Hay una nueva versión de PGR4: A muestra sus novedades, que confirmas antes de descargarla e instalarla. Se conservan tus ajustes, el pack HD, los DLC y los shaders ya preparados.",
+        L"Hay una nueva versión de PGR4: A muestra sus novedades y luego abre su página de descarga.",
+        L"Descargando la actualización",
+        L"Instalando la actualización",
+        L"No se pudo instalar la actualización y no se ha cambiado nada: se abre su página para que la descargues tú mismo.",
+        L"Cierra el juego antes de actualizar.",
+        L"CANCELAR",
+        L"UPDATE",
+        L"ACTUALIZAR",
+        L"VOLVER",
     },
     {  // it
         L"GIOCA",
@@ -447,6 +527,17 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"I disegni del gioco vengono preparati su due thread del processore: più fotogrammi al secondo quando il processore limita il gioco. Disattivalo se perdi prestazioni o se il gioco si arresta in modo anomalo.",
         L"ATTIVATO",
         L"DISATTIVATO",
+        L"NUOVA VERSIONE",
+        L"È uscita una nuova versione di PGR4: A mostra le sue novità, da confermare prima di scaricarla e installarla. Le tue impostazioni, il pacchetto HD, i DLC e gli shader già preparati vengono conservati.",
+        L"È uscita una nuova versione di PGR4: A mostra le sue novità, poi apre la sua pagina di download.",
+        L"Download dell'aggiornamento",
+        L"Installazione dell'aggiornamento",
+        L"Impossibile installare l'aggiornamento, non è stato modificato nulla: si apre la sua pagina per scaricarlo manualmente.",
+        L"Chiudi il gioco prima dell'aggiornamento.",
+        L"ANNULLA",
+        L"UPDATE",
+        L"AGGIORNA",
+        L"INDIETRO",
     },
     {  // cz
         L"HRÁT",
@@ -512,6 +603,17 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Vykreslovací příkazy hry se připravují ve dvou vláknech procesoru: více snímků za sekundu, když hru brzdí procesor. Vypněte ho, pokud ztrácíte výkon nebo pokud hra padá.",
         L"ZAPNUTO",
         L"VYPNUTO",
+        L"NOVÁ VERZE",
+        L"Vyšla nová verze PGR4: A ukáže její novinky, které potvrdíte před stažením a instalací. Vaše nastavení, HD balíček, DLC a již připravené shadery zůstanou zachovány.",
+        L"Vyšla nová verze PGR4: A ukáže její novinky a pak otevře její stránku ke stažení.",
+        L"Stahování aktualizace",
+        L"Instalace aktualizace",
+        L"Aktualizaci se nepodařilo nainstalovat a nic nebylo změněno: otevře se její stránka, abyste si ji stáhli sami.",
+        L"Před aktualizací ukončete hru.",
+        L"ZRUŠIT",
+        L"UPDATE",
+        L"AKTUALIZOVAT",
+        L"ZPĚT",
     },
     {  // hu
         L"JÁTÉK",
@@ -577,6 +679,17 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"A játék rajzolási parancsai két processzorszálon készülnek: több képkocka másodpercenként, amikor a processzor fogja vissza a játékot. Kapcsold ki, ha teljesítményt veszítesz, vagy ha a játék összeomlik.",
         L"BE",
         L"KI",
+        L"ÚJ VERZIÓ",
+        L"Megjelent a PGR4 új verziója: az A megmutatja az újdonságait, és jóváhagyás után letölti és telepíti. Beállításaid, a HD-csomag, a DLC-k és a már előkészített árnyalók megmaradnak.",
+        L"Megjelent a PGR4 új verziója: az A megmutatja az újdonságait, majd megnyitja a letöltési oldalát.",
+        L"A frissítés letöltése",
+        L"A frissítés telepítése",
+        L"A frissítést nem sikerült telepíteni, és semmi sem változott: megnyílik az oldala, hogy magad töltsd le.",
+        L"A frissítés előtt zárd be a játékot.",
+        L"MÉGSE",
+        L"UPDATE",
+        L"FRISSÍTÉS",
+        L"VISSZA",
     },
     {  // pl
         L"GRAJ",
@@ -642,6 +755,17 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Polecenia rysowania gry są przygotowywane w dwóch wątkach procesora: więcej klatek na sekundę, gdy procesor ogranicza grę. Wyłącz je, jeśli tracisz wydajność lub gra się zawiesza.",
         L"WŁĄCZONE",
         L"WYŁĄCZONE",
+        L"NOWA WERSJA",
+        L"Wyszła nowa wersja PGR4: A pokazuje jej nowości, które zatwierdzasz przed pobraniem i instalacją. Twoje ustawienia, pakiet HD, DLC i już przygotowane shadery zostaną zachowane.",
+        L"Wyszła nowa wersja PGR4: A pokazuje jej nowości, a potem otwiera jej stronę pobierania.",
+        L"Pobieranie aktualizacji",
+        L"Instalowanie aktualizacji",
+        L"Nie udało się zainstalować aktualizacji i nic nie zostało zmienione: otwiera się jej strona, aby pobrać ją samodzielnie.",
+        L"Zamknij grę przed aktualizacją.",
+        L"ANULUJ",
+        L"UPDATE",
+        L"AKTUALIZUJ",
+        L"WSTECZ",
     },
     {  // ru
         L"ИГРАТЬ",
@@ -707,6 +831,17 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Команды отрисовки игры готовятся в двух потоках процессора: больше кадров в секунду, когда игру ограничивает процессор. Отключите его, если теряется производительность или игра вылетает.",
         L"ВКЛ.",
         L"ВЫКЛ.",
+        L"НОВАЯ ВЕРСИЯ",
+        L"Вышла новая версия PGR4: A показывает её нововведения; после подтверждения она скачивается и устанавливается. Ваши настройки, HD-пакет, DLC и уже подготовленные шейдеры сохраняются.",
+        L"Вышла новая версия PGR4: A показывает её нововведения, затем открывает страницу загрузки.",
+        L"Загрузка обновления",
+        L"Установка обновления",
+        L"Не удалось установить обновление, ничего не изменено: открывается его страница, чтобы вы скачали его сами.",
+        L"Закройте игру перед обновлением.",
+        L"ОТМЕНА",
+        L"UPDATE",
+        L"ОБНОВИТЬ",
+        L"НАЗАД",
     },
     {  // ja
         L"プレイ",
@@ -772,6 +907,17 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"ゲームの描画処理をプロセッサーの2つのスレッドで準備します。プロセッサーが限界のときにフレームレートが上がります。パフォーマンスが下がったり、ゲームがクラッシュしたりする場合はオフにしてください。",
         L"オン",
         L"オフ",
+        L"新しいバージョン",
+        L"PGR4 の新しいバージョンが出ました。A で新機能を表示し、確認するとダウンロードしてインストールします。設定、HD パック、DLC、準備済みのシェーダーはそのまま残ります。",
+        L"PGR4 の新しいバージョンが出ました。A で新機能を表示し、そのあとダウンロードページを開きます。",
+        L"アップデートをダウンロード中",
+        L"アップデートをインストール中",
+        L"アップデートをインストールできませんでした。何も変更されていません。自分でダウンロードできるよう、そのページを開きます。",
+        L"アップデートの前にゲームを終了してください。",
+        L"キャンセル",
+        L"UPDATE",
+        L"アップデート",
+        L"戻る",
     },
     {  // ko
         L"플레이",
@@ -837,6 +983,17 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"게임의 그리기 작업을 프로세서의 두 스레드에서 준비합니다. 프로세서가 게임을 제한할 때 초당 프레임이 늘어납니다. 성능이 떨어지거나 게임이 충돌하면 끄세요.",
         L"켜기",
         L"끄기",
+        L"새 버전",
+        L"PGR4의 새 버전이 나왔습니다. A 버튼으로 새로운 내용을 보고, 확인하면 다운로드하여 설치합니다. 설정, HD 팩, DLC, 이미 준비된 셰이더는 그대로 유지됩니다.",
+        L"PGR4의 새 버전이 나왔습니다. A 버튼으로 새로운 내용을 보고, 이어서 다운로드 페이지를 엽니다.",
+        L"업데이트 다운로드 중",
+        L"업데이트 설치 중",
+        L"업데이트를 설치하지 못했으며 아무것도 바뀌지 않았습니다. 직접 다운로드할 수 있도록 해당 페이지를 엽니다.",
+        L"업데이트하기 전에 게임을 종료하세요.",
+        L"취소",
+        L"UPDATE",
+        L"업데이트",
+        L"뒤로",
     },
     {  // tc
         L"開始遊戲",
@@ -902,6 +1059,17 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"在處理器的兩個執行緒上準備遊戲的繪製指令：處理器限制遊戲時可提高每秒影格數。若效能下降或遊戲當機，請關閉此選項。",
         L"開啟",
         L"關閉",
+        L"新版本",
+        L"PGR4 推出了新版本。按 A 查看更新內容，確認後即下載並安裝；你的設定、HD 包、DLC 與已準備好的著色器都會保留。",
+        L"PGR4 推出了新版本。按 A 查看更新內容，然後開啟其下載頁面。",
+        L"正在下載更新",
+        L"正在安裝更新",
+        L"無法安裝更新，未做任何變更：將開啟其頁面，讓你自行下載。",
+        L"更新前請先關閉遊戲。",
+        L"取消",
+        L"UPDATE",
+        L"更新",
+        L"返回",
     },
     {  // sc
         L"开始游戏",
@@ -967,6 +1135,17 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"在处理器的两个线程上准备游戏的绘制指令：处理器限制游戏时可提高帧率。若性能下降或游戏崩溃，请关闭此选项。",
         L"开启",
         L"关闭",
+        L"新版本",
+        L"PGR4 推出了新版本。按 A 查看更新内容，确认后即下载并安装；你的设置、HD 包、DLC 和已准备好的着色器都会保留。",
+        L"PGR4 推出了新版本。按 A 查看更新内容，然后打开其下载页面。",
+        L"正在下载更新",
+        L"正在安装更新",
+        L"无法安装更新，未做任何更改：将打开其页面，让你自行下载。",
+        L"更新前请先关闭游戏。",
+        L"取消",
+        L"UPDATE",
+        L"更新",
+        L"返回",
     },
 };
 
@@ -1003,7 +1182,8 @@ bool g_force_playstation = false;
 // A text; with a PlayStation controller, the button letters of those that name some (a capital A,
 // B, X or Y on its own, not first) as its symbols.
 const wchar_t* T(Str s) {
-  if (!g_playstation || (s != kPlayHelp && s != kNotSet && s != kNameHelp && s != kNameEditHelp))
+  if (!g_playstation || (s != kPlayHelp && s != kNotSet && s != kNameHelp && s != kNameEditHelp &&
+                         s != kNewVersionHelp && s != kNewVersionPageHelp))
     return g_texts[s];
   static std::wstring texts[kStrCount];
   static const wchar_t* sources[kStrCount] = {};
@@ -1621,9 +1801,1174 @@ void Load() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Local change (05/12/2026, Tazz: « télécharger et installer »; GitHub has release builds only): a
+// newer release, offered and installed. At each start (not with --autostart), on a thread of its
+// own so the window never waits for it: GitHub's latest release (releases/latest: no drafts, no
+// pre-releases), its tag v<version> compared with PGR4_VERSION as decimals (1.6 < 1.65 < 1.70 <
+// 1.8, as the releases are numbered). Newer: a NEW VERSION row. A downloads its zip
+// (PGR4_v<version>.zip: its size and SHA-256 checked against GitHub's) into launcher-update\ beside
+// the launcher, unpacks it into launcher-update\new (each file's size and CRC checked), moves each
+// file into place, the ones it replaces into launcher-update\old (any failure puts every one back),
+// and starts the new launcher, which deletes launcher-update\. Never written: pgr4.toml, the HD
+// pack (textures_hd.pak), the DLC (dlc\), the title update (title-update\), the game's folder, the
+// screenshots, the logs; the caches are in Documents. A build folder (build.ninja beside it: the
+// development build) opens the release's page instead, as does a failure. With
+// pgr4_launcher_update_check = false (pgr4.toml): none of it. PGR4Launcher.log beside the
+// launcher says what was done (outside a build folder, only when something failed: Log).
+
+#ifndef PGR4_VERSION
+#error "PGR4_VERSION: set in CMakeLists.txt"
+#endif
+
+constexpr wchar_t kLatestReleaseUrl[] =
+    L"https://api.github.com/repos/tazzkiller/PGR4_2026/releases/latest";
+constexpr char kReleasePage[] = "https://github.com/tazzkiller/PGR4_2026/releases/tag/";
+constexpr char kReleaseDownloads[] = "https://github.com/tazzkiller/PGR4_2026/releases/download/";
+constexpr wchar_t kUpdateDir[] = L"launcher-update";
+
+enum class UpdateState { kNone, kAvailable, kDownloading, kInstalling, kInstalled, kFailed };
+std::atomic<UpdateState> g_update_state{UpdateState::kNone};
+// Downloading: bytes; installing: steps (each file unpacked, then moved).
+std::atomic<uint64_t> g_update_done{0}, g_update_total{0};
+std::atomic<bool> g_update_cancel{false};
+std::atomic<int> g_update_threads{0};  // the check's and the install's, running
+struct UpdateThread {
+  UpdateThread() { ++g_update_threads; }
+  ~UpdateThread() { --g_update_threads; }
+};
+
+struct Release {
+  std::string tag, version;     // "v1.71", "1.71"
+  std::string zip_name, zip_url, sha256;  // the zip, empty if the release has none
+  std::string body;             // its changelog (GitHub's Markdown), shown before the update
+  uint64_t size = 0;
+};
+std::mutex g_release_mutex;
+Release g_release;  // g_release_mutex; set before g_update_state leaves kNone
+
+bool g_update_check = true;   // pgr4_launcher_update_check
+bool g_dev_build = false;     // build.ninja beside the launcher: the page, never an install
+bool g_updated = false;       // --updated: started by an install
+// Local change (05/12/2026, Tazz: « voir le changelog et valider pour mettre à jour », « cette
+// page doit s'ouvrir automatiquement quand une nouvelle version est dispo »): the release's
+// changelog shown on its own once a newer version is offered (g_changelog_auto), and by the NEW
+// VERSION row's A after; its A starts the update, its B goes back.
+bool g_changelog = false;
+bool g_changelog_auto = true;  // not yet shown on its own
+std::string g_version = PGR4_VERSION;             // --update_test_version=<version> for tests
+std::wstring g_update_url = kLatestReleaseUrl;  // --update_test_url=<url> for tests
+UpdateState g_update_seen = UpdateState::kNone;  // PollUpdate's last
+
+Release CurrentRelease() {
+  std::lock_guard lock(g_release_mutex);
+  return g_release;
+}
+
+bool UpdateBusy() {
+  const UpdateState s = g_update_state;
+  return s == UpdateState::kDownloading || s == UpdateState::kInstalling ||
+         s == UpdateState::kInstalled;
+}
+
+// PGR4Launcher.log beside the launcher: written anew at each start (added to after an install),
+// each line with the seconds since the start. Local change (08/12/2026, Tazz: « seulement en cas
+// d'erreur »): outside a build folder, the file is only written once an error is logged (`error`),
+// with every line before it kept in memory until then; an older file goes at the start (as the
+// truncation did), but not after an install, where it may hold the install's error. In a build
+// folder (g_dev_build), every line, as before (work\test_maj_*.ps1 read them).
+std::mutex g_log_mutex;
+const ULONGLONG g_log_start = GetTickCount64();
+std::vector<std::string> g_log_held;  // the lines before the first error (outside a build folder)
+bool g_log_written = false;           // this start's lines are in the file
+
+void Log(const std::string& line, bool error = false) {
+  std::lock_guard lock(g_log_mutex);
+  static bool first = true;
+  const fs::path path = g_dir / "PGR4Launcher.log";
+  char time[32];
+  std::snprintf(time, sizeof(time), "[%8.3f] ", double(GetTickCount64() - g_log_start) / 1000.0);
+  if (first) {
+    first = false;
+    if (g_dev_build) {
+      g_log_written = true;
+      if (!g_updated) std::ofstream trunc(path, std::ios::trunc);
+    } else if (!g_updated) {
+      std::error_code ec;
+      fs::remove(path, ec);
+    }
+  }
+  if (!g_log_written && !error) {
+    g_log_held.push_back(time + line);
+    return;
+  }
+  std::ofstream out(path, std::ios::app);
+  if (!g_log_written) {
+    g_log_written = true;
+    for (const std::string& held : g_log_held) out << held << '\n';
+    g_log_held.clear();
+  }
+  out << time << line << '\n';
+}
+
+template <typename... Args>
+std::string Fmt(const char* format, Args... args) {
+  char text[1024];
+  std::snprintf(text, sizeof(text), format, args...);
+  return text;
+}
+
+// A version, "1.70" or "v1.70": its whole part and its decimals; false if it is not one.
+bool ParseVersion(std::string s, uint64_t& whole, std::string& decimals) {
+  if (!s.empty() && (s[0] == 'v' || s[0] == 'V')) s.erase(0, 1);
+  const size_t dot = s.find('.');
+  const std::string w = s.substr(0, dot);
+  decimals = dot == std::string::npos ? std::string() : s.substr(dot + 1);
+  if (w.empty() || w.size() > 9 || decimals.size() > 9 ||
+      (dot != std::string::npos && decimals.empty())) {
+    return false;
+  }
+  for (char c : w + decimals)
+    if (c < '0' || c > '9') return false;
+  whole = std::stoull(w);
+  return true;
+}
+
+// <0, 0, >0 as `a` is older than, the same as, newer than `b`: the decimals as decimals (1.6 is
+// 1.60, before 1.65). Unreadable: 0 (nothing offered).
+int CompareVersions(const std::string& a, const std::string& b) {
+  uint64_t wa, wb;
+  std::string da, db;
+  if (!ParseVersion(a, wa, da) || !ParseVersion(b, wb, db)) return 0;
+  if (wa != wb) return wa < wb ? -1 : 1;
+  const size_t n = std::max(da.size(), db.size());
+  da.resize(n, '0');
+  db.resize(n, '0');
+  return da.compare(db) < 0 ? -1 : da.compare(db) > 0 ? 1 : 0;
+}
+
+// GitHub's answer: a JSON value (objects' members in order, strings in UTF-8).
+struct Json {
+  enum Type { kNull, kBool, kNumber, kString, kArray, kObject } type = kNull;
+  std::string text;  // a string's, a number's as written
+  std::vector<Json> items;
+  std::vector<std::pair<std::string, Json>> members;
+
+  const Json* Get(const char* key) const {
+    for (const auto& [name, value] : members)
+      if (name == key) return &value;
+    return nullptr;
+  }
+  std::string String(const char* key) const {
+    const Json* value = Get(key);
+    return value && value->type == kString ? value->text : std::string();
+  }
+};
+
+struct JsonParser {
+  const char* p;
+  const char* end;
+  int depth = 0;
+
+  void Space() {
+    while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')) ++p;
+  }
+  static void Utf8(std::string& out, uint32_t c) {
+    if (c < 0x80) {
+      out += char(c);
+    } else if (c < 0x800) {
+      out += char(0xC0 | c >> 6);
+      out += char(0x80 | (c & 0x3F));
+    } else if (c < 0x10000) {
+      out += char(0xE0 | c >> 12);
+      out += char(0x80 | (c >> 6 & 0x3F));
+      out += char(0x80 | (c & 0x3F));
+    } else {
+      out += char(0xF0 | c >> 18);
+      out += char(0x80 | (c >> 12 & 0x3F));
+      out += char(0x80 | (c >> 6 & 0x3F));
+      out += char(0x80 | (c & 0x3F));
+    }
+  }
+  bool Hex4(uint32_t& c) {
+    if (end - p < 4) return false;
+    c = 0;
+    for (int i = 0; i < 4; ++i, ++p) {
+      const char h = *p;
+      const int digit = h >= '0' && h <= '9'   ? h - '0'
+                        : h >= 'a' && h <= 'f' ? h - 'a' + 10
+                        : h >= 'A' && h <= 'F' ? h - 'A' + 10
+                                               : -1;
+      if (digit < 0) return false;
+      c = c << 4 | uint32_t(digit);
+    }
+    return true;
+  }
+  bool String(std::string& out) {
+    if (p >= end || *p != '"') return false;
+    ++p;
+    while (p < end && *p != '"') {
+      if (*p != '\\') {
+        out += *p++;
+        continue;
+      }
+      if (++p >= end) return false;
+      const char e = *p++;
+      switch (e) {
+        case '"': case '\\': case '/': out += e; break;
+        case 'b': out += '\b'; break;
+        case 'f': out += '\f'; break;
+        case 'n': out += '\n'; break;
+        case 'r': out += '\r'; break;
+        case 't': out += '\t'; break;
+        case 'u': {
+          uint32_t c;
+          if (!Hex4(c)) return false;
+          if (c >= 0xD800 && c < 0xDC00 && end - p >= 6 && p[0] == '\\' && p[1] == 'u') {
+            p += 2;
+            uint32_t low;
+            if (!Hex4(low) || low < 0xDC00 || low >= 0xE000) return false;
+            c = 0x10000 + ((c - 0xD800) << 10) + (low - 0xDC00);
+          }
+          Utf8(out, c);
+          break;
+        }
+        default: return false;
+      }
+    }
+    if (p >= end) return false;
+    ++p;
+    return true;
+  }
+  bool Value(Json& out) {
+    Space();
+    if (p >= end || ++depth > 64) return false;
+    bool ok = true;
+    if (*p == '{') {
+      out.type = Json::kObject;
+      ++p;
+      Space();
+      if (p < end && *p == '}') {
+        ++p;
+      } else {
+        for (;;) {
+          Space();
+          std::string name;
+          Json value;
+          if (!String(name)) return false;
+          Space();
+          if (p >= end || *p++ != ':' || !Value(value)) return false;
+          out.members.emplace_back(std::move(name), std::move(value));
+          Space();
+          if (p < end && *p == ',') { ++p; continue; }
+          if (p < end && *p == '}') { ++p; break; }
+          return false;
+        }
+      }
+    } else if (*p == '[') {
+      out.type = Json::kArray;
+      ++p;
+      Space();
+      if (p < end && *p == ']') {
+        ++p;
+      } else {
+        for (;;) {
+          Json value;
+          if (!Value(value)) return false;
+          out.items.push_back(std::move(value));
+          Space();
+          if (p < end && *p == ',') { ++p; continue; }
+          if (p < end && *p == ']') { ++p; break; }
+          return false;
+        }
+      }
+    } else if (*p == '"') {
+      out.type = Json::kString;
+      ok = String(out.text);
+    } else if (end - p >= 4 && !std::memcmp(p, "true", 4)) {
+      out.type = Json::kBool, out.text = "true", p += 4;
+    } else if (end - p >= 5 && !std::memcmp(p, "false", 5)) {
+      out.type = Json::kBool, out.text = "false", p += 5;
+    } else if (end - p >= 4 && !std::memcmp(p, "null", 4)) {
+      p += 4;
+    } else {
+      out.type = Json::kNumber;
+      while (p < end && std::strchr("+-.eE0123456789", *p)) out.text += *p++;
+      ok = !out.text.empty();
+    }
+    --depth;
+    return ok;
+  }
+};
+
+bool ParseJson(const std::string& text, Json& out) {
+  JsonParser parser{text.data(), text.data() + text.size()};
+  if (!parser.Value(out)) return false;
+  parser.Space();
+  return parser.p == parser.end;
+}
+
+// An HTTP(S) GET: the body handed to `sink` block by block (false from it stops). Returns the
+// final status (redirects followed), 0 when it could not be had (*error: WinHTTP's).
+DWORD HttpGet(const std::wstring& url, const wchar_t* headers,
+              const std::function<bool(const char*, size_t)>& sink, DWORD* error) {
+  *error = 0;
+  URL_COMPONENTS parts = {sizeof(parts)};
+  parts.dwHostNameLength = DWORD(-1);
+  parts.dwUrlPathLength = DWORD(-1);
+  parts.dwExtraInfoLength = DWORD(-1);
+  if (!WinHttpCrackUrl(url.c_str(), DWORD(url.size()), 0, &parts)) {
+    *error = GetLastError();
+    return 0;
+  }
+  const std::wstring host(parts.lpszHostName, parts.dwHostNameLength);
+  std::wstring path(parts.lpszUrlPath, parts.dwUrlPathLength);
+  path.append(parts.lpszExtraInfo, parts.dwExtraInfoLength);
+  struct Handle {
+    HINTERNET h = nullptr;
+    ~Handle() { if (h) WinHttpCloseHandle(h); }
+  } session, connect, request;
+  const std::wstring agent = L"PGR4Launcher/" + Widen(PGR4_VERSION);
+  // The system's proxy settings (automatic since Windows 8.1); the older kind where unknown
+  // (Wine).
+  session.h = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+                          WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!session.h)
+    session.h = WinHttpOpen(agent.c_str(), WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                            WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, 0);
+  if (!session.h) {
+    *error = GetLastError();
+    return 0;
+  }
+  // Name, connection, sending, each read: offline or a dead network gives up within seconds.
+  WinHttpSetTimeouts(session.h, 5000, 5000, 10000, 15000);
+  connect.h = WinHttpConnect(session.h, host.c_str(), parts.nPort, 0);
+  if (connect.h)
+    request.h = WinHttpOpenRequest(connect.h, L"GET", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                   WINHTTP_DEFAULT_ACCEPT_TYPES,
+                                   parts.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0);
+  if (!request.h ||
+      !WinHttpSendRequest(request.h, headers, DWORD(-1), WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
+      !WinHttpReceiveResponse(request.h, nullptr)) {
+    *error = GetLastError();
+    return 0;
+  }
+  DWORD status = 0, size = sizeof(status);
+  WinHttpQueryHeaders(request.h, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                      WINHTTP_HEADER_NAME_BY_INDEX, &status, &size, WINHTTP_NO_HEADER_INDEX);
+  if (status != 200) return status;
+  std::vector<char> buffer(256 * 1024);
+  for (;;) {
+    DWORD read = 0;
+    if (!WinHttpReadData(request.h, buffer.data(), DWORD(buffer.size()), &read)) {
+      *error = GetLastError();
+      return 0;
+    }
+    if (!read) break;
+    if (!sink(buffer.data(), read)) {
+      *error = ERROR_CANCELLED;
+      return 0;
+    }
+  }
+  return status;
+}
+
+// The update's folder beside the launcher, deleted: what an install left (the files it replaced,
+// once the new launcher runs) or an interrupted one. Just after an install the old launcher may
+// still be closing: tried again for some seconds.
+void RemoveUpdateDir() {
+  const fs::path dir = g_dir / kUpdateDir;
+  std::error_code ec;
+  if (!fs::exists(dir, ec)) return;
+  for (int tries = 0; tries < (g_updated ? 40 : 1); ++tries) {
+    fs::remove_all(dir, ec);
+    if (!fs::exists(dir, ec)) {
+      Log("update: launcher-update\\ deleted");
+      return;
+    }
+    Sleep(250);
+  }
+  Log("update: launcher-update\\ not deleted yet: " + ec.message(), true);
+}
+
+// Local change (05/12/2026, Tazz: « il faut aussi pouvoir afficher une image si il y en a une dans
+// le texte nouveauté »): the changelog's images (![...](address), <img src>), fetched after the
+// check on its thread (never the window's), decoded by WIC to premultiplied BGRA; DrawChangelog
+// lays them out again as each one comes. Web addresses only, 12 images, 16 MB and 4096 pixels a
+// side at most, wider than 2048 scaled down.
+struct ChangelogImage {
+  std::wstring url;
+  UINT width = 0, height = 0;
+  std::vector<uint8_t> pixels;  // empty: failed
+};
+std::mutex g_images_mutex;
+std::vector<std::shared_ptr<const ChangelogImage>> g_images;  // g_images_mutex
+std::atomic<int> g_images_version{0};                         // one more per image done
+std::wstring g_test_body;  // --update_test_body=<file>: this Markdown as the release's text
+
+std::vector<std::wstring> ChangelogImageUrls(const std::string& markdown);
+
+std::shared_ptr<ChangelogImage> FetchImage(IWICImagingFactory* wic, const std::wstring& url) {
+  auto image = std::make_shared<ChangelogImage>();
+  image->url = url;
+  const ULONGLONG start = GetTickCount64();
+  if (url.rfind(L"https://", 0) != 0 && url.rfind(L"http://", 0) != 0) {
+    Log("update: changelog image not a web address, left out: " + Narrow(url), true);
+    return image;
+  }
+  std::string bytes;
+  DWORD error = 0;
+  const DWORD status = HttpGet(
+      url, L"Accept: image/*",
+      [&](const char* data, size_t size) {
+        bytes.append(data, size);
+        return bytes.size() <= (16u << 20);
+      },
+      &error);
+  const char* failure = nullptr;
+  ComPtr<IWICStream> stream;
+  ComPtr<IWICBitmapDecoder> decoder;
+  ComPtr<IWICBitmapFrameDecode> frame;
+  ComPtr<IWICFormatConverter> converter;
+  UINT w = 0, h = 0;
+  if (status != 200) {
+    failure = "not downloaded";
+  } else if (!wic || FAILED(wic->CreateStream(&stream)) ||
+             FAILED(stream->InitializeFromMemory(reinterpret_cast<BYTE*>(bytes.data()),
+                                                 DWORD(bytes.size()))) ||
+             FAILED(wic->CreateDecoderFromStream(stream.Get(), nullptr,
+                                                 WICDecodeMetadataCacheOnDemand, &decoder)) ||
+             FAILED(decoder->GetFrame(0, &frame)) || FAILED(frame->GetSize(&w, &h))) {
+    failure = "not an image WIC reads";
+  } else if (!w || !h || w > 4096 || h > 4096) {
+    failure = "too big";
+  } else {
+    ComPtr<IWICBitmapSource> source = frame;
+    if (w > 2048) {
+      ComPtr<IWICBitmapScaler> scaler;
+      const UINT sh = std::max(1u, UINT(uint64_t(h) * 2048 / w));
+      if (SUCCEEDED(wic->CreateBitmapScaler(&scaler)) &&
+          SUCCEEDED(scaler->Initialize(frame.Get(), 2048, sh, WICBitmapInterpolationModeFant))) {
+        source = scaler;
+        w = 2048;
+        h = sh;
+      }
+    }
+    std::vector<uint8_t> pixels(size_t(w) * h * 4);
+    if (FAILED(wic->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(source.Get(), GUID_WICPixelFormat32bppPBGRA,
+                                     WICBitmapDitherTypeNone, nullptr, 0,
+                                     WICBitmapPaletteTypeCustom)) ||
+        FAILED(converter->CopyPixels(nullptr, w * 4, UINT(pixels.size()), pixels.data()))) {
+      failure = "not converted";
+    } else {
+      image->width = w;
+      image->height = h;
+      image->pixels = std::move(pixels);
+    }
+  }
+  const unsigned long long ms = GetTickCount64() - start;
+  if (failure) {
+    Log(Fmt("update: changelog image %s (HTTP status %lu, error %lu, %zu bytes) after %llu ms: %s",
+            failure, status, error, bytes.size(), ms, Narrow(url).c_str()), true);
+  } else {
+    Log(Fmt("update: changelog image %ux%u (%zu bytes) after %llu ms: %s", w, h, bytes.size(), ms,
+            Narrow(url).c_str()));
+  }
+  return image;
+}
+
+void FetchChangelogImages(const std::string& body) {
+  std::vector<std::wstring> urls = ChangelogImageUrls(body);
+  if (urls.empty()) return;
+  if (urls.size() > 12) {
+    Log(Fmt("update: %zu changelog images, the first 12 fetched", urls.size()));
+    urls.resize(12);
+  }
+  const HRESULT com = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  {
+    ComPtr<IWICImagingFactory> wic;
+    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
+    for (const std::wstring& url : urls) {
+      if (CurrentRelease().body != body) break;  // another release meanwhile (none so far)
+      std::shared_ptr<const ChangelogImage> image = FetchImage(wic.Get(), url);
+      {
+        std::lock_guard lock(g_images_mutex);
+        g_images.push_back(std::move(image));
+      }
+      ++g_images_version;
+    }
+  }
+  if (SUCCEEDED(com)) CoUninitialize();
+}
+
+// The check (its own thread; on the main one for --render).
+void CheckForUpdate() {
+  const UpdateThread running;
+  RemoveUpdateDir();
+  const ULONGLONG start = GetTickCount64();
+  std::string body;
+  DWORD error = 0;
+  const DWORD status = HttpGet(
+      g_update_url, L"Accept: application/vnd.github+json",
+      [&](const char* data, size_t size) {
+        body.append(data, size);
+        return body.size() < (8u << 20);
+      },
+      &error);
+  const unsigned long long ms = GetTickCount64() - start;
+  if (status != 200) {
+    Log(Fmt("update check: no answer (HTTP status %lu, error %lu) after %llu ms, nothing shown",
+               status, error, ms), true);
+    return;
+  }
+  Json json;
+  if (!ParseJson(body, json) || json.type != Json::kObject) {
+    Log(Fmt("update check: unreadable answer (%zu bytes) after %llu ms, nothing shown",
+               body.size(), ms), true);
+    return;
+  }
+  Release release;
+  release.tag = json.String("tag_name");
+  uint64_t whole;
+  std::string decimals;
+  if (!ParseVersion(release.tag, whole, decimals)) {
+    Log(Fmt("update check: latest release's tag '%s' is no version, nothing shown",
+               release.tag.c_str()), true);
+    return;
+  }
+  release.version = release.tag.substr(release.tag[0] == 'v' || release.tag[0] == 'V' ? 1 : 0);
+  release.body = json.String("body").substr(0, 64 * 1024);
+  if (!g_test_body.empty()) {
+    std::ifstream in(fs::path(g_test_body), std::ios::binary);
+    release.body.assign(std::istreambuf_iterator<char>(in), {});
+    Log(Fmt("update: --update_test_body: the release's text from %s (%zu bytes)",
+            Narrow(g_test_body).c_str(), release.body.size()));
+  }
+  // Its zip, as the releases name it; only from the project's own downloads.
+  const std::string zip_name = "PGR4_v" + release.version + ".zip";
+  if (const Json* assets = json.Get("assets"); assets && assets->type == Json::kArray) {
+    for (const Json& asset : assets->items) {
+      if (asset.String("name") != zip_name) continue;
+      const std::string url = asset.String("browser_download_url");
+      const Json* size = asset.Get("size");
+      std::string digest = asset.String("digest");
+      if (url.rfind(kReleaseDownloads, 0) != 0 || !size || size->type != Json::kNumber) break;
+      release.zip_name = zip_name;
+      release.zip_url = url;
+      release.size = std::strtoull(size->text.c_str(), nullptr, 10);
+      if (digest.rfind("sha256:", 0) == 0 && digest.size() == 7 + 64) {
+        release.sha256 = digest.substr(7);
+        for (char& c : release.sha256) c = char(std::tolower(uint8_t(c)));
+      }
+      break;
+    }
+  }
+  const int order = CompareVersions(release.version, g_version);
+  Log(Fmt("update check: this %s, latest %s (zip %s, %llu bytes, sha256 %s) after %llu ms: %s",
+             g_version.c_str(), release.tag.c_str(),
+             release.zip_name.empty() ? "none" : release.zip_name.c_str(),
+             (unsigned long long)release.size, release.sha256.empty() ? "none" : release.sha256.c_str(),
+             ms, order > 0 ? "newer, offered" : order == 0 ? "the same, nothing shown" : "older, nothing shown"));
+  if (order <= 0) return;
+  {
+    std::lock_guard lock(g_release_mutex);
+    g_release = release;
+  }
+  g_update_state = UpdateState::kAvailable;
+  FetchChangelogImages(release.body);
+}
+
+// Whether the game runs (its files cannot be replaced then).
+bool GameRunning() {
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE) return false;
+  bool found = false;
+  PROCESSENTRY32W e = {sizeof(e)};
+  for (BOOL ok = Process32FirstW(snap, &e); ok; ok = Process32NextW(snap, &e))
+    if (_wcsicmp(e.szExeFile, L"pgr4.exe") == 0) found = true;
+  CloseHandle(snap);
+  return found;
+}
+
+uint32_t Crc32(const uint8_t* data, size_t size) {
+  static uint32_t table[256];
+  static const bool made = [] {
+    for (uint32_t i = 0; i < 256; ++i) {
+      uint32_t c = i;
+      for (int k = 0; k < 8; ++k) c = c & 1 ? 0xEDB88320u ^ (c >> 1) : c >> 1;
+      table[i] = c;
+    }
+    return true;
+  }();
+  (void)made;
+  uint32_t crc = 0xFFFFFFFFu;
+  for (size_t i = 0; i < size; ++i) crc = table[(crc ^ data[i]) & 0xFF] ^ (crc >> 8);
+  return crc ^ 0xFFFFFFFFu;
+}
+
+struct Sha256 {
+  BCRYPT_ALG_HANDLE alg = nullptr;
+  BCRYPT_HASH_HANDLE hash = nullptr;
+  bool ok = false;
+  Sha256() {
+    ok = BCryptOpenAlgorithmProvider(&alg, BCRYPT_SHA256_ALGORITHM, nullptr, 0) >= 0 &&
+         BCryptCreateHash(alg, &hash, nullptr, 0, nullptr, 0, 0) >= 0;
+  }
+  ~Sha256() {
+    if (hash) BCryptDestroyHash(hash);
+    if (alg) BCryptCloseAlgorithmProvider(alg, 0);
+  }
+  void Add(const char* data, size_t size) {
+    if (ok) ok = BCryptHashData(hash, PUCHAR(data), ULONG(size), 0) >= 0;
+  }
+  std::string Hex() {
+    uint8_t out[32] = {};
+    if (!ok || BCryptFinishHash(hash, out, sizeof(out), 0) < 0) return {};
+    std::string hex;
+    for (uint8_t b : out) hex += Fmt("%02x", b);
+    return hex;
+  }
+};
+
+uint16_t Le16(const std::vector<uint8_t>& d, size_t o) { return uint16_t(d[o] | d[o + 1] << 8); }
+uint32_t Le32(const std::vector<uint8_t>& d, size_t o) {
+  return uint32_t(d[o]) | uint32_t(d[o + 1]) << 8 | uint32_t(d[o + 2]) << 16 |
+         uint32_t(d[o + 3]) << 24;
+}
+
+struct ZipEntry {
+  std::string rel;  // below the zip's PGR4/, '/' separated
+  uint16_t method = 0;
+  uint32_t crc = 0, packed = 0, size = 0;
+  size_t data = 0;  // the packed bytes' offset
+};
+
+// A zip name below PGR4/ as a path beside the launcher, empty if it is not one to write there.
+std::string SafeRel(const std::string& name) {
+  if (name.rfind("PGR4/", 0) != 0) return {};
+  const std::string rel = name.substr(5);
+  size_t start = 0;
+  while (start <= rel.size()) {
+    const size_t slash = std::min(rel.find('/', start), rel.size());
+    const std::string part = rel.substr(start, slash - start);
+    if (part.empty() || part == "." || part == "..") return {};
+    for (char c : part)
+      if (uint8_t(c) < 32 || std::strchr("\\:*?\"<>|", c)) return {};
+    start = slash + 1;
+  }
+  return rel;
+}
+
+// What an update never writes: the player's settings, HD pack, logs, the DLC, the title update,
+// the screenshots, the update's own folder, and any folder beside the launcher holding a game.
+bool Protected(const std::string& rel) {
+  std::string lower = rel;
+  for (char& c : lower) c = char(std::tolower(uint8_t(c)));
+  if (lower == "pgr4.toml" || lower == "textures_hd.pak" ||
+      (lower.size() >= 4 && lower.compare(lower.size() - 4, 4, ".log") == 0)) {
+    return true;
+  }
+  const size_t slash = lower.find('/');
+  if (slash == std::string::npos) return false;
+  const std::string top = lower.substr(0, slash);
+  if (top == "dlc" || top == "title-update" || top == "screenshots" ||
+      top == Narrow(kUpdateDir)) {
+    return true;
+  }
+  std::error_code ec;
+  return fs::is_regular_file(g_dir / Widen(rel.substr(0, slash)) / "default.xex", ec);
+}
+
+bool ReadZip(const std::vector<uint8_t>& d, std::vector<ZipEntry>& entries, std::string& why) {
+  size_t eocd = std::string::npos;
+  for (size_t o = d.size() >= 22 ? d.size() - 22 : 0;
+       d.size() >= 22 && o + 22 + 65535 >= d.size(); --o) {
+    if (Le32(d, o) == 0x06054B50) {
+      eocd = o;
+      break;
+    }
+    if (!o) break;
+  }
+  if (eocd == std::string::npos) return why = "no zip directory", false;
+  const uint32_t count = Le16(d, eocd + 10), dir = Le32(d, eocd + 16);
+  if (count == 0xFFFF || dir == 0xFFFFFFFF) return why = "zip64", false;
+  size_t pos = dir;
+  for (uint32_t i = 0; i < count; ++i) {
+    if (pos + 46 > d.size() || Le32(d, pos) != 0x02014B50) return why = "bad zip directory", false;
+    ZipEntry entry;
+    const uint16_t flags = Le16(d, pos + 8);
+    entry.method = Le16(d, pos + 10);
+    entry.crc = Le32(d, pos + 16);
+    entry.packed = Le32(d, pos + 20);
+    entry.size = Le32(d, pos + 24);
+    const size_t name_size = Le16(d, pos + 28), extra = Le16(d, pos + 30),
+                 comment = Le16(d, pos + 32), local = Le32(d, pos + 42);
+    if (pos + 46 + name_size > d.size()) return why = "bad zip name", false;
+    const std::string name(reinterpret_cast<const char*>(d.data()) + pos + 46, name_size);
+    pos += 46 + name_size + extra + comment;
+    if (!name.empty() && name.back() == '/') continue;  // a folder
+    if (flags & 1) return why = "encrypted: " + name, false;
+    if (entry.method != 0 && entry.method != 8) return why = "unknown method: " + name, false;
+    if (entry.packed == 0xFFFFFFFF || entry.size == 0xFFFFFFFF) return why = "zip64", false;
+    entry.rel = SafeRel(name);
+    if (entry.rel.empty()) return why = "unsafe name: " + name, false;
+    if (local + 30 > d.size() || Le32(d, local) != 0x04034B50) return why = "bad entry: " + name, false;
+    entry.data = local + 30 + Le16(d, local + 26) + Le16(d, local + 28);
+    if (entry.data + entry.packed > d.size()) return why = "cut entry: " + name, false;
+    entries.push_back(std::move(entry));
+  }
+  return true;
+}
+
+void UpdateFailed(const std::string& why) {
+  Log("update install: failed, nothing changed: " + why, true);
+  std::error_code ec;
+  fs::remove_all(g_dir / kUpdateDir, ec);
+  g_update_state = UpdateState::kFailed;
+}
+
+// Download and install (their own thread).
+void InstallUpdate(Release release) {
+  const UpdateThread running;
+  const ULONGLONG start = GetTickCount64();
+  const fs::path dir = g_dir / kUpdateDir;
+  std::error_code ec;
+  fs::remove_all(dir, ec);
+  fs::create_directories(dir / "new", ec);
+  if (ec) return UpdateFailed("cannot write beside the launcher: " + ec.message());
+  const fs::space_info space = fs::space(g_dir, ec);
+  // The zip, its files unpacked (twice its size or so) and some room left.
+  if (!ec && space.available < release.size * 4 + (256u << 20))
+    return UpdateFailed(Fmt("%llu MB free, %llu MB needed", space.available >> 20,
+                               (release.size * 4 + (256u << 20)) >> 20));
+  Log(Fmt("update install: downloading %s (%llu bytes) from %s", release.zip_name.c_str(),
+             (unsigned long long)release.size, release.zip_url.c_str()));
+
+  // The download, its SHA-256 made as it comes.
+  g_update_done = 0;
+  g_update_total = release.size;
+  const fs::path zip = dir / Widen(release.zip_name);
+  Sha256 sha;
+  DWORD error = 0;
+  DWORD status;
+  {
+    std::ofstream out(zip, std::ios::binary | std::ios::trunc);
+    status = HttpGet(
+        Widen(release.zip_url), L"Accept: application/octet-stream",
+        [&](const char* data, size_t size) {
+          out.write(data, std::streamsize(size));
+          sha.Add(data, size);
+          g_update_done += size;
+          return out.good() && !g_update_cancel && g_update_done <= release.size;
+        },
+        &error);
+    out.close();
+    if (status == 200 && !out) return UpdateFailed("cannot write " + release.zip_name);
+  }
+  if (g_update_cancel) {
+    Log(Fmt("update install: download cancelled at %llu of %llu bytes, nothing changed",
+               (unsigned long long)g_update_done.load(), (unsigned long long)release.size));
+    fs::remove_all(dir, ec);
+    g_update_cancel = false;
+    g_update_state = UpdateState::kAvailable;
+    return;
+  }
+  if (status != 200)
+    return UpdateFailed(Fmt("download: HTTP status %lu, error %lu, %llu bytes", status, error,
+                               (unsigned long long)g_update_done.load()));
+  const std::string hex = sha.Hex();
+  if (g_update_done != release.size)
+    return UpdateFailed(Fmt("download: %llu bytes, GitHub says %llu",
+                               (unsigned long long)g_update_done.load(), (unsigned long long)release.size));
+  if (!release.sha256.empty() && hex != release.sha256)
+    return UpdateFailed("download: sha256 " + hex + ", GitHub says " + release.sha256);
+  Log(Fmt("update install: downloaded in %.1f s, sha256 %s (%s)",
+             double(GetTickCount64() - start) / 1000.0, hex.c_str(),
+             release.sha256.empty() ? "GitHub gives none" : "as GitHub's"));
+
+  // The zip's files, each unpacked into new\ and checked.
+  std::vector<uint8_t> data;
+  {
+    std::ifstream in(zip, std::ios::binary);
+    data.assign(std::istreambuf_iterator<char>(in), {});
+  }
+  std::vector<ZipEntry> entries;
+  std::string why;
+  if (data.size() != release.size || !ReadZip(data, entries, why))
+    return UpdateFailed("zip: " + (why.empty() ? std::string("cannot read it") : why));
+  std::vector<ZipEntry> install;
+  bool has_launcher = false, has_game = false;
+  for (ZipEntry& entry : entries) {
+    if (Protected(entry.rel)) {
+      Log("update install: kept as it is (never written): " + entry.rel);
+      continue;
+    }
+    has_launcher |= entry.rel == "PGR4Launcher.exe";
+    has_game |= entry.rel == "pgr4.exe";
+    install.push_back(std::move(entry));
+  }
+  if (!has_launcher || !has_game) return UpdateFailed("zip: no PGR4Launcher.exe or pgr4.exe");
+  g_update_state = UpdateState::kInstalling;
+  g_update_done = 0;
+  g_update_total = install.size() * 2;
+  for (const ZipEntry& entry : install) {
+    std::vector<uint8_t> file(entry.size);
+    if (entry.method == 8) {
+      const int n = stbi_zlib_decode_noheader_buffer(
+          reinterpret_cast<char*>(file.data()), int(file.size()),
+          reinterpret_cast<const char*>(data.data()) + entry.data, int(entry.packed));
+      if (n != int(entry.size)) return UpdateFailed("zip: cannot inflate " + entry.rel);
+    } else {
+      if (entry.packed != entry.size) return UpdateFailed("zip: bad size " + entry.rel);
+      std::memcpy(file.data(), data.data() + entry.data, entry.size);
+    }
+    if (Crc32(file.data(), file.size()) != entry.crc) return UpdateFailed("zip: bad CRC " + entry.rel);
+    const fs::path path = dir / "new" / Widen(entry.rel);
+    fs::create_directories(path.parent_path(), ec);
+    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+    out.write(reinterpret_cast<const char*>(file.data()), std::streamsize(file.size()));
+    out.close();
+    if (!out) return UpdateFailed("cannot write " + entry.rel);
+    ++g_update_done;
+  }
+  data.clear();
+  data.shrink_to_fit();
+  fs::remove(zip, ec);
+  Log(Fmt("update install: %zu files unpacked and checked", install.size()));
+
+  // Each file moved into place, the one it replaces into old\; on a failure every one put back.
+  if (GameRunning()) return UpdateFailed("the game is running");
+  struct Moved {
+    fs::path target, old, staged;
+    bool had_old;
+  };
+  std::vector<Moved> moved;
+  auto put_back = [&] {
+    for (auto it = moved.rbegin(); it != moved.rend(); ++it) {
+      if (!MoveFileExW(it->target.c_str(), it->staged.c_str(), MOVEFILE_REPLACE_EXISTING))
+        Log("update install: could not take back " + Narrow(it->target.wstring()), true);
+      if (it->had_old && !MoveFileExW(it->old.c_str(), it->target.c_str(), MOVEFILE_REPLACE_EXISTING))
+        Log("update install: could not put back " + Narrow(it->target.wstring()), true);
+    }
+  };
+  size_t added = 0;
+  for (const ZipEntry& entry : install) {
+    Moved m = {g_dir / Widen(entry.rel), dir / "old" / Widen(entry.rel),
+               dir / "new" / Widen(entry.rel), false};
+    fs::create_directories(m.target.parent_path(), ec);
+    fs::create_directories(m.old.parent_path(), ec);
+    m.had_old = fs::exists(m.target, ec);
+    if (m.had_old && !MoveFileExW(m.target.c_str(), m.old.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+      const DWORD e = GetLastError();
+      put_back();
+      return UpdateFailed(Fmt("cannot move %s aside (error %lu)", entry.rel.c_str(), e));
+    }
+    if (!MoveFileExW(m.staged.c_str(), m.target.c_str(), 0)) {
+      const DWORD e = GetLastError();
+      if (m.had_old) MoveFileExW(m.old.c_str(), m.target.c_str(), MOVEFILE_REPLACE_EXISTING);
+      put_back();
+      return UpdateFailed(Fmt("cannot move %s in (error %lu)", entry.rel.c_str(), e));
+    }
+    added += !m.had_old;
+    moved.push_back(std::move(m));
+    ++g_update_done;
+  }
+  Log(Fmt("update install: %s installed, %zu files (%zu new), in %.1f s; the replaced ones in "
+             "launcher-update\\old until the new launcher starts",
+             release.tag.c_str(), install.size(), added, double(GetTickCount64() - start) / 1000.0));
+  g_update_state = UpdateState::kInstalled;
+}
+
+void OpenReleasePage(HWND hwnd) {
+  const Release release = CurrentRelease();
+  std::string tag = release.tag;
+  for (char c : tag)
+    if (!std::isalnum(uint8_t(c)) && c != '.' && c != '-' && c != '_') return;
+  const std::wstring url = Widen(kReleasePage + tag);
+  Log("update: release page opened: " + Narrow(url));
+  ShellExecuteW(hwnd, L"open", url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+// The NEW VERSION row's A: the install, or its page (the development build, no zip in the release).
+void StartUpdate(HWND hwnd) {
+  if (g_update_state != UpdateState::kAvailable) return;
+  const Release release = CurrentRelease();
+  if (g_dev_build || release.zip_url.empty()) {
+    Log(g_dev_build ? "update: a build folder (build.ninja): its page, no install"
+                    : "update: the release has no zip: its page, no install");
+    OpenReleasePage(hwnd);
+    return;
+  }
+  if (GameRunning()) {
+    Log("update: the game is running, nothing started");
+    g.message = T(kCloseGame);
+    return;
+  }
+  g_update_cancel = false;
+  g_update_done = 0;
+  g_update_total = release.size;
+  g_update_state = UpdateState::kDownloading;
+  std::thread(InstallUpdate, release).detach();
+}
+
+// The changelog screen (g_changelog): the release's text from GitHub, scrolled by the d-pad, the
+// stick, the arrows and the wheel; A (Enter) the update, B (Escape) back to the menu.
+float g_changelog_scroll = 0;  // DIPs from its top, as drawn
+float g_changelog_target = 0;  // where it glides to (keys, wheel, a page)
+float g_changelog_pad = 0;     // DIPs a second from the controller, this tick
+bool g_changelog_dirty = true;  // its text to lay out again (another release, another width)
+WPARAM g_changelog_key = 0;     // the key that closed it, its repeats ignored until let go
+
+bool ChangelogShown() { return g_changelog && g_update_state == UpdateState::kAvailable; }
+
+void ShowChangelog() {
+  if (g_update_state != UpdateState::kAvailable) return;
+  g_changelog = true;
+  g_changelog_scroll = g_changelog_target = 0;
+  g_changelog_dirty = true;
+  g.message.clear();
+  Log(Fmt("update: changelog of %s shown (%zu bytes)", CurrentRelease().tag.c_str(),
+          CurrentRelease().body.size()));
+}
+
+void CloseChangelog(HWND hwnd, bool update) {
+  if (!g_changelog) return;
+  g_changelog = false;
+  Log(update ? "update: confirmed on the changelog" : "update: changelog closed, nothing started");
+  if (update) StartUpdate(hwnd);
+}
+
+// GitHub's Markdown as the changelog's text: headings, bullets, quotes and paragraphs (its soft
+// line breaks joined), **bold**, `code` as its words, [links](address) as their words, kept with
+// their address (a click opens it); each span's kind for its look.
+struct ChangelogSpan {
+  enum Kind { kH1, kH2, kH3, kBold, kQuote, kLink, kImage } kind;
+  uint32_t start, length;
+  std::wstring url;  // a link's, an image's
+  float width = 0;   // an image's own (<img width>), DIPs; 0: its pixels'
+};
+
+// An <img> tag's attribute ("src", "width"), quoted either way.
+std::wstring TagAttribute(const std::wstring& tag, const wchar_t* name) {
+  std::wstring lower = tag;
+  for (wchar_t& c : lower) c = wchar_t(std::towlower(c));
+  const std::wstring key = std::wstring(L" ") + name + L"=";
+  const size_t at = lower.find(key);
+  if (at == std::wstring::npos) return {};
+  size_t begin = at + key.size();
+  if (begin >= tag.size()) return {};
+  const wchar_t quote = tag[begin];
+  if (quote == L'"' || quote == L'\'') {
+    const size_t end = tag.find(quote, begin + 1);
+    return end == std::wstring::npos ? std::wstring() : tag.substr(begin + 1, end - begin - 1);
+  }
+  const size_t end = tag.find_first_of(L" >/", begin);
+  return tag.substr(begin, end == std::wstring::npos ? std::wstring::npos : end - begin);
+}
+
+void ChangelogText(const std::string& markdown, std::wstring& text,
+                   std::vector<ChangelogSpan>& spans) {
+  // A list item (- or * bullet, 1. number) keeps its depth: indented by 2 spaces or more, one
+  // step in.
+  enum Block { kNone, kH1, kH2, kH3, kItem, kQuote, kPara };
+  struct Part {
+    Block kind;
+    std::wstring words;
+    std::wstring mark;  // an item's bullet or number
+    bool nested;
+  };
+  std::vector<Part> blocks;
+  Block current = kNone;
+  size_t start = 0;
+  while (start <= markdown.size()) {
+    size_t end = markdown.find('\n', start);
+    if (end == std::string::npos) end = markdown.size();
+    std::string line = markdown.substr(start, end - start);
+    start = end + 1;
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    const size_t first = line.find_first_not_of(" \t");
+    if (first == std::string::npos) {
+      current = kNone;
+      continue;
+    }
+    const std::wstring rest = Widen(line.substr(first));
+    const size_t level = rest.find_first_not_of(L'#');
+    const size_t digits = rest.find_first_not_of(L"0123456789");
+    if (rest.find_first_not_of(L"-*_ ") == std::wstring::npos && rest.size() >= 3) {
+      current = kNone;  // a rule
+    } else if (rest[0] == L'#' && level <= 6 && (level == rest.size() || rest[level] == L' ')) {
+      const size_t words = rest.find_first_not_of(L" \t", level);
+      blocks.push_back({level == 1 ? kH1 : level == 2 ? kH2 : kH3,
+                        words == std::wstring::npos ? std::wstring() : rest.substr(words), {},
+                        false});
+      current = kNone;
+    } else if (rest.size() > 1 && (rest[0] == L'-' || rest[0] == L'*' || rest[0] == L'+') &&
+               rest[1] == L' ') {
+      blocks.push_back({kItem, rest.substr(2), L"•", first >= 2});
+      current = kItem;
+    } else if (digits != std::wstring::npos && digits > 0 && rest[digits] == L'.' &&
+               digits + 1 < rest.size() && rest[digits + 1] == L' ') {
+      blocks.push_back({kItem, rest.substr(digits + 2), rest.substr(0, digits + 1), first >= 2});
+      current = kItem;
+    } else if (rest[0] == L'>') {
+      const std::wstring quote = rest.substr(rest.size() > 1 && rest[1] == L' ' ? 2 : 1);
+      if (current == kQuote) {
+        blocks.back().words += L"\n" + quote;
+      } else {
+        blocks.push_back({kQuote, quote, {}, false});
+        current = kQuote;
+      }
+    } else if (current == kPara || current == kItem) {
+      blocks.back().words += L" " + rest;
+    } else {
+      blocks.push_back({kPara, rest, {}, false});
+      current = kPara;
+    }
+  }
+  for (size_t b = 0; b < blocks.size(); ++b) {
+    const Part& part = blocks[b];
+    const Block kind = part.kind;
+    const std::wstring& words = part.words;
+    if (b) text += kind == kH1 || kind == kH2 || kind == kH3 || kind == kPara ? L"\n\n" : L"\n";
+    if (kind == kItem) text += (part.nested ? L"        " : L"   ") + part.mark + L"  ";
+    const uint32_t block_start = uint32_t(text.size());
+    // Inline: ** toggles bold, ` is left out, [words](address) gives its words.
+    uint32_t bold_start = 0, link_start = 0;
+    bool bold = false, in_link = false;
+    // An image: alone on its line, one object character (U+FFFC) that DrawChangelog fills.
+    auto image = [&](const std::wstring& url, float width) {
+      if (url.empty()) return;
+      if (!text.empty() && text.back() != L'\n') text += L'\n';
+      spans.push_back({ChangelogSpan::kImage, uint32_t(text.size()), 1, url, width});
+      text += L"\xFFFC\n";
+    };
+    for (size_t i = 0; i < words.size(); ++i) {
+      if (words[i] == L'!' && i + 1 < words.size() && words[i + 1] == L'[' &&
+          words.find(L"](", i) != std::wstring::npos &&
+          words.find(L')', words.find(L"](", i)) != std::wstring::npos) {
+        // ![words](address "title")
+        const size_t open = words.find(L"](", i) + 2, close = words.find(L')', open);
+        std::wstring url = words.substr(open, close - open);
+        if (const size_t space = url.find(L' '); space != std::wstring::npos) url.resize(space);
+        image(url, 0);
+        i = close;
+        continue;
+      }
+      if (words[i] == L'<') {
+        const size_t close = words.find(L'>', i);
+        const bool tag = close != std::wstring::npos && i + 1 < words.size() &&
+                         (std::iswalpha(words[i + 1]) || words[i + 1] == L'/');
+        if (tag) {
+          std::wstring name = words.substr(i + 1, std::min(close, words.find(L' ', i)) - i - 1);
+          for (wchar_t& c : name) c = wchar_t(std::towlower(c));
+          const std::wstring whole = words.substr(i, close - i + 1);
+          if (name == L"img") {
+            image(TagAttribute(whole, L"src"), float(_wtof(TagAttribute(whole, L"width").c_str())));
+          } else if (name == L"br" || name == L"br/") {
+            text += L'\n';
+          }
+          i = close;  // any other tag (<p align>, </p>, <sub>...) left out
+          continue;
+        }
+      }
+      if (words.compare(i, 2, L"**") == 0) {
+        if (bold && text.size() > bold_start)
+          spans.push_back({ChangelogSpan::kBold, bold_start, uint32_t(text.size()) - bold_start});
+        bold = !bold;
+        bold_start = uint32_t(text.size());
+        ++i;
+      } else if (words[i] == L'`') {
+      } else if (words[i] == L']' && i + 1 < words.size() && words[i + 1] == L'(') {
+        const size_t close_paren = words.find(L')', i);
+        if (close_paren == std::wstring::npos) {
+          text += words[i];
+        } else {
+          if (in_link && text.size() > link_start) {
+            spans.push_back({ChangelogSpan::kLink, link_start, uint32_t(text.size()) - link_start,
+                             words.substr(i + 2, close_paren - i - 2)});
+          }
+          in_link = false;
+          i = close_paren;
+        }
+      } else if (words[i] == L'[' && words.find(L"](", i) != std::wstring::npos &&
+                 (words.find(L'[', i + 1) > words.find(L"](", i) ||
+                  words.compare(i + 1, 2, L"![") == 0)) {
+        // A link's opening bracket: its words follow.
+        in_link = true;
+        link_start = uint32_t(text.size());
+      } else {
+        text += words[i];
+      }
+    }
+    if (bold && text.size() > bold_start)
+      spans.push_back({ChangelogSpan::kBold, bold_start, uint32_t(text.size()) - bold_start});
+    // An image last in its block: its line break left to the block's (no empty line under it).
+    if (text.size() > block_start + 1 && text.back() == L'\n' && text[text.size() - 2] == 0xFFFC) {
+      text.pop_back();
+      for (ChangelogSpan& span : spans)
+        span.length = std::min<uint32_t>(span.length, uint32_t(text.size()) - span.start);
+    }
+    const uint32_t length = uint32_t(text.size()) - block_start;
+    if (kind == kH1) spans.push_back({ChangelogSpan::kH1, block_start, length});
+    if (kind == kH2) spans.push_back({ChangelogSpan::kH2, block_start, length});
+    if (kind == kH3) spans.push_back({ChangelogSpan::kH3, block_start, length});
+    if (kind == kQuote) spans.push_back({ChangelogSpan::kQuote, block_start, length});
+  }
+}
+
+std::vector<std::wstring> ChangelogImageUrls(const std::string& markdown) {
+  std::wstring text;
+  std::vector<ChangelogSpan> spans;
+  ChangelogText(markdown, text, spans);
+  std::vector<std::wstring> urls;
+  for (const ChangelogSpan& span : spans)
+    if (span.kind == ChangelogSpan::kImage &&
+        std::find(urls.begin(), urls.end(), span.url) == urls.end())
+      urls.push_back(span.url);
+  return urls;
+}
+
+void BuildRows();
+
+// Each timer tick: what the update's threads did.
+void PollUpdate(HWND hwnd) {
+  const UpdateState state = g_update_state;
+  if (state == g_update_seen) return;
+  g_update_seen = state;
+  if (state == UpdateState::kAvailable) {
+    BuildRows();
+  } else if (state == UpdateState::kFailed) {
+    g.message = T(kUpdateFailed);
+    OpenReleasePage(hwnd);
+    g_update_state = g_update_seen = UpdateState::kAvailable;
+    BuildRows();
+  } else if (state == UpdateState::kInstalled) {
+    // The new launcher, which deletes launcher-update\ (the old one there, this one, gone first).
+    const fs::path exe = g_dir / "PGR4Launcher.exe";
+    std::wstring command = L"\"" + exe.wstring() + L"\" --updated";
+    STARTUPINFOW si = {sizeof(si)};
+    PROCESS_INFORMATION pi = {};
+    if (CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                       g_dir.c_str(), &si, &pi)) {
+      Log("update: new launcher started");
+      AllowSetForegroundWindow(pi.dwProcessId);
+      CloseHandle(pi.hThread);
+      CloseHandle(pi.hProcess);
+      DestroyWindow(hwnd);
+    } else {
+      Log(Fmt("update: new launcher not started (error %lu)", GetLastError()), true);
+      g.message = T(kLaunchFail);
+      // Installed all the same: this launcher goes on, without the row.
+      g_update_state = g_update_seen = UpdateState::kNone;
+      BuildRows();
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------------------------
 // The menu.
 
-enum class Row { kPlay, kVcRedist, kName, kGameDir, kUpdate, kDlc, kLanguage, kNetwork, kVolumetric, kMultithread, kQuit };
+enum class Row { kPlay, kVcRedist, kName, kGameDir, kUpdate, kDlc, kLanguage, kNetwork, kVolumetric, kMultithread, kQuit, kNewVersion };
 
 std::vector<Row> g_rows;
 int g_selected = 0;
@@ -1640,6 +2985,9 @@ void BuildRows() {
   const bool was_ready = had_rows && g_rows.front() == Row::kPlay;
   g_rows.clear();
   if (Ready()) g_rows.push_back(Row::kPlay);
+  // Local change (05/12/2026): a newer release, under PLAY (the selection stays where it was).
+  if (g_update_state != UpdateState::kNone && g_update_state != UpdateState::kInstalled)
+    g_rows.push_back(Row::kNewVersion);
   if (!g.vc_ok) g_rows.push_back(Row::kVcRedist);
   g_rows.push_back(Row::kName);
   g_rows.push_back(Row::kGameDir);
@@ -2010,6 +3358,9 @@ void Activate(HWND hwnd, Row row) {
     case Row::kQuit:
       DestroyWindow(hwnd);
       break;
+    case Row::kNewVersion:
+      ShowChangelog();  // its A starts the update (05/12/2026)
+      break;
   }
   Check();
   BuildRows();
@@ -2179,6 +3530,7 @@ std::wstring RowLabel(Row row) {
     case Row::kVolumetric: return T(kVolumetric);
     case Row::kMultithread: return T(kMultithread);
     case Row::kQuit: return T(kQuit);
+    case Row::kNewVersion: return T(kNewVersion);
   }
   return {};
 }
@@ -2196,6 +3548,9 @@ std::wstring RowHelp(Row row) {
     case Row::kVolumetric: return T(kVolumetricHelp);
     case Row::kMultithread: return T(kMultithreadHelp);
     case Row::kQuit: return T(kQuitHelp);
+    case Row::kNewVersion:
+      return g_dev_build || CurrentRelease().zip_url.empty() ? T(kNewVersionPageHelp)
+                                                             : T(kNewVersionHelp);
   }
   return {};
 }
@@ -2218,6 +3573,8 @@ std::wstring RowValue(Row row) {
                        : T(kAuto);
     case Row::kVolumetric: return g.volumetric ? T(kEffectsOn) : T(kEffectsOff);
     case Row::kMultithread: return g.multithread ? T(kOneOn) : T(kOneOff);
+    case Row::kNewVersion:
+      return L"V" + Widen(g_version) + L"  →  V" + Widen(CurrentRelease().version);
     default: return {};
   }
 }
@@ -2410,7 +3767,7 @@ void DrawHeader() {
   if (g_hover_button == 0) g_render->FillRectangle(kMinimize, Brush(kInk, 0.10f));
   g_render->DrawLine({960, 25}, {972, 25}, Brush(kInk), 1.5f);
   // Local change (24/11/2026): no close while the shaders are prepared (it does nothing then).
-  if (g_precompile || g_show_precompile) return;
+  if (g_precompile || g_show_precompile || UpdateBusy()) return;
   if (g_hover_button == 1) g_render->FillRectangle(kClose, Brush(kRed));
   const D2D1_COLOR_F cross = g_hover_button == 1 ? kWhite : kInk;
   g_render->DrawLine({1004, 19}, {1016, 31}, Brush(cross), 1.5f);
@@ -2582,6 +3939,327 @@ void DrawPrecompile() {
   }
 }
 
+// Local change (05/12/2026): the update's download or install alone, as the precompile step: its
+// name and version, the bar, the megabytes or the files; B cancels the download.
+void DrawUpdate() {
+  const bool installing = g_update_state == UpdateState::kInstalling ||
+                          g_update_state == UpdateState::kInstalled;
+  const uint64_t done = g_update_done, total = g_update_total;
+  const float mid = (166 + g_height) / 2, left = 220, right = kWidth - 220;
+  const float part = std::min(1.0f, float(double(done) / double(std::max<uint64_t>(total, 1))));
+  Text(std::wstring(T(installing ? kInstalling : kDownloading)) + L"  V" +
+           Widen(CurrentRelease().version),
+       g_menu_big.Get(), {0, mid - 64, kWidth, mid - 14}, kInk, DWRITE_TEXT_ALIGNMENT_CENTER);
+  FillSlanted(left, mid, right, mid + 14, 5, Brush(kInk, 0.15f));
+  if (part > 0) FillSlanted(left, mid, left + (right - left) * part, mid + 14, 5, Brush(kRed));
+  if (total) {
+    const std::wstring count =
+        installing ? std::to_wstring(done) + L" / " + std::to_wstring(total)
+                   : std::to_wstring(done >> 20) + L" / " + std::to_wstring(total >> 20) + L" MB";
+    Text(count, g_menu_small.Get(), {0, mid + 24, kWidth, mid + 52}, kInk,
+         DWRITE_TEXT_ALIGNMENT_CENTER);
+  }
+  if (!installing) {
+    const float x = kHelpRight - 32 - TextWidth(T(kCancel), g_menu.Get());
+    DrawButtonHint(x, g_hints_y, L"B", kRed, T(kCancel));
+  }
+}
+
+// Local change (05/12/2026, Tazz: « j'avais demandé à voir le changelog et de valider pour mettre
+// à jour »): the release's changelog, under its title and version, in a white panel scrolled
+// inside; A (UPDATE) starts the update, B (BACK) the menu again.
+ComPtr<IDWriteTextFormat> g_changelog_format;
+ComPtr<IDWriteTextLayout> g_changelog_layout;
+std::vector<ChangelogSpan> g_changelog_spans;
+float g_changelog_max = 0;               // the most it scrolls
+D2D1_RECT_F g_changelog_hints[2] = {};  // A's and B's hints, for the mouse
+// For the mouse too: where the text was drawn (its top left, the clip), the scroll bar's track
+// and thumb (empty when the text fits), the thumb dragged (its grip from its top).
+D2D1_POINT_2F g_changelog_origin = {};
+D2D1_RECT_F g_changelog_clip = {}, g_changelog_track = {}, g_changelog_thumb = {};
+bool g_changelog_drag = false;
+float g_changelog_grip = 0;
+
+int g_changelog_images_seen = -1;  // g_images_version laid out
+
+// An image in the changelog's text: DirectWrite keeps its room on its line, D2D's text renderer
+// asks it to draw itself there (the layout's origin included); its bitmap made from the decoded
+// pixels for each target drawn on (the window's, --render's), as LogoBitmap.
+class ChangelogPicture final : public IDWriteInlineObject {
+ public:
+  ChangelogPicture(std::shared_ptr<const ChangelogImage> image, float width, float height,
+                   float line)
+      : image_(std::move(image)), width_(width), height_(height), line_(width > 0 ? line : 0) {}
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) noexcept override {
+    if (id == __uuidof(IUnknown) || id == __uuidof(IDWriteInlineObject)) {
+      *out = static_cast<IDWriteInlineObject*>(this);
+      AddRef();
+      return S_OK;
+    }
+    *out = nullptr;
+    return E_NOINTERFACE;
+  }
+  ULONG STDMETHODCALLTYPE AddRef() noexcept override { return ULONG(++refs_); }
+  ULONG STDMETHODCALLTYPE Release() noexcept override {
+    const long left = --refs_;
+    if (!left) delete this;
+    return ULONG(left);
+  }
+  HRESULT STDMETHODCALLTYPE Draw(void*, IDWriteTextRenderer*, FLOAT x, FLOAT y, BOOL, BOOL,
+                                 IUnknown*) noexcept override {
+    if (!image_ || image_->pixels.empty() || width_ <= 0) return S_OK;
+    if (made_for_ != g_render) {
+      made_for_ = g_render;
+      bitmap_.Reset();
+      g_render->CreateBitmap(
+          D2D1::SizeU(image_->width, image_->height), image_->pixels.data(), image_->width * 4,
+          D2D1::BitmapProperties(
+              D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)),
+          &bitmap_);
+    }
+    if (bitmap_) {
+      x += (line_ - width_) / 2;  // centred on its line (Tazz, 05/12/2026)
+      g_render->DrawBitmap(bitmap_.Get(), {x, y, x + width_, y + height_}, 1.0f,
+                           D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+    }
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetMetrics(DWRITE_INLINE_OBJECT_METRICS* m) noexcept override {
+    *m = {line_, height_, height_, FALSE};  // the whole line: the image alone on it
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetOverhangMetrics(DWRITE_OVERHANG_METRICS* o) noexcept override {
+    *o = {};
+    return S_OK;
+  }
+  HRESULT STDMETHODCALLTYPE GetBreakConditions(DWRITE_BREAK_CONDITION* before,
+                                               DWRITE_BREAK_CONDITION* after) noexcept override {
+    *before = *after = DWRITE_BREAK_CONDITION_NEUTRAL;
+    return S_OK;
+  }
+
+ private:
+  std::atomic<long> refs_{1};
+  std::shared_ptr<const ChangelogImage> image_;
+  float width_, height_, line_;  // the image's size, its line's width
+  ID2D1RenderTarget* made_for_ = nullptr;
+  ComPtr<ID2D1Bitmap> bitmap_;
+};
+
+D2D1_RECT_F ChangelogBox() { return {kMenuLeft - 14, 222, kHelpRight, g_hints_y - 14}; }
+
+// Keys, the wheel, a page: where the text glides to (ChangelogTick).
+void ScrollChangelog(float by) {
+  g_changelog_target = std::clamp(g_changelog_target + by, 0.0f, g_changelog_max);
+}
+
+// Each timer tick, by the time gone (not by tick: the same at any timer rate, Tazz's rule 2): the
+// controller's speed moves the text at once, the target is reached by an ease of some 50 ms.
+void ChangelogTick() {
+  static LARGE_INTEGER frequency = {}, last = {};
+  LARGE_INTEGER now;
+  QueryPerformanceCounter(&now);
+  if (!frequency.QuadPart) QueryPerformanceFrequency(&frequency);
+  const float dt = last.QuadPart ? std::min(0.1f, float(double(now.QuadPart - last.QuadPart) /
+                                                        double(frequency.QuadPart)))
+                                 : 0.0f;
+  last = now;
+  if (!ChangelogShown() || g_changelog_drag) return;
+  if (g_changelog_pad != 0) {
+    g_changelog_target = std::clamp(g_changelog_target + g_changelog_pad * dt, 0.0f, g_changelog_max);
+    g_changelog_scroll = g_changelog_target;
+    return;
+  }
+  const float gap = g_changelog_target - g_changelog_scroll;
+  g_changelog_scroll = std::abs(gap) < 0.5f ? g_changelog_target
+                                            : g_changelog_scroll + gap * (1 - std::exp(-dt * 20));
+}
+
+void DrawChangelog() {
+  const Release release = CurrentRelease();
+  const D2D1_RECT_F box = ChangelogBox();
+  const float pad = 20, bar = 10, width = box.right - box.left - 2 * pad - bar;
+  if (g_changelog_dirty || !g_changelog_layout || g_changelog_images_seen != g_images_version) {
+    g_changelog_dirty = false;
+    g_changelog_images_seen = g_images_version;
+    if (!g_changelog_format) {
+      g_changelog_format =
+          Format(L"Segoe UI", DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, 16);
+      g_changelog_format->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+      g_changelog_format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+      g_changelog_format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_LEADING);
+    }
+    std::wstring text;
+    g_changelog_spans.clear();
+    ChangelogText(release.body, text, g_changelog_spans);
+    g_changelog_layout.Reset();
+    g_dwrite->CreateTextLayout(text.c_str(), UINT32(text.size()), g_changelog_format.Get(), width,
+                               100000, &g_changelog_layout);
+    for (const ChangelogSpan& span : g_changelog_spans) {
+      const DWRITE_TEXT_RANGE range = {span.start, span.length};
+      switch (span.kind) {
+        case ChangelogSpan::kH1:
+          g_changelog_layout->SetFontSize(25, range);
+          g_changelog_layout->SetFontWeight(DWRITE_FONT_WEIGHT_BLACK, range);
+          g_changelog_layout->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
+          break;
+        case ChangelogSpan::kH2:
+          g_changelog_layout->SetFontSize(21, range);
+          g_changelog_layout->SetFontWeight(DWRITE_FONT_WEIGHT_BLACK, range);
+          g_changelog_layout->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
+          break;
+        case ChangelogSpan::kH3:
+          g_changelog_layout->SetFontSize(18, range);
+          g_changelog_layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
+          break;
+        case ChangelogSpan::kBold:
+          g_changelog_layout->SetFontWeight(DWRITE_FONT_WEIGHT_BOLD, range);
+          break;
+        case ChangelogSpan::kQuote:
+          g_changelog_layout->SetFontStyle(DWRITE_FONT_STYLE_ITALIC, range);
+          break;
+        case ChangelogSpan::kLink:
+          // Words underlined; a link around an image not (its line's whole width would be).
+          if (text.find(L'\xFFFC', span.start) >= span.start + span.length)
+            g_changelog_layout->SetUnderline(TRUE, range);
+          break;
+        case ChangelogSpan::kImage: {
+          // Its own size (or <img width>), within the text's width and the panel's height;
+          // nothing until it is fetched (or when it failed).
+          std::shared_ptr<const ChangelogImage> image;
+          {
+            std::lock_guard lock(g_images_mutex);
+            for (const auto& i : g_images)
+              if (i->url == span.url) image = i;
+          }
+          float w = 0, h = 0;
+          if (image && !image->pixels.empty()) {
+            const float most_h = box.bottom - box.top - 2 * 14 - 8;
+            w = std::min(float(image->width), width - 2);
+            if (span.width > 0) w = std::min(w, span.width);
+            h = w * float(image->height) / float(image->width);
+            if (h > most_h) {
+              h = most_h;
+              w = h * float(image->width) / float(image->height);
+            }
+          }
+          ComPtr<IDWriteInlineObject> picture;
+          picture.Attach(new ChangelogPicture(image, w, h, width - 1));
+          g_changelog_layout->SetInlineObject(picture.Get(), range);
+          break;
+        }
+      }
+    }
+  }
+  // The title and the version, as the menu's rows.
+  const std::wstring title = T(kWhatsNew);
+  Text(title, g_menu_big.Get(), {kMenuLeft, 168, kHelpRight, 214}, kInk);
+  Text(L"V" + Widen(g_version) + L"  →  V" + Widen(release.version), g_menu.Get(),
+       {kMenuLeft + TextWidth(title, g_menu_big.Get()) + 24, 168, kHelpRight, 214}, kRed);
+  // The text, clipped to its panel; the # headings in the ink of the screen's title (Tazz,
+  // 05/12/2026: « ces titres-là de la même couleur que UPDATE »), the others and the links red.
+  FillSlanted(box.left, box.top, box.right, box.bottom, 0, Brush(kWhite, 0.75f));
+  DWRITE_TEXT_METRICS metrics = {};
+  if (g_changelog_layout) g_changelog_layout->GetMetrics(&metrics);
+  const float view = box.bottom - box.top - 2 * 14;
+  g_changelog_max = std::max(0.0f, metrics.height - view);
+  g_changelog_scroll = std::clamp(g_changelog_scroll, 0.0f, g_changelog_max);
+  g_changelog_target = std::clamp(g_changelog_target, 0.0f, g_changelog_max);
+  if (g_changelog_layout) {
+    ComPtr<ID2D1SolidColorBrush> red;
+    g_render->CreateSolidColorBrush(kRed, &red);
+    for (const ChangelogSpan& span : g_changelog_spans) {
+      if (span.kind == ChangelogSpan::kH2 || span.kind == ChangelogSpan::kH3 ||
+          span.kind == ChangelogSpan::kLink) {
+        g_changelog_layout->SetDrawingEffect(red.Get(), {span.start, span.length});
+      }
+    }
+    g_changelog_clip = {box.left, box.top + 4, box.right, box.bottom - 4};
+    g_changelog_origin = {box.left + pad, box.top + 14 - g_changelog_scroll};
+    g_render->PushAxisAlignedClip(g_changelog_clip, D2D1_ANTIALIAS_MODE_ALIASED);
+    g_render->DrawTextLayout(g_changelog_origin, g_changelog_layout.Get(), Brush(kInk));
+    g_render->PopAxisAlignedClip();
+    // The red brush belongs to this target: dropped from the layout before the next one.
+    for (const ChangelogSpan& span : g_changelog_spans)
+      g_changelog_layout->SetDrawingEffect(nullptr, {span.start, span.length});
+  }
+  // The scroll bar: the thumb dragged, or the track clicked (the mouse: WndProc).
+  g_changelog_track = g_changelog_thumb = {};
+  if (g_changelog_max > 0) {
+    const float top = box.top + 14, bottom = box.bottom - 14, x = box.right - pad / 2 - bar;
+    const float thumb = std::max(30.0f, (bottom - top) * view / metrics.height);
+    const float y = top + (bottom - top - thumb) * g_changelog_scroll / g_changelog_max;
+    g_changelog_track = {x - 1, top, x + 7, bottom};
+    g_changelog_thumb = {x - 1, y, x + 7, y + thumb};
+    g_render->FillRectangle({x + 1, top, x + 5, bottom}, Brush(kInk, 0.12f));
+    g_render->FillRectangle(g_changelog_thumb, Brush(g_changelog_drag ? kDarkRed : kRed));
+  }
+  // A: the update; B: back.
+  const float b_width = 32 + TextWidth(T(kReturn), g_menu.Get());
+  const float a_width = 32 + TextWidth(T(kInstallUpdate), g_menu.Get());
+  const float b_x = kHelpRight - b_width, a_x = b_x - 22 - a_width;
+  DrawButtonHint(a_x, g_hints_y, L"A", kGreen, T(kInstallUpdate));
+  DrawButtonHint(b_x, g_hints_y, L"B", kRed, T(kReturn));
+  g_changelog_hints[0] = {a_x, g_hints_y - 4, a_x + a_width, g_hints_y + 30};
+  g_changelog_hints[1] = {b_x, g_hints_y - 4, b_x + b_width, g_hints_y + 30};
+}
+
+bool Inside(D2D1_RECT_F r, D2D1_POINT_2F p);
+
+// The link under a point of the changelog's text, if any.
+const ChangelogSpan* ChangelogLinkAt(D2D1_POINT_2F p) {
+  if (!g_changelog_layout || !Inside(g_changelog_clip, p)) return nullptr;
+  BOOL trailing = FALSE, inside = FALSE;
+  DWRITE_HIT_TEST_METRICS hit = {};
+  g_changelog_layout->HitTestPoint(p.x - g_changelog_origin.x, p.y - g_changelog_origin.y,
+                                   &trailing, &inside, &hit);
+  if (!inside) return nullptr;
+  for (const ChangelogSpan& span : g_changelog_spans) {
+    if (span.kind == ChangelogSpan::kLink && hit.textPosition >= span.start &&
+        hit.textPosition < span.start + span.length) {
+      return &span;
+    }
+  }
+  return nullptr;
+}
+
+// The scroll bar's track, a little wider for the mouse.
+bool ChangelogBarAt(D2D1_POINT_2F p) {
+  if (g_changelog_track.bottom <= g_changelog_track.top) return false;
+  const D2D1_RECT_F r = {g_changelog_track.left - 8, g_changelog_track.top,
+                         g_changelog_track.right + 8, g_changelog_track.bottom};
+  return Inside(r, p);
+}
+
+// The thumb's top at y less its grip: the scroll from its place on the track.
+void ChangelogDragTo(float y) {
+  const float room = (g_changelog_track.bottom - g_changelog_track.top) -
+                     (g_changelog_thumb.bottom - g_changelog_thumb.top);
+  if (room <= 0) return;
+  const float part = (y - g_changelog_grip - g_changelog_track.top) / room;
+  g_changelog_scroll = g_changelog_target = std::clamp(part, 0.0f, 1.0f) * g_changelog_max;
+}
+
+// A link of the changelog opened in the browser: web addresses only.
+void OpenChangelogLink(HWND hwnd, const ChangelogSpan& link) {
+  if (link.url.rfind(L"https://", 0) != 0 && link.url.rfind(L"http://", 0) != 0) {
+    Log("update: changelog link not opened (not a web address): " + Narrow(link.url), true);
+    return;
+  }
+  Log("update: changelog link opened: " + Narrow(link.url));
+  ShellExecuteW(hwnd, L"open", link.url.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+}
+
+// Each timer tick: the changelog shown on its own the first time a newer version is offered,
+// unless the player is typing a name or the shaders are being prepared (then once that is done).
+void AutoShowChangelog() {
+  if (!g_changelog_auto || g_update_state != UpdateState::kAvailable) return;
+  if (g_editing || g_precompile || g_show_precompile) return;
+  g_changelog_auto = false;
+  Log("update: a newer version offered: its changelog shown on its own");
+  ShowChangelog();
+}
+
 void DrawFooter() {
   const std::wstring help = !g.message.empty() ? g.message
                            : g_editing         ? std::wstring(T(kNameEditHelp))
@@ -2603,6 +4281,11 @@ void DrawFooter() {
     DrawButtonHint(x, g_hints_y, hints[i].letter, hints[i].color, T(hints[i].label));
     x -= 22;
   }
+  // The launcher's installed version, on the left of the hints' line (Tazz, 05/12/2026: then
+  // « plus petit et en noir »): the menu's small size, in the hints' ink, centred on their line;
+  // g_version, the one the update check compares.
+  Text(L"V" + Widen(g_version), g_menu_small.Get(), {kMenuLeft, g_hints_y - 4, x, g_hints_y + 30},
+       kInk);
 }
 
 void Draw() {
@@ -2611,6 +4294,14 @@ void Draw() {
   DrawHeader();
   if (g_precompile || g_show_precompile) {  // local change (24/11/2026): the step alone
     DrawPrecompile();
+    return;
+  }
+  if (UpdateBusy()) {  // local change (05/12/2026): the update's step alone
+    DrawUpdate();
+    return;
+  }
+  if (g_changelog && g_update_state == UpdateState::kAvailable) {  // local change (05/12/2026)
+    DrawChangelog();
     return;
   }
   DrawMenu();
@@ -2718,14 +4409,98 @@ struct Pad {
 bool g_sdl = false;
 SDL_Gamepad* g_gamepad = nullptr;
 
+// Local change (08/12/2026, Tazz: « Relâcher les gâchettes dès que le jeu détecte la DualSense »,
+// « Oui, vas-y »): a DualSense keeps the last adaptive-trigger effect it was sent while it stays on.
+// The game frees its triggers only when its window closes (SDLInputDriver::OnClosing, the SDK's
+// sdl_input_driver.cpp); a game stopped otherwise (Stop-Process -Force, a crash, the task manager)
+// leaves them hard, up to the next race. Every DualSense the launcher sees (at its start, and each
+// one connected while it is open) is sent once the same free report as the game's: enable bits
+// 0x0c (both triggers), each trigger's mode 0x05 (pgr4_haptics.cpp Release(); SDL's
+// DS5EffectsState_t: the right trigger's effect at 10, the left's at 21; 47 bytes). Kept open while
+// the launcher runs (SDL sends the report from its rumble thread). Not while pgr4.exe runs (the
+// game's own effect, sent again only when it changes, or the shaders' precompile): looked at again
+// once a second, the pad freed once it has stopped. Off: pgr4_launcher_free_triggers = false in
+// pgr4.toml (read at the launcher's start, once its folder and log are known).
+bool g_free_triggers = false;
+std::vector<std::pair<SDL_JoystickID, SDL_Gamepad*>> g_freed;
+
+void FreeDualSenseTriggers() {
+  if (!g_free_triggers) return;
+  int count = 0;
+  SDL_JoystickID* ids = SDL_GetGamepads(&count);
+  // Those gone: closed, so one connected again is freed again.
+  for (size_t i = 0; i < g_freed.size();) {
+    bool here = false;
+    for (int k = 0; ids && k < count; ++k) here = here || ids[k] == g_freed[i].first;
+    if (!here) {
+      if (g_freed[i].second) SDL_CloseGamepad(g_freed[i].second);
+      g_freed.erase(g_freed.begin() + i);
+    } else {
+      ++i;
+    }
+  }
+  for (int i = 0; ids && i < count; ++i) {
+    const SDL_JoystickID id = ids[i];
+    if (SDL_GetGamepadTypeForID(id) != SDL_GAMEPAD_TYPE_PS5) continue;
+    bool done = false;
+    for (const auto& f : g_freed) done = done || f.first == id;
+    if (done) continue;
+    // The game running: not now (a process list once a second at most).
+    static ULONGLONG game_checked = 0;
+    static bool game_running = false, game_logged = false;
+    const ULONGLONG now = GetTickCount64();
+    if (game_checked == 0 || now - game_checked >= 1000) {
+      game_checked = now;
+      game_running = GameRunning();
+    }
+    if (game_running) {
+      if (!game_logged) Log(Fmt("DualSense %u: pgr4.exe runs, its triggers left to it for now", unsigned(id)));
+      game_logged = true;
+      continue;
+    }
+    game_logged = false;
+    SDL_Gamepad* pad = SDL_OpenGamepad(id);
+    if (!pad) {
+      Log(Fmt("DualSense %u: not opened to free its triggers: %s", unsigned(id), SDL_GetError()), true);
+      g_freed.emplace_back(id, nullptr);
+      continue;
+    }
+    uint8_t report[47] = {};
+    report[0] = 0x0c;   // both triggers' effects
+    report[10] = 0x05;  // the right trigger: free
+    report[21] = 0x05;  // the left trigger: free
+    const bool ok = SDL_SendGamepadEffect(pad, report, int(sizeof(report)));
+    const SDL_JoystickConnectionState link = SDL_GetGamepadConnectionState(pad);
+    const char* name = SDL_GetGamepadName(pad);
+    Log(Fmt("DualSense %u (%s, %s): triggers freed (0x0c, R2 0x05, L2 0x05): %s%s", unsigned(id),
+            name ? name : "?",
+            link == SDL_JOYSTICK_CONNECTION_WIRED      ? "USB"
+            : link == SDL_JOYSTICK_CONNECTION_WIRELESS ? "Bluetooth"
+                                                       : "connection unknown",
+            ok ? "sent" : "refused: ", ok ? "" : SDL_GetError()), !ok);
+    g_freed.emplace_back(id, pad);
+  }
+  SDL_free(ids);
+}
+
 void InitPads() {
   SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
   g_sdl = SDL_Init(SDL_INIT_GAMEPAD);
 }
 
+// After pgr4.toml and the log (g_dir): the switch, then the DualSenses already connected.
+void InitFreeTriggers() {
+  g_free_triggers = g_sdl && ReadSetting("pgr4_launcher_free_triggers") != "false";
+  Log(g_free_triggers ? "DualSense triggers freed when seen (pgr4_launcher_free_triggers)"
+                      : g_sdl ? "DualSense triggers not freed (pgr4_launcher_free_triggers = false)"
+                              : "DualSense triggers not freed (SDL not started)");
+  FreeDualSenseTriggers();
+}
+
 // The first gamepad's buttons, as XInput's; false without one.
 bool ReadSdlPad(WORD& buttons, SHORT& lx, SHORT& ly) {
   SDL_UpdateGamepads();
+  FreeDualSenseTriggers();  // each DualSense connected since
   if (g_gamepad && !SDL_GamepadConnected(g_gamepad)) {
     SDL_CloseGamepad(g_gamepad);
     g_gamepad = nullptr;
@@ -2833,6 +4608,37 @@ void PollPad(HWND hwnd) {
   g_pad.buttons = buttons;
   // Local change (24/11/2026): nothing while the shaders are prepared (g_precompile), the game next.
   if (g_precompile) return;
+  // Local change (05/12/2026): during the update only B, which cancels its download.
+  if (UpdateBusy()) {
+    if ((act & XINPUT_GAMEPAD_B) && g_update_state == UpdateState::kDownloading)
+      g_update_cancel = true;
+    return;
+  }
+  // Local change (05/12/2026, Tazz: « le scroll à la manette est pas fluide »): the changelog
+  // scrolled smoothly while the stick or the d-pad is held, as fast as the stick is pushed
+  // (ChangelogTick moves it by the time gone); left and right a page; A the update, B back.
+  if (ChangelogShown()) {
+    const D2D1_RECT_F box = ChangelogBox();
+    const float page = box.bottom - box.top - 60;
+    constexpr float kFastest = 1100;  // DIPs a second, stick all the way or d-pad
+    constexpr SHORT kStickDead = 7000;
+    if (ly > kStickDead || ly < -kStickDead) {
+      const float push = (std::abs(float(ly)) - kStickDead) / (32767.0f - kStickDead);
+      g_changelog_pad = (ly > 0 ? -1.0f : 1.0f) * kFastest * std::min(1.0f, push * push);
+    } else if (buttons & XINPUT_GAMEPAD_DPAD_UP) {
+      g_changelog_pad = -kFastest * 0.7f;
+    } else if (buttons & XINPUT_GAMEPAD_DPAD_DOWN) {
+      g_changelog_pad = kFastest * 0.7f;
+    }
+    if (act & XINPUT_GAMEPAD_DPAD_LEFT) ScrollChangelog(-page);
+    if (act & XINPUT_GAMEPAD_DPAD_RIGHT) ScrollChangelog(page);
+    if (act & XINPUT_GAMEPAD_A) {
+      CloseChangelog(hwnd, true);
+    } else if (act & XINPUT_GAMEPAD_B) {
+      CloseChangelog(hwnd, false);
+    }
+    return;
+  }
   if (g_editing) {
     if (act & XINPUT_GAMEPAD_DPAD_UP) EditCycle(1);
     if (act & XINPUT_GAMEPAD_DPAD_DOWN) EditCycle(-1);
@@ -2860,7 +4666,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       g_time += 0.016;
       PollPrecompile(hwnd);
       if (!IsWindow(hwnd)) return 0;
+      PollUpdate(hwnd);  // local change (05/12/2026)
+      if (!IsWindow(hwnd)) return 0;
       CheckPad();
+      g_changelog_pad = 0;  // local change (05/12/2026): set again by PollPad while held
       // Local change (pgr4 project): --autostart, for some 5 seconds at most: a check still
       // missing then (no controller, say) leaves the launcher open, as PLAY would.
       if (g_autostart_ticks > 0) {
@@ -2873,6 +4682,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       }
       if (GetForegroundWindow() == hwnd) PollPad(hwnd);
       if (!IsWindow(hwnd)) return 0;
+      AutoShowChangelog();  // local change (05/12/2026): the changelog on its own, its scroll
+      ChangelogTick();
       FitWindow(hwnd);  // local change (24/11/2026): the rows changed, the help's room with them
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
@@ -2905,9 +4716,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     }
     case WM_MOUSEMOVE: {
       const D2D1_POINT_2F p = ToDips(lparam);
+      if (g_changelog_drag) {  // local change (05/12/2026): the changelog's thumb dragged
+        ChangelogDragTo(p.y);
+        return 0;
+      }
       g_hover_button = Inside(kMinimize, p) ? 0 : Inside(kClose, p) ? 1 : -1;
       const int row = RowAt(p);
-      if (!g_editing && !g_precompile && row >= 0 && row != g_selected) {
+      if (!g_editing && !g_precompile && !UpdateBusy() && !ChangelogShown() && row >= 0 &&
+          row != g_selected) {
         g.message.clear();
         g_selected = row;
       }
@@ -2918,16 +4734,66 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     case WM_MOUSELEAVE:
       g_hover_button = -1;
       return 0;
+    case WM_LBUTTONDOWN: {
+      // Local change (05/12/2026, Tazz: « la barre de scroll ne marche pas à la souris »): the
+      // changelog's thumb taken (where it was gripped), or the track pressed: the thumb's middle
+      // there, then dragged.
+      const D2D1_POINT_2F p = ToDips(lparam);
+      if (!ChangelogShown() || !ChangelogBarAt(p)) break;  // as before: DefWindowProcW
+      g_changelog_drag = true;
+      if (p.y >= g_changelog_thumb.top && p.y < g_changelog_thumb.bottom) {
+        g_changelog_grip = p.y - g_changelog_thumb.top;
+      } else {
+        g_changelog_grip = (g_changelog_thumb.bottom - g_changelog_thumb.top) / 2;
+        ChangelogDragTo(p.y);
+      }
+      SetCapture(hwnd);
+      return 0;
+    }
+    case WM_CAPTURECHANGED:
+      g_changelog_drag = false;  // local change (05/12/2026)
+      break;
+    case WM_SETCURSOR:
+      // Local change (05/12/2026): the hand over the changelog's links, its scroll bar, its hints.
+      if (LOWORD(lparam) == HTCLIENT && ChangelogShown()) {
+        POINT pt;
+        GetCursorPos(&pt);
+        ScreenToClient(hwnd, &pt);
+        const D2D1_POINT_2F p = {pt.x * 96.0f / g_dpi, pt.y * 96.0f / g_dpi};
+        if (g_changelog_drag || ChangelogLinkAt(p) || ChangelogBarAt(p) ||
+            Inside(g_changelog_hints[0], p) || Inside(g_changelog_hints[1], p)) {
+          SetCursor(LoadCursorW(nullptr, IDC_HAND));
+          return TRUE;
+        }
+      }
+      break;
     case WM_LBUTTONUP: {
       const D2D1_POINT_2F p = ToDips(lparam);
+      if (g_changelog_drag) {  // local change (05/12/2026): the thumb let go, nothing clicked
+        g_changelog_drag = false;
+        ReleaseCapture();
+        return 0;
+      }
       if (Inside(kMinimize, p)) {
         ShowWindow(hwnd, SW_MINIMIZE);
         return 0;
       }
-      // Local change (24/11/2026): while the shaders are prepared, minimizing only.
-      if (g_precompile) return 0;
+      // Local change (24/11/2026): while the shaders are prepared, minimizing only (and during
+      // the update: 05/12/2026).
+      if (g_precompile || UpdateBusy()) return 0;
       if (Inside(kClose, p)) {
         DestroyWindow(hwnd);
+        return 0;
+      }
+      // Local change (05/12/2026): on the changelog, its two hints and its links only.
+      if (ChangelogShown()) {
+        if (Inside(g_changelog_hints[0], p)) {
+          CloseChangelog(hwnd, true);
+        } else if (Inside(g_changelog_hints[1], p)) {
+          CloseChangelog(hwnd, false);
+        } else if (const ChangelogSpan* link = ChangelogLinkAt(p)) {
+          OpenChangelogLink(hwnd, *link);
+        }
         return 0;
       }
       const int row = RowAt(p);
@@ -2952,6 +4818,44 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       return 0;
     case WM_KEYDOWN:
       if (g_precompile) return 0;  // local change (24/11/2026): the shaders being prepared
+      // Local change (05/12/2026): during the update only Escape, which cancels its download.
+      if (UpdateBusy()) {
+        if (wparam == VK_ESCAPE && g_update_state == UpdateState::kDownloading)
+          g_update_cancel = true;
+        return 0;
+      }
+      // Local change (05/12/2026): the changelog: arrows, page keys and Home/End scroll it;
+      // Enter (Space) the update, Escape (Backspace) back; a held key's repeats do nothing, here
+      // and in the menu after it (Escape there would close the launcher).
+      if (wparam == g_changelog_key && (lparam & (1 << 30))) return 0;
+      if (ChangelogShown()) {
+        const D2D1_RECT_F box = ChangelogBox();
+        const float page = box.bottom - box.top - 60;
+        const bool repeat = (lparam & (1 << 30)) != 0;
+        switch (wparam) {
+          case VK_UP: ScrollChangelog(-48); break;
+          case VK_DOWN: ScrollChangelog(48); break;
+          case VK_PRIOR: ScrollChangelog(-page); break;
+          case VK_NEXT: ScrollChangelog(page); break;
+          case VK_HOME: ScrollChangelog(-1e9f); break;
+          case VK_END: ScrollChangelog(1e9f); break;
+          case VK_RETURN:
+          case VK_SPACE:
+            if (!repeat) {
+              g_changelog_key = wparam;
+              CloseChangelog(hwnd, true);
+            }
+            break;
+          case VK_ESCAPE:
+          case VK_BACK:
+            if (!repeat) {
+              g_changelog_key = wparam;
+              CloseChangelog(hwnd, false);
+            }
+            break;
+        }
+        return 0;
+      }
       if (g_editing) {
         switch (wparam) {
           case VK_LEFT: EditMove(-1); break;
@@ -2980,6 +4884,23 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         case VK_ESCAPE: DestroyWindow(hwnd); break;
       }
       return 0;
+    case WM_KEYUP:
+      if (wparam == g_changelog_key) g_changelog_key = 0;  // local change (05/12/2026)
+      return 0;
+    case WM_MOUSEWHEEL:  // local change (05/12/2026): the changelog scrolled
+      if (ChangelogShown()) {
+        ScrollChangelog(-float(GET_WHEEL_DELTA_WPARAM(wparam)) / WHEEL_DELTA * 60);
+        return 0;
+      }
+      break;
+    case WM_CLOSE:
+      // Local change (05/12/2026): Alt+F4 during the update cancels its download, and waits
+      // for its install (half the files moved would leave the game broken).
+      if (UpdateBusy()) {
+        if (g_update_state == UpdateState::kDownloading) g_update_cancel = true;
+        return 0;
+      }
+      break;
     case WM_DESTROY:
       PostQuitMessage(0);
       return 0;
@@ -3022,17 +4943,57 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
   }
   g_dir = fs::path(exe).parent_path();
 
+  // Local change (05/12/2026): the update's flags. --updated: started by an install;
+  // --update_test_version=<version>: this launcher taken for that version; --update_test_url=<url>:
+  // the check asks that address (an unreachable one: offline); --update_test_body=<file>: that
+  // Markdown file as the release's text (its images, say).
+  bool autostart = false;
+  {
+    int count = 0;
+    wchar_t** args = CommandLineToArgvW(GetCommandLineW(), &count);
+    for (int i = 1; i < count; ++i) {
+      const std::wstring arg = args[i];
+      const std::wstring version = L"--update_test_version=", url = L"--update_test_url=";
+      if (arg == L"--updated") g_updated = true;
+      if (arg == L"--autostart") autostart = true;
+      if (arg.rfind(version, 0) == 0) g_version = Narrow(arg.substr(version.size()));
+      if (arg.rfind(url, 0) == 0) g_update_url = arg.substr(url.size());
+      if (arg.rfind(L"--update_test_body=", 0) == 0) g_test_body = arg.substr(19);
+    }
+    LocalFree(args);
+  }
+  {
+    std::error_code ec;
+    g_dev_build = fs::exists(g_dir / "build.ninja", ec);
+  }
+
   D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, g_d2d.GetAddressOf());
   DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                       reinterpret_cast<IUnknown**>(g_dwrite.GetAddressOf()));
   CreateFormats();
   WriteDefaultToml();
   Load();
+  g_update_check = ReadSetting("pgr4_launcher_update_check") != "false";
+  if (g_update_check) {
+    Log("launcher " PGR4_VERSION + std::string(g_version != PGR4_VERSION ? " (taken for " + g_version + ")" : "") +
+        (g_dev_build ? ", a build folder: no install" : "") + (g_updated ? ", started by an update" : ""));
+  }
+  InitFreeTriggers();
   BuildRows();
 
   int argc = 0;
   wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
   if (argc >= 3 && std::wstring(argv[1]) == L"--render") {
+    // Local change (05/12/2026): the check done first (its row drawn); a sixth argument "update":
+    // the download's step as it shows, half done.
+    if (g_update_check) CheckForUpdate();
+    if (argc >= 6 && std::wstring(argv[5]) == L"update" &&
+        g_update_state == UpdateState::kAvailable) {
+      g_update_total = CurrentRelease().size;
+      g_update_done = g_update_total / 2;
+      g_update_state = UpdateState::kDownloading;
+    }
+    BuildRows();
     if (argc >= 4) g_selected = std::clamp(_wtoi(argv[3]), 0, int(g_rows.size()) - 1);
     if (argc >= 5) {
       g.language = std::clamp(_wtoi(argv[4]), 0, int(std::size(kLanguages)) - 1);
@@ -3044,6 +5005,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
       g_show_precompile = true;
       g_precompile_done = 1820;
       g_precompile_total = 3639;
+    }
+    // Local change (05/12/2026): "changelog": the update's changelog, a seventh argument its
+    // scroll (DIPs; past its end: its end).
+    if (argc >= 6 && std::wstring(argv[5]) == L"changelog") {
+      ShowChangelog();
+      if (argc >= 7) g_changelog_scroll = g_changelog_target = float(_wtof(argv[6]));
     }
     const bool ok = RenderToPng(argv[2]);
     CoUninitialize();
@@ -3088,6 +5055,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
       WaitForGameExit();
       g_autostart_ticks = 300;
     }
+  // Local change (05/12/2026): the check for a newer release, the window already shown and never
+  // waiting for it (not with --autostart: the game follows at once).
+  if (g_update_check && !autostart) std::thread(CheckForUpdate).detach();
 
   MSG msg;
   while (GetMessageW(&msg, nullptr, 0, 0)) {
@@ -3095,5 +5065,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     DispatchMessageW(&msg);
   }
   CoUninitialize();
+  // Local change (05/12/2026): a check still waiting for GitHub is ended with the process, before
+  // the globals it uses are destroyed.
+  if (g_update_threads) ExitProcess(0);
   return 0;
 }

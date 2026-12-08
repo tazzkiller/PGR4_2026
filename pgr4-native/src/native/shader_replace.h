@@ -93,6 +93,30 @@ class ShaderReplacer {
   // The replacement bytecode for this translation of a pixel shader; nullptr: none (or its
   // compilation failed, logged once).
   const std::vector<uint8_t>* Get(const DxbcShader::Translation& translation);
+  // Local change (04/12/2026, pgr4_native_prewarm_replace_on_threads): Get made ahead by a prewarm
+  // translating thread for a pipeline the draw thread will create, so that the replacement's
+  // bytecode is read from <dir>\cache (Compile: the .hlsl, every .hlsli, the .cso) or its
+  // compile queued there, not on the draw thread (its Get then finds it in compiled_). Only a
+  // replaced shader (Has, checked under the lock) and, a fog variant, one whose replacement lays
+  // the fog (Prewarm skips the others). True: replaced, Get made.
+  bool Prefetch(const DxbcShader::Translation& translation, bool fog_variant);
+  // Development (the race loading's probe): this thread's reads of a compiled replacement from
+  // <dir>\cache (Get's cache lookups: count, microseconds; their CPU time in ns; their parts in
+  // microseconds: the .hlsl, the prelude and the source's hash, the included files' hash, the .cso;
+  // the included files' hash taken from memory, pgr4_native_shader_replace_fast_lookup).
+  struct LookupTally {
+    uint64_t lookups = 0, us = 0, cpu_ns = 0;
+    uint64_t body_us = 0, prelude_us = 0, includes_us = 0, cso_us = 0, includes_kept = 0;
+  };
+  static const LookupTally& ThreadLookups();
+  // Development (05/12/2026, the precompile's timeline): the background compiles (Work) so far,
+  // their wall and CPU time in microseconds, the longest, those compiling and queued now.
+  struct CompileTally {
+    uint64_t done = 0, wall_us = 0, cpu_us = 0, max_wall_us = 0;
+    size_t queued = 0;
+    int active = 0;
+  };
+  CompileTally Compiles();
   size_t count() const { return files_.size(); }
   // Local change (pgr4 project): a car paint's replacement (it includes car_paint_hooks.hlsli).
   bool IsCarPaint(uint64_t hash) const;
@@ -126,7 +150,12 @@ class ShaderReplacer {
   // The translation's replacement bytecode (empty: none), from <dir>\cache when this source was
   // compiled before; slow otherwise (no lock held).
   std::vector<uint8_t> Compile(const DxbcShader::Translation& translation, uint64_t hash,
-                               bool cache_only = false);
+                               bool cache_only = false, LookupTally* parts = nullptr);
+  // Local change (04/12/2026, pgr4_native_shader_replace_fast_lookup): the included files' texts
+  // (every *.hlsli of the folder, in name order: a cache key hashes them after its source) of a
+  // files_epoch_ (Poll counts it up when an .hlsli or a .ps.hlsl changes: List's kIncludes); mutex_.
+  std::shared_ptr<const std::vector<std::string>> include_texts_;
+  uint64_t includes_epoch_ = 0;
   // List's key for the included files (*.hlsli): no shader's ucode hash.
   static constexpr uint64_t kIncludes = ~uint64_t(0);
   // The ucode hashes with a file, and the files' last write times.
@@ -158,6 +187,9 @@ class ShaderReplacer {
   // replaced shaders' pipelines are made again with what is compiled.
   std::atomic<uint64_t> generation_{0};
   std::atomic<uint64_t> failures_{0}, last_failure_{0};  // failures(), last_failure()
+  // Compiles(): Work's compiles counted (a QueryThreadCycleTime and a clock read each).
+  std::atomic<uint64_t> compiles_done_{0}, compile_wall_us_{0}, compile_cpu_us_{0}, compile_max_us_{0};
+  std::atomic<int> compiles_active_{0};
   uint64_t files_epoch_ = 0;  // counted up by a reload: older background results are dropped
   uint32_t poll_ = 0;
   std::mutex mutex_;

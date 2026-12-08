@@ -4,6 +4,7 @@
 #include "clock.h"
 #include "profile.h"
 #include "render_targets.h"  // DrawResolutionScale
+#include "rebuild_probe.h"  // development (08/12/2026): the pipeline rebuild timed
 
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/pipeline/texture/util.h>
@@ -344,22 +345,33 @@ TextureCache::TextureCache(ID3D12Device* device, rex::memory::Memory* memory)
 #endif
 
 TextureCache::~TextureCache() {
+  // Development (08/12/2026): each step timed for the rebuild probe (rebuild_probe.h).
+  RebuildTimes& rt = g_rebuild_times;
+  const uint64_t t_body = NowNs();
+  uint64_t ts = NowNs();
   {
     std::lock_guard<std::mutex> lock(jobs_mutex_);
+    rt.untile_jobs = jobs_.size();
     stopping_ = true;
   }
   jobs_cv_.notify_all();
   for (std::thread& w : workers_) w.join();  // after the queued jobs ran
+  rt.untile_ns = NowNs() - ts;
+  rt.textures = textures_.size();  // the workers gone
+  ts = NowNs();
   {
     std::lock_guard<std::mutex> lock(release_mutex_);
+    rt.release_queue = release_queue_.size();
     release_stopping_ = true;
   }
   release_cv_.notify_all();
   if (release_thread_.joinable()) release_thread_.join();  // after the queue, while the device lives
+  rt.release_ns = NowNs() - ts;
 #ifndef PGR4_TEXTURES_OFFLINE
   if (invalidation_handle_)
     memory_->UnregisterPhysicalMemoryInvalidationCallback(invalidation_handle_);
 #endif
+  rt.textures_body_ns = NowNs() - t_body;
 }
 
 void TextureCache::ReleaseMain() {

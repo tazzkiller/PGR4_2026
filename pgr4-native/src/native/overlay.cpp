@@ -1092,9 +1092,9 @@ Overlay::Actions Overlay::Build(const Info& info) {
   static const char* const kAnisoLabels[] = {"Jeu", "2x", "4x", "8x", "16x"};
   if (IntCombo("Anisotropie", anisotropy_, kAniso, kAnisoLabels, 5)) {
     REXCVAR_SET(pgr4_native_anisotropy, anisotropy_);
-    actions.rebuild_pipeline = true;
+    actions.apply_anisotropy = true;
   }
-  ImGui::TextDisabled("Scale et anisotropie : pipeline refait (pause d'un instant)");
+  ImGui::TextDisabled("Scale : pipeline refait (pause d'un instant). Anisotropie : samplers seuls");
 
     ImGui::EndTabItem();
   }
