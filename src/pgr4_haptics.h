@@ -15,6 +15,11 @@ namespace pgr4_haptics {
 void OnStep(PPCContext& ctx, uint8_t* base);
 // The car mixer's hook (sub_822DEF08, r3 the state = car + 0x32C, r4 active): the pad <-> car link.
 void OnCarMixer(const uint8_t* base, uint32_t state, bool active);
+// The probe (development): after each active pass of the car mixer, its state's knock [2] and gear
+// change [3] as they were before the pass; each of its sources recomputed and checked against it.
+bool CarMixerProbeWanted();
+void CarMixerBefore(const uint8_t* base, uint32_t state, float& knock, float& gear);
+void OnCarMixerRun(const uint8_t* base, uint32_t state, float knock_before, float gear_before);
 // The motorbike mixer's hook (sub_822F79D8, r3 the state = bike + 3520, r4 active).
 void OnBikeMixer(const uint8_t* base, uint32_t state, bool active);
 // sub_822E63C0 (a wheel's brake torque = brake^2 x F, clamped): F as the game will use it (the

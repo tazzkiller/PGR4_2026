@@ -100,8 +100,9 @@ fullscreen_resolution = ""
 
 # The camera shake on bumpy roads (1: the game's, 0: none).
 pgr4_camera_shake_scale = 1.0
-# Cockpit view: the eye held to the drawn car, and the cars drawn with their steady orientation.
-pgr4_cockpit_body_follow = true
+# Cockpit view: the eye held to the drawn car (off: the game's own eye), and the cars drawn with
+# their steady orientation.
+pgr4_cockpit_body_follow = false
 pgr4_steady_body_pose = true
 
 # The game's folders, set by the launcher (game\ and title-update\ beside it are found alone).

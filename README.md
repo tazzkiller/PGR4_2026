@@ -5,6 +5,24 @@ on the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) and the D3D12 rende
 [pgr4-native](https://github.com/shaunsingh/pgr4-native) (MIT, vendored in `pgr4-native/`, see
 `pgr4-native/VERSION`), with its own launcher (`PGR4Launcher.exe`).
 
+## Features
+
+- **Any frame rate**, with the game's own timing kept: physics, sounds and effects behave as on
+  the console.
+- **Any resolution and aspect ratio** (16:9, 16:10, 21:9, 32:9), windowed, borderless or
+  fullscreen; resolution scale, MSAA, anisotropic filtering, sharpness, brightness, motion blur.
+- **NVIDIA DLSS and AMD FSR**, with frame generation (DLSS multi frame generation also on
+  RTX 40 cards).
+- **Ambient occlusion** (XeGTAO), **volumetric fog and lights**, **ENHANCED EFFECTS** and
+  **ENHANCED DETAILS** (more detail and draw distance), optional **HD textures**.
+- **Vibration rebuilt from the game's own physics and sounds**: DualSense adaptive triggers and
+  haptics, Xbox impulse triggers; the original rumble is still there.
+- **Split screen**, horizontal or vertical, and **System Link** over a LAN or a VPN.
+- **Keyboard** as player 1 or 2, with your own keys.
+- **Achievements screen**, photos also saved as PNG, photos and replays deletable.
+- **Launcher**: finds the game, its title update and DLC, prepares the shaders, installs new
+  versions from GitHub; 13 languages.
+
 **No game files are included.** You need your own copy of the game: its `default.xex`, and the
 Title Update 2 `default.xexp`. The code in `generated/` is produced on your PC from your
 `default.xex`, so it is not in this repository.
@@ -89,7 +107,7 @@ and closes. The launcher finds (or lets you choose) the game's folder, the title
 DLC, writes its `pgr4.toml` from `pgr4.default.toml`, prepares the shaders, then starts the game.
 Saves and caches go to `Documents\pgr4`.
 
-A controller is required.
+Play with a controller, or with the keyboard (the launcher's KEYBOARD page).
 
 ## Repository contents
 

@@ -181,6 +181,22 @@ REXCVAR_DEFINE_BOOL(pgr4_native_car_shadow_fog, true, "PGR4 native",
 REXCVAR_DEFINE_STRING(pgr4_native_car_shadow_fog_views, "768 769 770", "PGR4 native",
                       "The game's view modes (decimal, separated by spaces) whose cars' shadow "
                       "darkens the ground alone in the volumetric fog (pgr4_native_car_shadow_fog)");
+// Development (10/12/2026, issue 49: the cars' shadows white or gone on the end of race's screen
+// with the effects at their original): every draw of the cars' shadow (the game's five shadow
+// shaders, psCarShadow0, 1, 3, 4, 5, and their variants) described and counted, logged every 2 s:
+// the view mode, its shaders, which one drew (ours or the game's), the fog laid in it, the
+// blend asked and the pipeline's own, the strength and texel constants, its textures (the guest's
+// size and the host's), and its faults found by itself (FAULT). Only with the capture dir set.
+// Local change (10/12/2026, issue 49): the cars' shadow in the fog (its blend src + dst x src.a)
+// only when our HLSL draws it (CarShadowFogOn); off: as before, decided by its file alone, which
+// gave the game's shader our blend with ENHANCED EFFECTS off (white patches). Read at each draw.
+REXCVAR_DEFINE_BOOL(pgr4_native_car_shadow_fog_ours_only, true, "PGR4 native",
+                    "The cars' shadow in the volumetric fog only when our shader draws it (off: "
+                    "with ENHANCED EFFECTS off the game's shadow got its blend, a white patch)");
+REXCVAR_DECLARE(int32_t, pgr4_native_details);  // tunables.cpp: the probe's line names it
+REXCVAR_DEFINE_BOOL(pgr4_native_car_shadow_probe, true, "PGR4 native",
+                    "Development: the cars' shadow draws described every 2 s (issue 49); only with "
+                    "pgr4_native_capture_dir set, never in the release");
 REXCVAR_DEFINE_BOOL(pgr4_native_dynamic_depth_bias, true, "PGR4 native",
                     "Set the polygon offset with RSSetDepthBias instead of baking it into the "
                     "pipeline state, where the driver supports it (the game animates it, which "
@@ -256,6 +272,10 @@ REXCVAR_DEFINE_BOOL(pgr4_native_volumetric_view_probe, true, "PGR4 native",
 // Development (22/11/2026): the game's view mode (its view camera's +496: 256 to 259 in a race),
 // set by pgr4_hooks.cpp at each update of that camera (NoteCameraCut).
 std::atomic<uint32_t> g_pgr4_view_mode{0};
+// Development (10/12/2026, issue 49): the cars' shadow draws seen by the probe (CarShadowNote,
+// skipped ones included), read by the shadow pass's probe (pgr4_hooks.cpp sub_82438418): cars
+// given a shadow by the game and none drawn is a fault.
+std::atomic<uint64_t> g_pgr4_car_shadow_draws{0};
 // Development (22/11/2026, Tazz: the volumetric fog gone from the scenery in the bumper and cockpit
 // views, night cities): by view mode, every 2 s (ViewProbeLog). The renderer's thread.
 struct ViewProbe {
@@ -1625,6 +1645,17 @@ constexpr D3D12_BLEND_OP kD3DBlendOp[8] = {
 // Local change (24/11/2026, pgr4_native_car_shadow_fog): the cars' shadow's blend back to the game's
 // (dst x src, dst alpha x src alpha) when it is ours (src + dst x src.a, dst alpha kept: Draw,
 // CarShadowFogOn) but the pipeline is made with the game's shader.
+// Development (10/12/2026, issue 49): the cars' shadow probe (pgr4_native_car_shadow_probe), and
+// the game's five shadow shaders it follows (their generic ucode hashes: the study of 24/11/2026,
+// psCarShadow0, 1, 3, 4, 5; their variants are specializations of these).
+static bool CarShadowProbeOn() {
+  return g_pgr4_dev.load(std::memory_order_relaxed) && REXCVAR_GET(pgr4_native_car_shadow_probe);
+}
+static bool IsCarShadowShader(uint64_t hash) {
+  return hash == 0x456B4237956B2731ull || hash == 0x11E50E2DE7A16D05ull ||
+         hash == 0xFC92CC578EB5DB96ull || hash == 0x234836F34CD20E64ull ||
+         hash == 0x71DABE33068D02F5ull;
+}
 static void GameShadowBlend(D3D12_RENDER_TARGET_BLEND_DESC& b) {
   if (b.BlendEnable && b.SrcBlend == D3D12_BLEND_ONE && b.DestBlend == D3D12_BLEND_SRC_ALPHA &&
       b.SrcBlendAlpha == D3D12_BLEND_ZERO && b.DestBlendAlpha == D3D12_BLEND_ONE) {
@@ -2223,6 +2254,9 @@ struct DrawRenderer::Impl {
     // has a fog ending), and for one a draw made, whether the record without the fog was loaded
     // at the start (so the launcher's precompile made this variant too).
     bool fog = false, fog_twin_loaded = false;
+    // Development (10/12/2026, the cars' shadow probe): its first target's blend as made (after
+    // GameShadowBlend).
+    D3D12_RENDER_TARGET_BLEND_DESC made_rt0 = {};
     const DxbcShader::Translation* await_ps = nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC await_desc = {};
   };
@@ -2538,6 +2572,9 @@ struct DrawRenderer::Impl {
     bool ours = false;  // local change (25/11/2026, the road pipelines' probe): made with our HLSL
   };
   PsoMemo pso_memo[1024];
+  // Development (10/12/2026, the cars' shadow probe): the pipeline SelectPipeline returned last
+  // (null: none ready, or a memo hit with the probe off).
+  Pipeline* selected_pipeline = nullptr;
 
   // Draw path counters, logged every 300 frames with --pgr4_native_profile.
   struct Diag {
@@ -3170,6 +3207,15 @@ struct DrawRenderer::Impl {
     if (!ps_generic || !REXCVAR_GET(pgr4_native_car_shadow_fog) ||
         !replacer.UsesShadowBlend(ps_generic->ucode_data_hash()) || !FogVolumeOf(ps_generic))
       return false;
+    // Local change (10/12/2026, issue 49, pgr4_native_car_shadow_fog_ours_only): only when our
+    // HLSL draws the shadow (Has: ENHANCED EFFECTS on, its file being one of theirs). Off, the
+    // game's specialized variant draws it (0E1D64E01CA4CD6C for psCarShadow4), whose hash has no
+    // file, so GameShadowBlend never put the game's blend back: its multiplier (1 + (s - 1) x
+    // c161.w x T, about 1) was added to the image, a white patch under the cars on the end of
+    // race's screen (the probe's "FAULT BLEND the game's shader with ours", 21:09:53).
+    if (REXCVAR_GET(pgr4_native_car_shadow_fog_ours_only) &&
+        !replacer.Has(ps_generic->ucode_data_hash()))
+      return false;
     // The view modes it applies with (pgr4_native_car_shadow_fog_views), read again when it changes.
     {
       static std::string views_text;
@@ -3199,6 +3245,114 @@ struct DrawRenderer::Impl {
     const Volumetrics* const v = r.volumetrics();
     return v && v->share().volume && v->share().range && v->share().frame == Pgr4ViewKey(r.frame_index()) &&
            v->share().values[15] > 0.5f;
+  }
+  // Development (10/12/2026, issue 49, pgr4_native_car_shadow_probe): one draw of the cars' shadow.
+  // `pso` null: the draw skipped (its pipeline not ready); `generic`: drawn with its unspecialized
+  // shaders' pipeline. The textures are read only for a draw made (after its BindTextures).
+  struct CarShadowProbe {
+    std::map<std::string, uint32_t> draws;      // a draw's description -> its count
+    std::map<uint64_t, std::string> values;     // by generic shader: its last draw's values
+    std::set<std::string> faults;
+    uint64_t frames_seen = 0, last_frame = ~0ull;
+    std::chrono::steady_clock::time_point last = std::chrono::steady_clock::now();
+  } car_shadow_probe;
+  void CarShadowNote(const DrawState& s, const DrawPrep* prep, const RegisterFile& regs,
+                     ID3D12GraphicsCommandList* list, const DxbcShader* ps_generic,
+                     const DxbcShader* ps, uint64_t pixel_mod, const PipelineKey& key,
+                     ID3D12PipelineState* pso, bool generic, bool car_shadow_fog,
+                     bool fog_in_shader, bool scene, const ViewportInfo& vp) {
+    CarShadowProbe& cp = car_shadow_probe;
+    g_pgr4_car_shadow_draws.fetch_add(1, std::memory_order_relaxed);
+    if (cp.last_frame != r.frame_index()) {
+      cp.last_frame = r.frame_index();
+      ++cp.frames_seen;
+    }
+    const uint64_t gh = ps_generic->ucode_data_hash();
+    const uint32_t mode = g_pgr4_view_mode.load(std::memory_order_relaxed);
+    const DxbcShaderTranslator::Modification m(pixel_mod);
+    const Pipeline* const pl = pso ? selected_pipeline : nullptr;
+    const int ours = pl ? int(pl->made_with_ours) : -1;
+    const PipelineKey::Rt& kr = key.rt[0];
+    const D3D12_RENDER_TARGET_BLEND_DESC made = pl ? pl->made_rt0 : D3D12_RENDER_TARGET_BLEND_DESC{};
+    const bool has = replacer.Has(gh), shadow_blend = replacer.UsesShadowBlend(gh);
+    const bool enhanced = EnhancedReflections();
+    std::string d = fmt::format(
+        "view {} ps {:016X}/{:016X} {} fog form {} at {}{} pipeline {} {} key blend {}{}/{}/{} "
+        "a {}/{}/{} mask {:X} made blend {}{}/{}/{} a {}/{}/{} car_shadow_fog {} enhanced {} "
+        "our file used {} ({}) scene {} volume {} details {} volumetric {}",
+        mode, gh, ps ? ps->ucode_data_hash() : 0ull, ps == ps_generic ? "generic" : "variant",
+        uint32_t(m.pixel.fog_form), uint32_t(m.pixel.fog_address), fog_in_shader ? " (in shader)" : "",
+        !pso ? "SKIPPED" : generic ? "unspecialized" : "own",
+        ours < 0 ? "?" : ours ? "ours" : "the game's", kr.blend ? "" : "off ", int(kr.src), int(kr.dst), int(kr.op),
+        int(kr.src_a), int(kr.dst_a), int(kr.op_a), int(kr.mask), made.BlendEnable ? "" : "off ", int(made.SrcBlend),
+        int(made.DestBlend), int(made.BlendOp), int(made.SrcBlendAlpha), int(made.DestBlendAlpha),
+        int(made.BlendOpAlpha), int(car_shadow_fog), int(enhanced), int(has),
+        shadow_blend ? "a shadow file" : "no shadow file", int(scene),
+        int(r.volumetrics() && r.volumetrics()->share().volume &&
+            r.volumetrics()->share().frame == Pgr4ViewKey(r.frame_index())),
+        REXCVAR_GET(pgr4_native_details), int(REXCVAR_GET(pgr4_native_volumetric)));
+    // Faults found by itself: the draw skipped, a blend not the one its shader is for, a strength
+    // out of [0, 1], the game's PCF (psCarShadow1) on a map not of the size it assumes.
+    auto c = [&](uint32_t n, uint32_t k) {
+      return regs.Get<float>(XE_GPU_REG_SHADER_CONSTANT_256_X + n * 4 + k);
+    };
+    if (!pso) cp.faults.insert(fmt::format("FAULT SKIPPED {:016X} view {}", gh, mode));
+    if (pl && ours == 0 && made.BlendEnable && made.SrcBlend == D3D12_BLEND_ONE &&
+        made.DestBlend == D3D12_BLEND_SRC_ALPHA)
+      cp.faults.insert(fmt::format("FAULT BLEND the game's shader with ours {:016X} view {}", gh, mode));
+    if (pl && ours == 1 && car_shadow_fog &&
+        !(made.SrcBlend == D3D12_BLEND_ONE && made.DestBlend == D3D12_BLEND_SRC_ALPHA))
+      cp.faults.insert(fmt::format("FAULT BLEND ours in the fog with the game's {:016X} view {}", gh, mode));
+    if (!(c(161, 3) >= 0.0f && c(161, 3) <= 1.0f))
+      cp.faults.insert(fmt::format("FAULT STRENGTH c161.w {} {:016X} view {}", c(161, 3), gh, mode));
+    if (shadow_blend && !has)
+      cp.faults.insert(fmt::format("our shadow file {:016X} left out (enhanced {})", gh, int(enhanced)));
+    ++cp.draws[d];
+    // Its values: the constants the shadow shaders read, the viewport, the textures.
+    std::string v = fmt::format(
+        "c161 {:g},{:g},{:g},{:g} c254 {:g},{:g},{:g},{:g} c5 {:g},{:g},{:g},{:g} c10 {:g},{:g},{:g},{:g} "
+        "c11 {:g},{:g},{:g},{:g} c180 {:g},{:g},{:g},{:g} vp {}x{} at {},{}",
+        c(161, 0), c(161, 1), c(161, 2), c(161, 3), c(254, 0), c(254, 1), c(254, 2), c(254, 3),
+        c(5, 0), c(5, 1), c(5, 2), c(5, 3), c(10, 0), c(10, 1), c(10, 2), c(10, 3), c(11, 0),
+        c(11, 1), c(11, 2), c(11, 3), c(180, 0), c(180, 1), c(180, 2), c(180, 3), vp.xy_extent[0],
+        vp.xy_extent[1], vp.xy_offset[0], vp.xy_offset[1]);
+    if (pso && ps) {
+      const uint32_t used = ps->GetUsedTextureMaskAfterTranslation();
+      for (uint32_t f : {0u, 1u, 8u}) {
+        if (!(used >> f & 1)) continue;
+        TextureBinding tb;
+        if (!r.textures().Get(s.fetch(f), list, r.frame_fence(), &tb,
+                              prep ? prep->captured : TextureCache::kCapturedNow) ||
+            !tb.resource) {
+          v += fmt::format(" tf{} none", f);
+          continue;
+        }
+        const D3D12_RESOURCE_DESC rd = tb.resource->GetDesc();
+        v += fmt::format(" tf{} guest {}x{} host {}x{} fmt {}{} hd {} content {:016X}", f,
+                         tb.key.width, tb.key.height, rd.Width, rd.Height, int(rd.Format),
+                         tb.aliased ? " resolved" : "", tb.hd, tb.content);
+        // The game's PCF (psCarShadow1's) steps 1 / c161.x over the map: on a map of another
+        // width, its taps and weights fall between the map's texels (ours reads the real width).
+        if (f == 0 && gh == 0x11E50E2DE7A16D05ull && ours == 0 && c(161, 0) > 0.0f &&
+            std::abs(float(rd.Width) - c(161, 0)) > 0.5f)
+          cp.faults.insert(fmt::format("FAULT TEXEL the game's PCF steps 1/{:g} on a {}-wide map, view {}",
+                                       c(161, 0), rd.Width, mode));
+      }
+    }
+    cp.values[gh] = std::move(v);
+    const auto now = std::chrono::steady_clock::now();
+    if (now - cp.last < std::chrono::seconds(2)) return;
+    cp.last = now;
+    REXLOG_INFO("PGR4 car shadow probe: {} frames with shadows over 2 s, {} kinds of draw{}",
+                cp.frames_seen, cp.draws.size(), cp.faults.empty() ? "" : " (FAULTS below)");
+    for (const auto& [text, n] : cp.draws) REXLOG_INFO("PGR4 car shadow probe:   {} x{}", text, n);
+    for (const auto& [h, text] : cp.values)
+      REXLOG_INFO("PGR4 car shadow probe:   {:016X} last: {}", h, text);
+    for (const std::string& f : cp.faults) REXLOG_INFO("PGR4 car shadow probe:   {}", f);
+    cp.draws.clear();
+    cp.values.clear();
+    cp.faults.clear();
+    cp.frames_seen = 0;
   }
   bool FogVolumeOf(const DxbcShader* ps) {
     const uint64_t hash = ps->ucode_data_hash();
@@ -5086,6 +5240,7 @@ void DrawRenderer::Impl::ResumeAwaiting(Pipeline* p) {
   // Local change (24/11/2026): ours failed: the game's shader with the game's blend (CreatePipeline).
   if (!p->made_with_ours && replacer.UsesShadowBlend(p->await_ps->shader().ucode_data_hash()))
     GameShadowBlend(p->await_desc.BlendState.RenderTarget[0]);
+  p->made_rt0 = p->await_desc.BlendState.RenderTarget[0];  // development: the shadow probe
   if (!pso_threads.empty()) {
     {
       std::lock_guard<std::mutex> lock(pso_mutex);
@@ -5461,6 +5616,7 @@ DrawRenderer::Impl::Pipeline* DrawRenderer::Impl::CreatePipeline(
   p->store_entry = store_entry;
   p->prewarm_entry = prewarm ? store_entry : PipelineStore::kNoEntry;
   p->made_with_ours = ps && !key.disable_raster && d.PS.pShaderBytecode != ps->translated_binary().data();
+  p->made_rt0 = d.BlendState.RenderTarget[0];  // development (10/12/2026): the shadow probe
   // Development (22/11/2026, the race probe).
   p->fog = ps && DxbcShaderTranslator::Modification(ps->modification()).pixel.fog_form != 0;
   // A draw's fog variant: whether its record without the fog was loaded (so precompiled), set
@@ -7932,8 +8088,12 @@ ID3D12PipelineState* DrawRenderer::Impl::SelectPipeline(
         std::chrono::duration<float>(std::chrono::steady_clock::now() - race.race_start).count());
   }
   PsoMemo& pso_slot = pso_memo[key_hash & 1023];
+  selected_pipeline = nullptr;  // development: the cars' shadow probe
   if (pso_slot.pso && pso_slot.hash == key_hash) {
     ++diag.pso_hits;
+    if (CarShadowProbeOn() && ps_generic && IsCarShadowShader(ps_generic->ucode_data_hash()))
+      if (const auto f = pipelines.find(key_hash); f != pipelines.end())
+        selected_pipeline = f->second.get();
     if (g_pgr4_dev && ps_generic && IsRoadReflectShader(ps_generic->ucode_data_hash()))
       RoadPipeNote(replaced != 0, pso_slot.ours, true, false, false, false, true, pst);  // development
     return pso_slot.pso;
@@ -8044,6 +8204,7 @@ ID3D12PipelineState* DrawRenderer::Impl::SelectPipeline(
         // Not a draw missing: the frame needs no wait for it (WaitForPipelines).
         if (!frame_pending.empty() && frame_pending.back() == use) frame_pending.pop_back();
         ++stats.pso_pending;
+        selected_pipeline = fallback;  // development: the cars' shadow probe
         return fallback->pso.Get();
       }
       // A car's shader: never the frame held for it, whose compile takes seconds (freezes at a change of
@@ -8056,6 +8217,7 @@ ID3D12PipelineState* DrawRenderer::Impl::SelectPipeline(
         if (game->state.load(std::memory_order_acquire) == kReady) {
           if (!REXCVAR_GET(pgr4_native_capture_dir).empty())
             PGR4_LOG_FIRST(64, INFO, "PGR4 car shader {:016X}: the game's meanwhile", ps->ucode_data_hash());
+          selected_pipeline = game;  // development: the cars' shadow probe
           return game->pso.Get();
         }
         if (game->state.load(std::memory_order_acquire) == kCompiling && game->pending_frame != r.frame_index()) {
@@ -8084,6 +8246,7 @@ ID3D12PipelineState* DrawRenderer::Impl::SelectPipeline(
     return nullptr;
   }
   ID3D12PipelineState* const pso = use->pso.Get();
+  selected_pipeline = use;  // development: the cars' shadow probe
   if (use == p) {
     pso_slot = {key_hash, pso, use->made_with_ours};
   } else {
@@ -10291,6 +10454,13 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
                  !pso                ? "pending"
                  : vs != vs_selected ? "generic"
                                      : "ready");
+  // Development (10/12/2026, issue 49): the cars' shadow probe, a skipped draw here, a made one
+  // below once its textures are bound.
+  const bool car_shadow_probe_draw =
+      ps_generic && CarShadowProbeOn() && IsCarShadowShader(ps_generic->ucode_data_hash());
+  if (!pso && car_shadow_probe_draw)
+    CarShadowNote(s, prep, regs, list, ps_generic, ps_selected, mods.pixel, key, nullptr, false,
+                  car_shadow_fog, fog_in_shader, Upscaler::IsScene(sdr.rb_surface_info), vp);
   if (!pso) return;
   profile::Mark(profile::kPipeline);
 
@@ -10319,6 +10489,9 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
   const uint32_t n_desc_vs = BindTextures(bind, *vs, desc_vs);
   const uint32_t n_desc_ps = ps ? BindTextures(bind, *ps, desc_ps) : 1;
   if (!ps) desc_ps[0] = 0;
+  if (car_shadow_probe_draw)  // development (10/12/2026, issue 49)
+    CarShadowNote(s, prep, regs, list, ps_generic, ps, mods.pixel, key, pso, vs != vs_selected,
+                  car_shadow_fog, fog_in_shader, Upscaler::IsScene(sdr.rb_surface_info), vp);
   // Local change (pgr4 project): a night windscreen's wiper mask, which its shader does not bind.
   uint32_t night_wiper_mask = 0;
   const bool night_windscreen = ps && IsNightWindscreen(ps->ucode_data_hash());

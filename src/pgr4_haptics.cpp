@@ -456,6 +456,25 @@ REXCVAR_DEFINE_DOUBLE(pgr4_haptics_coil_pop_ceiling, 0.5, "PGR4",
 REXCVAR_DEFINE_DOUBLE(pgr4_haptics_coil_road_scale, 0.75, "PGR4",
                       "Haptics, a DualSense: the roads' rolling sounds in the coils x this (0 to 1; 1: "
                       "the game's sound as it is)");
+// Local addition (10/12/2026, Tazz: « sans toucher à la config actuelle, tu en fais une nouvelle config
+// avec une clé dans le toml pour l'activer »): a DualSense's coils, a wheel's skid and rolling sounds on
+// its own side's coil as Custom Shaders Patch 0.3.1 sends them (pgr4_csp::SetCoilWheelSides, the
+// game's wheels 0, 2 left and 1, 3 right); every other sound on both. Off by default (his ask: a key
+// to turn it on); off: the coils as before. Read at each tick.
+// Local addition (10/12/2026, Tazz: « ok prépare la piste 1 », a key off by default): a DualSense our
+// haptics drive gets its body's levels without the game's gear change (the mixer's [3] and its
+// fall, about 1.4 s at 0.3 x 0.9 a pass), the gear felt by its sound in the coils and on R2, as
+// Custom Shaders Patch 0.3.1 puts no gear change on a DualSense's motors (OnCarMixerRun). Off: the
+// game's levels as they are. Read at each pass of the game's mixer. On by default since 10/12/2026
+// 20:45 (Tazz: « nos deux reglage de custom shader activé par defaut »); in no pgr4.toml: no migration.
+REXCVAR_DEFINE_BOOL(pgr4_haptics_ds_body_no_gear, true, "PGR4",
+                    "Haptics, a DualSense: the game's gear change taken out of the body's vibration (its "
+                    "sound in the coils and R2's kick stay); off: the game's levels as they are");
+// On by default since 10/12/2026 20:45 (Tazz, the same words); in no pgr4.toml: no migration.
+REXCVAR_DEFINE_BOOL(pgr4_haptics_coil_wheel_sides, true, "PGR4",
+                    "Haptics, a DualSense in a car: each wheel's skid and rolling sounds on its own side's "
+                    "coil (left wheels left, right wheels right), the other sounds on both (a bike's on "
+                    "both); off: all on both");
 // Local addition (06/12/2026 21:50, Tazz: « tu mets tout en place direct »; his choices: the
 // pressed pedal, the knocks as a sudden hardening). A car's slide from the game's own tyre marks:
 // each wheel's update of its effects and tracks (sub_8243FC38, the wheel object r3) is hooked
@@ -966,6 +985,11 @@ struct Feel {
   // mixer computes it (a car's; 1 and 0 until computed).
   float skid_heavy = 1.0f, skid_light = 0.0f;
 };
+// The car mixer's sources (sub_822DEF08), in the order it adds them.
+enum MxSrc { kMxForce, kMxSpring, kMxSlide, kMxStrip, kMxRough, kMxKnock, kMxGear, kMxShallow, kMxDeep, kMxSrc };
+constexpr const char* kMxName[kMxSrc] = {"suspension force", "suspension springs", "rear slide",
+                                         "rumble strip",     "rough ground",       "crash",
+                                         "gear change",      "shallow puddles",    "deep puddles"};
 struct Capture {
   Link link;
   uint32_t vehicle = 0;
@@ -1004,6 +1028,21 @@ struct Capture {
   Feel feel;
   // Probe (development): this window's values.
   struct Q {
+    // The car mixer by source (OnCarMixerRun, development): its active passes; for each source
+    // (kMx*) and motor ([0] heavy, [1] light) the passes it added to, its sum (for the mean), its
+    // largest, the passes it was the largest source; the game's totals ([0], [1]) summed and
+    // largest, the passes over 1 before the game's bound; the heavy motor erased by the front right
+    // wheel's rough ground (passes, the largest erased), the debug levels forced; the recomputed
+    // totals against the game's (passes differing, the largest gap, the first's values).
+    uint32_t mx_runs = 0, mx_over[2] = {}, mx_erased = 0, mx_debug = 0, mx_differ = 0;
+    uint32_t mx_on[kMxSrc][2] = {}, mx_top[kMxSrc][2] = {};
+    float mx_sum[kMxSrc][2] = {}, mx_max[kMxSrc][2] = {};
+    float mx_out_sum[2] = {}, mx_out_max[2] = {}, mx_erased_max = 0, mx_gap_max = 0;
+    std::string mx_first;
+    // pgr4_haptics_ds_body_no_gear: passes by outcome (OnCarMixerRun's ng), the largest gear change
+    // taken out, the game's levels and ours (largest, heavy / light), the passes ours went over the game's.
+    uint32_t ng_why[6] = {}, ng_over = 0;
+    float ng_gear_max = 0, ng_game_max[2] = {}, ng_sent_max[2] = {};
     uint32_t steps = 0, no_calls = 0, overflow = 0, bad_calls = 0, bad_car = 0;
     uint32_t name_ptr = 0;  // the car's CarDynamics +0: its name (sub_822DCBC0 finds it by this)
     std::string name;
@@ -1106,6 +1145,9 @@ struct Gate {
   std::atomic<uint32_t> calls{0}, open_calls{0};
 };
 std::array<Gate, 4> g_gate{};
+// Each pad: a DualSense our haptics drive (own, at the last tick), for the car mixer's pass
+// (pgr4_haptics_ds_body_no_gear).
+std::array<std::atomic<bool>, 4> g_ds_owned{};
 
 void LimiterEdge(Capture& c, bool cut, bool lim, bool lim_xb, float revs, float throttle, int32_t n, Feel& f);
 
@@ -2287,6 +2329,39 @@ void ProbeLine(int pad, PadOut& o, double now) {
       enhanced ? "ENHANCED" : "not ENHANCED", bike ? "bike" : "car", link.vehicle, link.n, o.ticks,
       o.owned_ticks, o.not_owned[0], o.not_owned[1], o.not_owned[2], o.not_owned[3], gate_open,
       gate_calls, q.mixer_calls, q.mixer_active, q.mixer_driving, q.steps, q.bad_car);
+  // The car mixer by source (OnCarMixerRun): heavy / light motor, each source's passes, mean while
+  // on, largest, passes it was the largest; the game's totals.
+  if (q.mx_runs) {
+    t += fmt::format("; the game's mixer by source ({} passes; heavy / light: passes on, mean while on, largest, "
+                     "passes the largest):",
+                     q.mx_runs);
+    for (int i = 0; i < kMxSrc; ++i) {
+      if (!q.mx_on[i][0] && !q.mx_on[i][1]) continue;
+      t += fmt::format(" {} {} {:.3f} {:.3f} {} / {} {:.3f} {:.3f} {},", kMxName[i], q.mx_on[i][0],
+                       q.mx_on[i][0] ? q.mx_sum[i][0] / float(q.mx_on[i][0]) : 0.0f, q.mx_max[i][0], q.mx_top[i][0],
+                       q.mx_on[i][1], q.mx_on[i][1] ? q.mx_sum[i][1] / float(q.mx_on[i][1]) : 0.0f, q.mx_max[i][1],
+                       q.mx_top[i][1]);
+    }
+    t += fmt::format(" the game's totals heavy mean {:.3f} up to {:.3f} (over 1 before its bound {}), light mean {:.3f} "
+                     "up to {:.3f} (over 1 {}); the heavy motor erased by the front right wheel's rough ground {} "
+                     "passes (up to {:.3f}); debug levels {}; recomputed against the game: differing {} (up to {:.5f})",
+                     q.mx_out_sum[0] / float(q.mx_runs), q.mx_out_max[0], q.mx_over[0],
+                     q.mx_out_sum[1] / float(q.mx_runs), q.mx_out_max[1], q.mx_over[1], q.mx_erased,
+                     q.mx_erased_max, q.mx_debug, q.mx_differ, q.mx_gap_max);
+    t += fmt::format("; the gear change out of a DualSense's body (pgr4_haptics_ds_body_no_gear): key off {}, "
+                     "not a driven DualSense {}, no gear change {}, left as the game's (recomputed apart) {}, debug "
+                     "levels {}, taken out {} (the gear change up to {:.3f}; the game's levels up to heavy {:.3f} "
+                     "light {:.3f}, sent up to {:.3f} {:.3f}; sent over the game's {})",
+                     q.ng_why[0], q.ng_why[1], q.ng_why[2], q.ng_why[3], q.ng_why[4], q.ng_why[5], q.ng_gear_max,
+                     q.ng_game_max[0], q.ng_game_max[1], q.ng_sent_max[0], q.ng_sent_max[1], q.ng_over);
+    if (q.ng_why[3])
+      fault(fmt::format("the gear change left in a DualSense's body in {} passes (the recomputed sum apart from "
+                        "the game's)", q.ng_why[3]));
+    if (q.ng_over) fault(fmt::format("the gear change taken out raised a level in {} passes", q.ng_over));
+    if (q.mx_differ)
+      fault(fmt::format("the game's mixer recomputed differs in {} of {} passes (up to {:.5f}; first: {})",
+                        q.mx_differ, q.mx_runs, q.mx_gap_max, q.mx_first));
+  }
   t += fmt::format(
       "; car: name \"{}\" ({:08X}), speed up to {:.1f} m/s, throttle up to {:.2f}, brake up to {:.2f}, r {:.2f}, tyre "
       "radius {:.3f} m, engineVibrationScale {:.2f}, revLimit {:.0f} rpm, resume fraction {:.3f}",
@@ -2810,6 +2885,7 @@ void Tick(double now) {
     // A DualSense (coils, triggers), or another pad (kind 1: its motors and impulse triggers).
     const bool ds = kind == 2;
     const bool own = master && enhanced && linked && (ds || kind == 1);
+    g_ds_owned[pad].store(own && ds, std::memory_order_relaxed);
     o.kind = kind;
     ++o.ticks;
     // A pad owned as the other kind is handed back first (its triggers and coils).
@@ -2838,6 +2914,7 @@ void Tick(double now) {
         Families(bike, gain);
         pgr4_csp::SetPopCeiling(float(REXCVAR_GET(pgr4_haptics_coil_pop_ceiling)));
         pgr4_csp::SetCoilRoadScale(float(REXCVAR_GET(pgr4_haptics_coil_road_scale)));
+        pgr4_csp::SetCoilWheelSides(REXCVAR_GET(pgr4_haptics_coil_wheel_sides));
         const float eng_full = gain[pgr4_csp::kEngine];
         float eng_share = 1.0f;
         if (bike) {  // the bike's engine gain dosed by its mixer's share (the game's)
@@ -3619,6 +3696,227 @@ void OnCarMixer(const uint8_t* base, uint32_t state, bool active) {
   c.q.mixer_driving += driving;
   if (driving) c.link = {car, false, n};
   else if (c.link.vehicle == car) c.link = Link{};
+}
+
+// Local addition (10/12/2026, Tazz: « ce qui fait vibrer les moteurs quasiment en permanence »,
+// « sonde-le »): the probe (development) of the car mixer sub_822DEF08 (read in full; the rough
+// ground and the puddles read instruction by instruction in the recompiled code), source by
+// source. Each source recomputed after a pass from the fields and constants the game reads (its
+// constants read from memory at each pass), in its order and float steps; their sum, bounded as the
+// game bounds it, checked against the [0] [1] the game wrote. Nothing written by the probe.
+// pgr4_haptics_ds_body_no_gear (below) uses the same sum to take the gear change out.
+bool CarMixerProbeWanted() {
+  return g_pgr4_dev.load(std::memory_order_relaxed) || REXCVAR_GET(pgr4_haptics_ds_body_no_gear);
+}
+void CarMixerBefore(const uint8_t* base, uint32_t state, float& knock, float& gear) {
+  knock = F32(G(base, state + 8));
+  gear = F32(G(base, state + 12));
+}
+void OnCarMixerRun(const uint8_t* base, uint32_t state, float knock_before, float gear_before) {
+  const uint8_t* s = G(base, state);
+  const uint32_t car = U32(s + 16);  // [4]
+  if (!Guest(car) || car != state - 0x32C) return;
+  const uint8_t* v = G(base, car);
+  const int8_t pad = int8_t(v[0x24]);
+  if (pad < 0 || pad > 3) return;  // an AI car
+  const uint32_t cd = U32(v + 0x324);  // the car's data (CarRumble at +0x1E8)
+  if (!Guest(cd)) return;
+  const uint8_t* d = G(base, cd);
+  const auto K = [&](uint32_t a) { return F32(G(base, a)); };
+  const auto f = [&](uint32_t o) { return F32(v + o); };
+  const float zero = K(0x82258A0C), one = K(0x82258A24), two = K(0x821B5D88);
+  const float k68 = K(0x82258A68), a18 = K(0x82258A18), a20 = K(0x82258A20);
+  // A balance's shares: the light motor min(2 - b, 1), the heavy motor max(b - 1, 0).
+  const auto light = [&](float b) { return std::min(two - b, one); };
+  const auto heavy = [&](float b) { return std::max(b - one, zero); };
+  float src[kMxSrc][2] = {};  // [source][0 heavy, 1 light]
+  // 1. The suspension's force, bounded 0-1.
+  {
+    float sf = ((f(0x9E0) + f(0x870) + f(0x700) + f(0x590)) * k68 - F32(d + 0x208)) / F32(d + 0x20C) *
+               K(0x82A81964);
+    sf = std::max(std::min(sf, one), zero);
+    const float b = K(0x82A81998);
+    src[kMxForce][1] = light(b) * sf;
+    src[kMxForce][0] = heavy(b) * sf;
+  }
+  // 2. The suspension's springs, at least 0.
+  {
+    float sp = -((f(0x92C) + f(0x7BC) + f(0x64C) + f(0x4DC)) * k68 * K(0x82A819CC));
+    if (sp < 0.0f) sp = zero;
+    const float b = K(0x82A81A00);
+    src[kMxSpring][1] = light(b) * sp;
+    src[kMxSpring][0] = heavy(b) * sp;
+  }
+  // 3. The rear wheels' slide, while either's flag is up.
+  if (v[0x7C8] || v[0x938]) {
+    float acc = zero;
+    if (U32(v + 0x890) != 3) acc = f(0x7C0) * a18;
+    if (U32(v + 0xA00) != 3) acc = f(0x930) * a18 + acc;
+    float sh = acc / K(0x82A81BC4);
+    if (one < sh) sh = one;
+    if (G(base, 0x82A81C2C)[0]) sh = one - sh;
+    const float c98 = K(0x82A81C98);
+    const float ph = c98 * sh, pl = (one - sh) * c98;
+    float hs = ph - one < 0.0f ? ph : one, ls = pl - one < 0.0f ? pl : one;
+    if (G(base, 0x82A81C50)[0]) ls = one;
+    if (G(base, 0x82A81C74)[0]) hs = one;
+    const auto z = [&](uint32_t x, uint32_t zo) {
+      const float n = std::sqrt(f(x) * f(x) + f(zo) * f(zo));
+      return one <= n ? f(zo) / n : f(zo);
+    };
+    const float g = float(std::pow(double((z(0x9E4, 0xA60) + z(0x874, 0x8F0)) * a18), double(K(0x82A81BF8))));
+    src[kMxSlide][1] = K(0x82A81B90) * g * ls;
+    src[kMxSlide][0] = K(0x82A81B90) * g * hs;
+  }
+  // 4. A rumble strip: a wheel on code 6 and the pulse [5] up after the pass.
+  const auto code = [&](uint32_t o) { return v[o] & 0x1F; };
+  if ((code(0x5C4) == 6 || code(0x734) == 6 || code(0x8A4) == 6 || code(0xA14) == 6) && s[20]) {
+    const float b = K(0x82A81B04), a34 = K(0x82A81A34);
+    src[kMxStrip][1] = light(b) * a34;
+    src[kMxStrip][0] = heavy(b) * a34;
+  }
+  // The sums so far, as the game holds them.
+  float h = 0.0f, l = 0.0f;
+  for (int i = kMxForce; i <= kMxStrip; ++i) {
+    h += src[i][0];
+    l += src[i][1];
+  }
+  // 5. Rough ground under the front wheels: the front left adds to the heavy motor, the front
+  // right sets it (the game's own store), what it held erased.
+  float speed = std::fabs(f(0x1D0)) * a20;
+  if (one < speed) speed = one;
+  const float rough = F32(d + 0x1EC) * speed;
+  const auto rough_code = [](uint32_t c) { return c == 1 || c == 2 || c == 15; };
+  float erased = -1.0f;
+  if (rough_code(code(0x5C4))) {
+    src[kMxRough][0] = rough;
+    h = rough + h;
+  }
+  if (rough_code(code(0x734))) {
+    erased = h;
+    for (int i = kMxForce; i <= kMxStrip; ++i) src[i][0] = 0.0f;
+    src[kMxRough][0] = rough;
+    h = rough;
+  }
+  // 6. The crash ([2] before the pass) and 7. the gear change ([3] before it, both motors).
+  {
+    const float c = knock_before * K(0x82A81870), b = K(0x82A818A4);
+    src[kMxKnock][1] = light(b) * c;
+    src[kMxKnock][0] = heavy(b) * c;
+    l = light(b) * c + l;
+    h = heavy(b) * c + h;
+    src[kMxGear][0] = src[kMxGear][1] = gear_before;
+    l = gear_before + l;
+    h = gear_before + h;
+  }
+  // 8. Puddles under any wheel: shallow (1), deep (2).
+  const auto puddle = [&](int kind) {
+    return int32_t(U32(v + 0x5B0)) == kind || int32_t(U32(v + 0x720)) == kind ||
+           int32_t(U32(v + 0x890)) == kind || int32_t(U32(v + 0xA00)) == kind;
+  };
+  if (puddle(1)) {
+    const float b = K(0x82A81D24), sc = K(0x82A81CF0);
+    src[kMxShallow][1] = (one - b) * sc * speed;
+    src[kMxShallow][0] = b * sc * speed;
+    l += src[kMxShallow][1];
+    h += src[kMxShallow][0];
+  }
+  if (puddle(2)) {
+    const float b = K(0x82A81D8C), sc = K(0x82A81D58);
+    src[kMxDeep][1] = (one - b) * sc * speed;
+    src[kMxDeep][0] = b * sc * speed;
+    l += src[kMxDeep][1];
+    h += src[kMxDeep][0];
+  }
+  // 9. The debug levels, 10. the bound.
+  const bool debug = G(base, 0x82A818D8)[0] != 0;
+  if (debug) {
+    l = float(int32_t(U32(G(base, 0x82A818FC)))) * K(0x82002094);
+    h = float(int32_t(U32(G(base, 0x82A81930)))) * K(0x82002094);
+  }
+  const float raw[2] = {h, l};
+  const float want[2] = {std::max(std::min(h, one), zero), std::max(std::min(l, one), zero)};
+  const float game[2] = {F32(s), F32(s + 4)};
+  const float gap = std::max(std::fabs(want[0] - game[0]), std::fabs(want[1] - game[1]));
+  // pgr4_haptics_ds_body_no_gear (10/12/2026, Tazz: « ok prépare la piste 1 »): a DualSense our
+  // haptics drive (g_ds_owned, each tick) gets its body's levels without the gear change. The game
+  // adds [3] to both motors before its bound (sub_822DEF08 l.197-198) and only its send sub_822DC7B0
+  // reads [0] [1] after the pass (sub_822E2880, 822cf1a8.c:4976-4977), the next pass starting them
+  // at 0 again; Custom Shaders Patch 0.3.1 puts no gear change on a DualSense's motors (its pads'
+  // vibrationLeft / vibrationRight, set by gyro/mode_dualsense.lua and gamepad-force/modes/race.lua,
+  // none from the gear), its gear only a sound in the coils (gear_int), as our coils play the game's.
+  // Written: the sum of the other sources, bounded as the game bounds it; only when the sum found
+  // the game's own [0] [1] (else the game's left as it is) and no debug levels forced.
+  const bool no_gear = REXCVAR_GET(pgr4_haptics_ds_body_no_gear);
+  const bool ds_owned = g_ds_owned[pad].load(std::memory_order_relaxed);
+  int ng = 0;  // the probe's: 0 key off, 1 not a driven DualSense, 2 no gear, 3 left (gap), 4 debug, 5 taken out
+  float sent[2] = {game[0], game[1]};
+  if (no_gear) {
+    if (!ds_owned) ng = 1;
+    else if (!(gear_before > 0.0f)) ng = 2;
+    else if (!(gap <= 1e-4f)) ng = 3;
+    else if (debug) ng = 4;
+    else {
+      ng = 5;
+      for (int m = 0; m < 2; ++m) {
+        sent[m] = std::max(std::min(raw[m] - gear_before, one), zero);
+        uint32_t u;
+        std::memcpy(&u, &sent[m], 4);
+        uint8_t* w = const_cast<uint8_t*>(s) + 4 * m;
+        w[0] = uint8_t(u >> 24);
+        w[1] = uint8_t(u >> 16);
+        w[2] = uint8_t(u >> 8);
+        w[3] = uint8_t(u);
+      }
+    }
+  }
+  if (!g_pgr4_dev.load(std::memory_order_relaxed)) return;
+  std::lock_guard lock(g_mutex);
+  Capture::Q& q = g_cap[pad].q;
+  ++q.ng_why[ng];
+  if (ng == 5) {
+    q.ng_gear_max = std::max(q.ng_gear_max, gear_before);
+    for (int m = 0; m < 2; ++m) {
+      q.ng_game_max[m] = std::max(q.ng_game_max[m], game[m]);
+      q.ng_sent_max[m] = std::max(q.ng_sent_max[m], sent[m]);
+      q.ng_over += sent[m] > game[m];
+    }
+  }
+  ++q.mx_runs;
+  for (int m = 0; m < 2; ++m) {
+    int top = -1;
+    float top_v = 0.0f;
+    for (int i = 0; i < kMxSrc; ++i) {
+      const float x = src[i][m];
+      if (!std::isfinite(x) || x == 0.0f) continue;
+      ++q.mx_on[i][m];
+      q.mx_sum[i][m] += x;
+      q.mx_max[i][m] = std::max(q.mx_max[i][m], x);
+      if (x > top_v) {
+        top_v = x;
+        top = i;
+      }
+    }
+    if (top >= 0) ++q.mx_top[top][m];
+    q.mx_out_sum[m] += game[m];
+    q.mx_out_max[m] = std::max(q.mx_out_max[m], game[m]);
+    q.mx_over[m] += raw[m] > one;
+  }
+  if (erased >= 0.0f) {
+    ++q.mx_erased;
+    q.mx_erased_max = std::max(q.mx_erased_max, erased);
+  }
+  q.mx_debug += debug;
+  if (!(gap <= 1e-4f)) {
+    ++q.mx_differ;
+    q.mx_gap_max = std::max(q.mx_gap_max, std::isfinite(gap) ? gap : 1e9f);
+    if (q.mx_first.empty()) {
+      q.mx_first = fmt::format("game heavy {:.5f} light {:.5f}, recomputed {:.5f} {:.5f}, by source", game[0],
+                               game[1], want[0], want[1]);
+      for (int i = 0; i < kMxSrc; ++i)
+        q.mx_first += fmt::format("{} {} {:.4f}/{:.4f}", i ? "," : "", kMxName[i], src[i][0], src[i][1]);
+    }
+  }
 }
 
 void OnBikeMixer(const uint8_t* base, uint32_t state, bool active) {

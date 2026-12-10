@@ -167,8 +167,8 @@ target_compile_definitions(pgr4_launcher PRIVATE UNICODE _UNICODE
 target_compile_options(pgr4_launcher PRIVATE -Wno-c23-extensions)
 # Local change (05/12/2026): the release's version, the one its GitHub release is tagged with
 # (v<version>): the launcher compares it with the latest release's and offers that one when newer.
-# Raise it with each release (the title screen's "V1.80 (TAZZ)", src/pgr4_menu.cpp, is apart).
-set(PGR4_VERSION "1.80")
+# Raise it with each release (the title screen's "V1.81 (TAZZ)", src/pgr4_menu.cpp, is apart).
+set(PGR4_VERSION "1.81")
 target_compile_definitions(pgr4_launcher PRIVATE PGR4_VERSION="${PGR4_VERSION}")
 # The release's zip inflated with stb_image's zlib decoder (public domain, the SDK's copy).
 target_include_directories(pgr4_launcher PRIVATE "${PGR4_REXGLUE_SDK_SRC}/thirdparty/stb")

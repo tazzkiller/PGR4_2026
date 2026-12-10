@@ -126,8 +126,6 @@ enum Str {
   kDlcHelp,
   kPickDlc,
   kNoDlc,
-  kCheckPad,
-  kPadMissing,
   kPrecompile,  // the precompile step's bar: "<text> 1240 / 3639"
   // Local change (22/11/2026): the volumetric effects' row, its help, its two values.
   kVolumetric,
@@ -155,6 +153,25 @@ enum Str {
   kWhatsNew,
   kInstallUpdate,
   kReturn,
+  // Local change (10/12/2026, Tazz: « un onglet keyboard input dans le launcher où on peut remapper
+  // les touches, et bien sûr activer le clavier en release »): the KEYBOARD row (its help, its two
+  // values), its page (off, player 1 or player 2, the default keys, a button's keys: their helps, the
+  // key awaited, a key refused), the erase hint, a stick's click, the d-pad.
+  kKeyboard,
+  kKeyboardHelp,
+  kKeysPlayer1,
+  kKeysPlayer2,
+  kKeysOff,
+  kKeyboardUseHelp,
+  kDefaultKeys,
+  kDefaultKeysHelp,
+  kBindHelp,
+  kPressKey,
+  kKeyTaken,
+  kKeyUnusable,
+  kDefaultKeysAsk,  // local change (10/12/2026): the default keys confirmed
+  kStickClick,
+  kDpad,
   kStrCount
 };
 
@@ -201,7 +218,7 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Could not start pgr4.exe: it must be beside the launcher.",
         L"PLAY",
         L"PLAYER NAME",
-        L"Your gamertag in the game (player 2's: the same with a 2). A to change it.",
+        L"Your gamertag in the game (player 2's: the same with a 2).",
         L"Type the name, or ↑↓ letter, ←→ position, X erase. A to confirm, B to cancel.",
         L"1 to 15 letters, digits or spaces, starting with a letter.",
         L"Not PGR4, or an unknown version",
@@ -212,8 +229,6 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"The folder of your PGR4 downloadable content (Xbox packages), installed when the game starts.",
         L"Choose the DLC folder",
         L"No PGR4 DLC package in this folder.",
-        L"Controller",
-        L"None: connect a controller",
         L"Preparing the shaders",
         L"VOLUMETRIC EFFECTS",
         L"Volumetric fog and lights in races. On: their shaders are prepared too (a longer first start) and the game's GRAPHICS menu offers them.",
@@ -234,6 +249,21 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"UPDATE",
         L"UPDATE",
         L"BACK",
+        L"KEYBOARD",
+        L"Play with the keyboard as player 1 or player 2, in place of a controller, and choose its keys.",
+        L"PLAYER 1",
+        L"PLAYER 2",
+        L"OFF",
+        L"The keyboard as player 1 or player 2: it takes that controller's place, the controllers take the others. Click the arrows to change.",
+        L"DEFAULT KEYS",
+        L"Every key back as it was at first, after a confirmation.",
+        L"Click a box or press Enter, then press the new key (with Shift, Ctrl or Alt if wanted). Right-click or Delete: erase. Two keys per button; in red: a key on two buttons.",
+        L"Press the new key… Escape or a click to cancel.",
+        L"The game already uses this key (F2, F5, the console): choose another.",
+        L"This key cannot be used: choose another.",
+        L"Put every key back as it was at first? The keys you chose will be lost.",
+        L"CLICK",
+        L"D-PAD",
     },
     {  // fr
         L"JOUER",
@@ -277,7 +307,7 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Impossible de lancer pgr4.exe : il doit être à côté du lanceur.",
         L"JOUER",
         L"NOM DU JOUEUR",
-        L"Votre pseudo dans le jeu (celui du joueur 2 : le même suivi de 2). A pour le modifier.",
+        L"Votre pseudo dans le jeu (celui du joueur 2 : le même suivi de 2).",
         L"Tapez le nom, ou ↑↓ lettre, ←→ position, X effacer. A pour valider, B pour annuler.",
         L"De 1 à 15 lettres, chiffres ou espaces, en commençant par une lettre.",
         L"Pas PGR4 ou version inconnue",
@@ -288,8 +318,6 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Le dossier de vos contenus téléchargeables PGR4 (paquets Xbox), installés au démarrage du jeu.",
         L"Choisissez le dossier des DLC",
         L"Aucun paquet DLC de PGR4 dans ce dossier.",
-        L"Manette",
-        L"Aucune : branchez une manette",
         L"Préparation des shaders",
         L"EFFETS VOLUMÉTRIQUES",
         L"Brouillard et lumières volumétriques en course. Activés : leurs shaders sont aussi préparés (premier lancement plus long) et le menu GRAPHISMES du jeu les propose.",
@@ -310,6 +338,21 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"UPDATE",
         L"METTRE À JOUR",
         L"RETOUR",
+        L"CLAVIER",
+        L"Jouer au clavier comme joueur 1 ou joueur 2, à la place d'une manette, et choisir ses touches.",
+        L"JOUEUR 1",
+        L"JOUEUR 2",
+        L"DÉSACTIVÉ",
+        L"Le clavier joue le joueur 1 ou le joueur 2 : il prend la place de cette manette, les manettes prennent les autres. Cliquez sur les flèches pour changer.",
+        L"TOUCHES PAR DÉFAUT",
+        L"Toutes les touches remises comme à l'origine, après confirmation.",
+        L"Cliquez sur une case ou appuyez sur Entrée, puis sur la nouvelle touche (avec Maj, Ctrl ou Alt si vous voulez). Clic droit ou Suppr : effacer. Deux touches par bouton ; en rouge : une touche sur deux boutons.",
+        L"Appuyez sur la nouvelle touche… Échap ou un clic pour annuler.",
+        L"Le jeu utilise déjà cette touche (F2, F5, la console) : choisissez-en une autre.",
+        L"Cette touche ne peut pas servir : choisissez-en une autre.",
+        L"Remettre toutes les touches comme à l'origine ? Les touches choisies seront perdues.",
+        L"CLIC",
+        L"CROIX",
     },
     {  // de
         L"SPIELEN",
@@ -353,7 +396,7 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"pgr4.exe konnte nicht gestartet werden: Es muss neben dem Launcher liegen.",
         L"SPIELEN",
         L"SPIELERNAME",
-        L"Dein Gamertag im Spiel (Spieler 2: derselbe mit einer 2). A zum Ändern.",
+        L"Dein Gamertag im Spiel (Spieler 2: derselbe mit einer 2).",
         L"Tippe den Namen oder ↑↓ Buchstabe, ←→ Position, X löschen. A zum Bestätigen, B zum Abbrechen.",
         L"1 bis 15 Buchstaben, Ziffern oder Leerzeichen, beginnend mit einem Buchstaben.",
         L"Kein PGR4 oder unbekannte Version",
@@ -364,8 +407,6 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Der Ordner deiner PGR4-Zusatzinhalte (Xbox-Pakete), beim Spielstart installiert.",
         L"Wähle den DLC-Ordner",
         L"Kein PGR4-DLC-Paket in diesem Ordner.",
-        L"Controller",
-        L"Keiner: Controller anschließen",
         L"Shader werden vorbereitet",
         L"VOLUMETRISCHE EFFEKTE",
         L"Volumetrischer Nebel und Lichter in Rennen. Ein: Ihre Shader werden mit vorbereitet (längerer erster Start), und das Grafikmenü des Spiels bietet sie an.",
@@ -386,6 +427,21 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"UPDATE",
         L"AKTUALISIEREN",
         L"ZURÜCK",
+        L"TASTATUR",
+        L"Mit der Tastatur als Spieler 1 oder Spieler 2 spielen, anstelle eines Controllers, und ihre Tasten wählen.",
+        L"SPIELER 1",
+        L"SPIELER 2",
+        L"AUS",
+        L"Die Tastatur als Spieler 1 oder Spieler 2: Sie nimmt den Platz dieses Controllers ein, die Controller die übrigen. Zum Wechseln auf die Pfeile klicken.",
+        L"STANDARDTASTEN",
+        L"Alle Tasten wieder wie ursprünglich, nach einer Bestätigung.",
+        L"Ein Feld anklicken oder Eingabe drücken, dann die neue Taste (mit Umschalt, Strg oder Alt, falls gewünscht). Rechtsklick oder Entf: löschen. Zwei Tasten pro Knopf; in Rot: eine Taste auf zwei Knöpfen.",
+        L"Die neue Taste drücken… Esc oder ein Klick zum Abbrechen.",
+        L"Das Spiel nutzt diese Taste schon (F2, F5, die Konsole): wähle eine andere.",
+        L"Diese Taste ist nicht nutzbar: wähle eine andere.",
+        L"Alle Tasten wieder wie ursprünglich? Die gewählten Tasten gehen verloren.",
+        L"KLICK",
+        L"STEUERKREUZ",
     },
     {  // es
         L"JUGAR",
@@ -429,7 +485,7 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"No se pudo iniciar pgr4.exe: debe estar junto al lanzador.",
         L"JUGAR",
         L"NOMBRE DEL JUGADOR",
-        L"Tu gamertag en el juego (el del jugador 2: el mismo con un 2). A para cambiarlo.",
+        L"Tu gamertag en el juego (el del jugador 2: el mismo con un 2).",
         L"Escribe el nombre, o ↑↓ letra, ←→ posición, X borrar. A para aceptar, B para cancelar.",
         L"De 1 a 15 letras, números o espacios, empezando por una letra.",
         L"No es PGR4 o versión desconocida",
@@ -440,8 +496,6 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"La carpeta de tu contenido descargable de PGR4 (paquetes de Xbox), instalado al iniciar el juego.",
         L"Elige la carpeta de DLC",
         L"No hay ningún paquete DLC de PGR4 en esta carpeta.",
-        L"Mando",
-        L"Ninguno: conecta un mando",
         L"Preparando los shaders",
         L"EFECTOS VOLUMÉTRICOS",
         L"Niebla y luces volumétricas en carrera. Activados: sus shaders también se preparan (primer inicio más largo) y el menú de gráficos del juego los ofrece.",
@@ -462,6 +516,21 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"UPDATE",
         L"ACTUALIZAR",
         L"VOLVER",
+        L"TECLADO",
+        L"Jugar con el teclado como jugador 1 o jugador 2, en lugar de un mando, y elegir sus teclas.",
+        L"JUGADOR 1",
+        L"JUGADOR 2",
+        L"DESACTIVADO",
+        L"El teclado como jugador 1 o jugador 2: ocupa el lugar de ese mando y los mandos ocupan los demás. Haz clic en las flechas para cambiar.",
+        L"TECLAS PREDETERMINADAS",
+        L"Todas las teclas como al principio, tras una confirmación.",
+        L"Haz clic en una casilla o pulsa Intro y luego la nueva tecla (con Mayús, Ctrl o Alt si quieres). Clic derecho o Supr: borrar. Dos teclas por botón; en rojo: una tecla en dos botones.",
+        L"Pulsa la nueva tecla… Esc o un clic para cancelar.",
+        L"El juego ya usa esta tecla (F2, F5, la consola): elige otra.",
+        L"Esta tecla no se puede usar: elige otra.",
+        L"¿Devolver todas las teclas a como estaban al principio? Las teclas elegidas se perderán.",
+        L"CLIC",
+        L"CRUCETA",
     },
     {  // it
         L"GIOCA",
@@ -505,7 +574,7 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Impossibile avviare pgr4.exe: deve trovarsi accanto al launcher.",
         L"GIOCA",
         L"NOME GIOCATORE",
-        L"Il tuo gamertag nel gioco (quello del giocatore 2: lo stesso con un 2). A per cambiarlo.",
+        L"Il tuo gamertag nel gioco (quello del giocatore 2: lo stesso con un 2).",
         L"Scrivi il nome, oppure ↑↓ lettera, ←→ posizione, X cancella. A per confermare, B per annullare.",
         L"Da 1 a 15 lettere, cifre o spazi, iniziando con una lettera.",
         L"Non è PGR4 o versione sconosciuta",
@@ -516,8 +585,6 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"La cartella dei contenuti scaricabili di PGR4 (pacchetti Xbox), installati all'avvio del gioco.",
         L"Scegli la cartella dei DLC",
         L"Nessun pacchetto DLC di PGR4 in questa cartella.",
-        L"Controller",
-        L"Nessuno: collega un controller",
         L"Preparazione degli shader",
         L"EFFETTI VOLUMETRICI",
         L"Nebbia e luci volumetriche in gara. Attivati: anche i loro shader vengono preparati (primo avvio più lungo) e il menu GRAFICA del gioco li propone.",
@@ -538,6 +605,21 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"UPDATE",
         L"AGGIORNA",
         L"INDIETRO",
+        L"TASTIERA",
+        L"Gioca con la tastiera come giocatore 1 o giocatore 2, al posto di un controller, e scegli i suoi tasti.",
+        L"GIOCATORE 1",
+        L"GIOCATORE 2",
+        L"DISATTIVATA",
+        L"La tastiera come giocatore 1 o giocatore 2: prende il posto di quel controller, i controller prendono gli altri. Clicca sulle frecce per cambiare.",
+        L"TASTI PREDEFINITI",
+        L"Tutti i tasti come all'inizio, dopo una conferma.",
+        L"Clicca su una casella o premi Invio, poi il nuovo tasto (con Maiusc, Ctrl o Alt se vuoi). Clic destro o Canc: cancella. Due tasti per pulsante; in rosso: un tasto su due pulsanti.",
+        L"Premi il nuovo tasto… Esc o un clic per annullare.",
+        L"Il gioco usa già questo tasto (F2, F5, la console): scegline un altro.",
+        L"Questo tasto non si può usare: scegline un altro.",
+        L"Riportare tutti i tasti come all'inizio? I tasti scelti andranno persi.",
+        L"CLIC",
+        L"CROCE",
     },
     {  // cz
         L"HRÁT",
@@ -581,7 +663,7 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"pgr4.exe nelze spustit: musí být vedle spouštěče.",
         L"HRÁT",
         L"JMÉNO HRÁČE",
-        L"Vaše jméno ve hře (hráč 2: stejné s číslem 2). A pro změnu.",
+        L"Vaše jméno ve hře (hráč 2: stejné s číslem 2).",
         L"Napište jméno, nebo ↑↓ písmeno, ←→ pozice, X smazat. A potvrdit, B zrušit.",
         L"1 až 15 písmen, číslic nebo mezer, na začátku písmeno.",
         L"Není to PGR4 nebo neznámá verze",
@@ -592,8 +674,6 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Složka se stahovatelným obsahem PGR4 (balíčky Xbox), instalovaným při spuštění hry.",
         L"Vyberte složku s DLC",
         L"V této složce není žádný balíček DLC pro PGR4.",
-        L"Ovladač",
-        L"Žádný: připojte ovladač",
         L"Příprava shaderů",
         L"OBJEMOVÉ EFEKTY",
         L"Objemová mlha a světla v závodech. Zapnuto: připraví se i jejich shadery (delší první spuštění) a nabídka grafiky ve hře je nabídne.",
@@ -614,6 +694,21 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"UPDATE",
         L"AKTUALIZOVAT",
         L"ZPĚT",
+        L"KLÁVESNICE",
+        L"Hrát na klávesnici jako hráč 1 nebo hráč 2 místo ovladače a zvolit její klávesy.",
+        L"HRÁČ 1",
+        L"HRÁČ 2",
+        L"VYPNUTO",
+        L"Klávesnice jako hráč 1 nebo hráč 2: zaujme místo toho ovladače, ovladače zaujmou ostatní. Změna kliknutím na šipky.",
+        L"VÝCHOZÍ KLÁVESY",
+        L"Všechny klávesy jako na začátku, po potvrzení.",
+        L"Klikněte na políčko nebo stiskněte Enter, pak novou klávesu (případně s Shift, Ctrl nebo Alt). Pravé tlačítko myši nebo Delete: smazat. Dvě klávesy na tlačítko; červeně: klávesa na dvou tlačítkách.",
+        L"Stiskněte novou klávesu… Esc nebo kliknutí zruší.",
+        L"Tuto klávesu už používá hra (F2, F5, konzole): zvolte jinou.",
+        L"Tuto klávesu nelze použít: zvolte jinou.",
+        L"Vrátit všechny klávesy do původního stavu? Zvolené klávesy budou ztraceny.",
+        L"STISK",
+        L"KŘÍŽOVÝ OVLADAČ",
     },
     {  // hu
         L"JÁTÉK",
@@ -657,7 +752,7 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"A pgr4.exe nem indítható: az indító mellett kell lennie.",
         L"JÁTÉK",
         L"JÁTÉKOSNÉV",
-        L"A játékosneved a játékban (a 2. játékosé: ugyanez 2-essel). A a módosításhoz.",
+        L"A játékosneved a játékban (a 2. játékosé: ugyanez 2-essel).",
         L"Írd be a nevet, vagy ↑↓ betű, ←→ pozíció, X törlés. A jóváhagyás, B mégse.",
         L"1–15 betű, számjegy vagy szóköz, betűvel kezdve.",
         L"Nem PGR4, vagy ismeretlen verzió",
@@ -668,8 +763,6 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"A PGR4 letölthető tartalmainak mappája (Xbox-csomagok), a játék indításakor települnek.",
         L"Válaszd ki a DLC-mappát",
         L"Ebben a mappában nincs PGR4 DLC-csomag.",
-        L"Kontroller",
-        L"Nincs: csatlakoztass egy kontrollert",
         L"Árnyalók előkészítése",
         L"VOLUMETRIKUS EFFEKTEK",
         L"Volumetrikus köd és fények versenyben. Be: az árnyalóik is elkészülnek (hosszabb első indítás), és a játék grafikai menüje felkínálja őket.",
@@ -690,6 +783,21 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"UPDATE",
         L"FRISSÍTÉS",
         L"VISSZA",
+        L"BILLENTYŰZET",
+        L"Játék billentyűzettel 1. vagy 2. játékosként, kontroller helyett, és a billentyűk kiválasztása.",
+        L"1. JÁTÉKOS",
+        L"2. JÁTÉKOS",
+        L"KI",
+        L"Billentyűzet 1. vagy 2. játékosként: átveszi annak a kontrollernek a helyét, a kontrollerek a többit. Váltás a nyilakra kattintva.",
+        L"ALAPBILLENTYŰK",
+        L"Minden billentyű visszaáll az eredetire, megerősítés után.",
+        L"Kattints egy mezőre vagy nyomd meg az Entert, majd az új billentyűt (igény szerint Shifttel, Ctrl-lal vagy Alttal). Jobb kattintás vagy Delete: törlés. Gombonként két billentyű; pirossal: két gombon lévő billentyű.",
+        L"Nyomd meg az új billentyűt… Esc vagy egy kattintás: mégse.",
+        L"Ezt a billentyűt már a játék használja (F2, F5, konzol): válassz másikat.",
+        L"Ez a billentyű nem használható: válassz másikat.",
+        L"Minden billentyű visszaálljon az eredetire? A választott billentyűk elvesznek.",
+        L"BENYOMÁS",
+        L"IRÁNYGOMBOK",
     },
     {  // pl
         L"GRAJ",
@@ -733,7 +841,7 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Nie można uruchomić pgr4.exe: musi być obok launchera.",
         L"GRAJ",
         L"NAZWA GRACZA",
-        L"Twoja nazwa w grze (gracz 2: ta sama z cyfrą 2). A, aby zmienić.",
+        L"Twoja nazwa w grze (gracz 2: ta sama z cyfrą 2).",
         L"Wpisz nazwę lub ↑↓ litera, ←→ pozycja, X usuń. A zatwierdź, B anuluj.",
         L"Od 1 do 15 liter, cyfr lub spacji, zaczynając od litery.",
         L"To nie PGR4 lub nieznana wersja",
@@ -744,8 +852,6 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Folder z zawartością do pobrania PGR4 (pakiety Xbox), instalowaną przy uruchomieniu gry.",
         L"Wybierz folder DLC",
         L"W tym folderze nie ma żadnego pakietu DLC do PGR4.",
-        L"Kontroler",
-        L"Brak: podłącz kontroler",
         L"Przygotowywanie shaderów",
         L"EFEKTY WOLUMETRYCZNE",
         L"Wolumetryczna mgła i światła w wyścigach. Włączone: ich shadery też są przygotowywane (dłuższe pierwsze uruchomienie), a menu grafiki gry je oferuje.",
@@ -766,6 +872,21 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"UPDATE",
         L"AKTUALIZUJ",
         L"WSTECZ",
+        L"KLAWIATURA",
+        L"Graj na klawiaturze jako gracz 1 lub gracz 2, zamiast kontrolera, i wybierz jej klawisze.",
+        L"GRACZ 1",
+        L"GRACZ 2",
+        L"WYŁĄCZONA",
+        L"Klawiatura jako gracz 1 lub gracz 2: zajmuje miejsce tego kontrolera, kontrolery zajmują pozostałe. Kliknij strzałki, aby zmienić.",
+        L"DOMYŚLNE KLAWISZE",
+        L"Wszystkie klawisze jak na początku, po potwierdzeniu.",
+        L"Kliknij pole lub naciśnij Enter, potem nowy klawisz (z Shift, Ctrl lub Alt, jeśli chcesz). Prawy przycisk myszy lub Delete: usuń. Dwa klawisze na przycisk; na czerwono: klawisz na dwóch przyciskach.",
+        L"Naciśnij nowy klawisz… Esc lub kliknięcie, aby anulować.",
+        L"Gra już używa tego klawisza (F2, F5, konsola): wybierz inny.",
+        L"Tego klawisza nie można użyć: wybierz inny.",
+        L"Przywrócić wszystkie klawisze do początkowych? Wybrane klawisze zostaną utracone.",
+        L"WCIŚNIĘCIE",
+        L"KRZYŻAK",
     },
     {  // ru
         L"ИГРАТЬ",
@@ -809,7 +930,7 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Не удалось запустить pgr4.exe: он должен лежать рядом с лаунчером.",
         L"ИГРАТЬ",
         L"ИМЯ ИГРОКА",
-        L"Ваше имя в игре (у игрока 2 — то же с цифрой 2). A — изменить.",
+        L"Ваше имя в игре (у игрока 2 — то же с цифрой 2).",
         L"Введите имя или ↑↓ буква, ←→ позиция, X стереть. A — подтвердить, B — отменить.",
         L"От 1 до 15 латинских букв, цифр или пробелов, первой — буква.",
         L"Не PGR4 или неизвестная версия",
@@ -820,8 +941,6 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Папка с загружаемым контентом PGR4 (пакеты Xbox), который устанавливается при запуске игры.",
         L"Выберите папку DLC",
         L"В этой папке нет пакетов DLC для PGR4.",
-        L"Геймпад",
-        L"Нет: подключите геймпад",
         L"Подготовка шейдеров",
         L"ОБЪЁМНЫЕ ЭФФЕКТЫ",
         L"Объёмный туман и свет в гонках. Вкл.: их шейдеры тоже готовятся (первый запуск дольше), и меню графики игры их предлагает.",
@@ -842,6 +961,21 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"UPDATE",
         L"ОБНОВИТЬ",
         L"НАЗАД",
+        L"КЛАВИАТУРА",
+        L"Играть на клавиатуре за игрока 1 или игрока 2 вместо геймпада и выбрать её клавиши.",
+        L"ИГРОК 1",
+        L"ИГРОК 2",
+        L"ВЫКЛ.",
+        L"Клавиатура как игрок 1 или игрок 2: она занимает место этого геймпада, геймпады — остальные. Нажмите на стрелки, чтобы сменить.",
+        L"КЛАВИШИ ПО УМОЛЧАНИЮ",
+        L"Все клавиши как изначально, после подтверждения.",
+        L"Нажмите на ячейку или Enter, затем новую клавишу (при желании с Shift, Ctrl или Alt). Правый щелчок или Delete — стереть. Две клавиши на кнопку; красным — клавиша на двух кнопках.",
+        L"Нажмите новую клавишу… Esc или щелчок — отмена.",
+        L"Игра уже использует эту клавишу (F2, F5, консоль): выберите другую.",
+        L"Эту клавишу нельзя использовать: выберите другую.",
+        L"Вернуть все клавиши к исходным? Выбранные клавиши будут потеряны.",
+        L"НАЖАТИЕ",
+        L"КРЕСТОВИНА",
     },
     {  // ja
         L"プレイ",
@@ -885,7 +1019,7 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"pgr4.exe を起動できません。ランチャーと同じフォルダーに置いてください。",
         L"プレイ",
         L"プレイヤー名",
-        L"ゲーム内のゲーマータグ（プレイヤー 2 は同じ名前に 2 が付きます）。A で変更。",
+        L"ゲーム内のゲーマータグ（プレイヤー 2 は同じ名前に 2 が付きます）。",
         L"名前を入力、または ↑↓ 文字、←→ 位置、X 削除。A で決定、B でキャンセル。",
         L"1〜15 文字の英字・数字・スペースで、先頭は英字にしてください。",
         L"PGR4 ではないか、不明なバージョンです",
@@ -896,8 +1030,6 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"PGR4 のダウンロードコンテンツ (Xbox パッケージ) のフォルダー。ゲームの起動時にインストールされます。",
         L"DLC フォルダーを選択",
         L"このフォルダーに PGR4 の DLC パッケージがありません。",
-        L"コントローラー",
-        L"なし：コントローラーを接続してください",
         L"シェーダーを準備中",
         L"ボリューメトリックエフェクト",
         L"レース中のボリューメトリックフォグとライト。オン：シェーダーも準備され（初回起動が長くなります）、ゲームのグラフィック設定に表示されます。",
@@ -918,6 +1050,21 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"UPDATE",
         L"アップデート",
         L"戻る",
+        L"キーボード",
+        L"キーボードでプレイヤー 1 またはプレイヤー 2 としてコントローラーの代わりにプレイし、キーを選びます。",
+        L"プレイヤー 1",
+        L"プレイヤー 2",
+        L"オフ",
+        L"キーボードをプレイヤー 1 またはプレイヤー 2 にします。そのコントローラーの代わりになり、コントローラーは残りの番号になります。矢印をクリックして変更。",
+        L"デフォルトのキー",
+        L"確認のあと、すべてのキーを最初の状態に戻します。",
+        L"マスをクリックするか Enter を押し、新しいキーを押します（必要なら Shift、Ctrl、Alt と一緒に）。右クリックまたは Delete：消去。1 ボタンにキー 2 つまで。赤：2 つのボタンに同じキー。",
+        L"新しいキーを押してください… Esc またはクリックでキャンセル。",
+        L"このキーはゲームが使用中です（F2、F5、コンソール）。別のキーを選んでください。",
+        L"このキーは使えません。別のキーを選んでください。",
+        L"すべてのキーを最初の状態に戻しますか？選んだキーは失われます。",
+        L"押し込み",
+        L"十字キー",
     },
     {  // ko
         L"플레이",
@@ -961,7 +1108,7 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"pgr4.exe를 시작할 수 없습니다. 런처와 같은 폴더에 있어야 합니다.",
         L"플레이",
         L"플레이어 이름",
-        L"게임 속 게이머태그입니다(플레이어 2는 같은 이름 뒤에 2). A로 변경.",
+        L"게임 속 게이머태그입니다(플레이어 2는 같은 이름 뒤에 2).",
         L"이름을 입력하거나 ↑↓ 글자, ←→ 위치, X 지우기. A 확인, B 취소.",
         L"영문자, 숫자, 공백 1~15자이며 영문자로 시작해야 합니다.",
         L"PGR4가 아니거나 알 수 없는 버전",
@@ -972,8 +1119,6 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"PGR4 다운로드 콘텐츠(Xbox 패키지) 폴더입니다. 게임 시작 시 설치됩니다.",
         L"DLC 폴더 선택",
         L"이 폴더에 PGR4 DLC 패키지가 없습니다.",
-        L"컨트롤러",
-        L"없음: 컨트롤러를 연결하세요",
         L"셰이더 준비 중",
         L"체적 효과",
         L"레이스 중 체적 안개와 조명. 켜기: 셰이더도 준비되며(첫 실행이 길어짐) 게임의 그래픽 메뉴에 표시됩니다.",
@@ -994,6 +1139,21 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"UPDATE",
         L"업데이트",
         L"뒤로",
+        L"키보드",
+        L"컨트롤러 대신 키보드로 플레이어 1 또는 플레이어 2가 되어 플레이하고 키를 고릅니다.",
+        L"플레이어 1",
+        L"플레이어 2",
+        L"끄기",
+        L"키보드를 플레이어 1 또는 플레이어 2로 씁니다. 그 컨트롤러 자리를 대신하고 컨트롤러는 나머지 자리를 맡습니다. 화살표를 클릭해 변경.",
+        L"기본 키",
+        L"확인 후 모든 키를 처음 상태로 되돌립니다.",
+        L"칸을 클릭하거나 Enter를 누른 뒤 새 키를 누릅니다(원하면 Shift, Ctrl, Alt와 함께). 오른쪽 클릭 또는 Delete: 지우기. 버튼당 키 2개, 빨간색: 두 버튼에 같은 키.",
+        L"새 키를 누르세요… Esc 또는 클릭하면 취소.",
+        L"게임이 이미 쓰는 키입니다(F2, F5, 콘솔). 다른 키를 고르세요.",
+        L"이 키는 쓸 수 없습니다. 다른 키를 고르세요.",
+        L"모든 키를 처음 상태로 되돌릴까요? 고른 키는 사라집니다.",
+        L"누르기",
+        L"방향 패드",
     },
     {  // tc
         L"開始遊戲",
@@ -1037,7 +1197,7 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"無法啟動 pgr4.exe：它必須與啟動器位於同一資料夾。",
         L"開始遊戲",
         L"玩家名稱",
-        L"你在遊戲中的玩家代號（玩家 2 為同名加 2）。按 A 修改。",
+        L"你在遊戲中的玩家代號（玩家 2 為同名加 2）。",
         L"輸入名稱，或 ↑↓ 字母、←→ 位置、X 刪除。A 確認，B 取消。",
         L"1 到 15 個英文字母、數字或空格，並以字母開頭。",
         L"不是 PGR4 或版本不明",
@@ -1048,8 +1208,6 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"PGR4 下載內容 (Xbox 套件) 的資料夾，於遊戲啟動時安裝。",
         L"選擇 DLC 資料夾",
         L"此資料夾中沒有 PGR4 的 DLC 套件。",
-        L"控制器",
-        L"無：請連接控制器",
         L"正在準備著色器",
         L"體積效果",
         L"比賽中的體積霧與光線。開啟：其著色器也會一併準備（首次啟動較久），遊戲的視訊選單會提供此選項。",
@@ -1070,6 +1228,21 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"UPDATE",
         L"更新",
         L"返回",
+        L"鍵盤",
+        L"以鍵盤代替控制器作為玩家 1 或玩家 2 遊玩，並選擇按鍵。",
+        L"玩家 1",
+        L"玩家 2",
+        L"關閉",
+        L"鍵盤作為玩家 1 或玩家 2：取代該控制器的位置，控制器使用其他位置。點擊箭頭切換。",
+        L"預設按鍵",
+        L"確認後，所有按鍵恢復為最初設定。",
+        L"點擊格子或按 Enter，再按新的按鍵（可同時按 Shift、Ctrl 或 Alt）。右鍵或 Delete：清除。每個按鈕兩個按鍵；紅色：一個按鍵用於兩個按鈕。",
+        L"請按新的按鍵… 按 Esc 或點擊以取消。",
+        L"遊戲已使用此按鍵（F2、F5、主控台）：請選擇其他按鍵。",
+        L"此按鍵無法使用：請選擇其他按鍵。",
+        L"要將所有按鍵恢復為最初設定嗎？已選的按鍵將會遺失。",
+        L"按下",
+        L"方向鍵",
     },
     {  // sc
         L"开始游戏",
@@ -1113,7 +1286,7 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"无法启动 pgr4.exe：它必须与启动器位于同一文件夹。",
         L"开始游戏",
         L"玩家名称",
-        L"你在游戏中的玩家代号（玩家 2 为同名加 2）。按 A 修改。",
+        L"你在游戏中的玩家代号（玩家 2 为同名加 2）。",
         L"输入名称，或 ↑↓ 字母、←→ 位置、X 删除。A 确认，B 取消。",
         L"1 到 15 个英文字母、数字或空格，并以字母开头。",
         L"不是 PGR4 或版本未知",
@@ -1124,8 +1297,6 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"PGR4 下载内容 (Xbox 安装包) 的文件夹，在游戏启动时安装。",
         L"选择 DLC 文件夹",
         L"此文件夹中没有 PGR4 的 DLC 包。",
-        L"控制器",
-        L"无：请连接控制器",
         L"正在准备着色器",
         L"体积效果",
         L"比赛中的体积雾与光线。开启：其着色器也会一并准备（首次启动较久），游戏的图形菜单会提供此选项。",
@@ -1146,6 +1317,21 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"UPDATE",
         L"更新",
         L"返回",
+        L"键盘",
+        L"以键盘代替控制器作为玩家 1 或玩家 2 游玩，并选择按键。",
+        L"玩家 1",
+        L"玩家 2",
+        L"关闭",
+        L"键盘作为玩家 1 或玩家 2：取代该控制器的位置，控制器使用其他位置。点击箭头切换。",
+        L"默认按键",
+        L"确认后，所有按键恢复为最初设置。",
+        L"点击格子或按 Enter，再按新的按键（可同时按 Shift、Ctrl 或 Alt）。右键或 Delete：清除。每个按钮两个按键；红色：一个按键用于两个按钮。",
+        L"请按新的按键… 按 Esc 或点击以取消。",
+        L"游戏已使用此按键（F2、F5、控制台）：请选择其他按键。",
+        L"此按键无法使用：请选择其他按键。",
+        L"要将所有按键恢复为最初设置吗？已选的按键将会丢失。",
+        L"按下",
+        L"方向键",
     },
 };
 
@@ -1182,7 +1368,7 @@ bool g_force_playstation = false;
 // A text; with a PlayStation controller, the button letters of those that name some (a capital A,
 // B, X or Y on its own, not first) as its symbols.
 const wchar_t* T(Str s) {
-  if (!g_playstation || (s != kPlayHelp && s != kNotSet && s != kNameHelp && s != kNameEditHelp &&
+  if (!g_playstation || (s != kPlayHelp && s != kNotSet && s != kNameEditHelp &&
                          s != kNewVersionHelp && s != kNewVersionPageHelp))
     return g_texts[s];
   static std::wstring texts[kStrCount];
@@ -1244,25 +1430,34 @@ std::string Narrow(const std::wstring& w) {
 // stopped right after writing pgr4.toml (0xc0000409).
 std::vector<fs::path> TomlPaths() { return {g_dir / "pgr4.toml"}; }
 
-std::string ReadSetting(const std::string& key) {
+// Local change (10/12/2026): whether pgr4.toml has `key` (a keybind_ line written empty stays empty,
+// not the default), and its value.
+bool FindSetting(const std::string& key, std::string& value) {
+  value.clear();
   std::ifstream in(g_dir / "pgr4.toml");
   for (std::string line; std::getline(in, line);) {
     const size_t start = line.find_first_not_of(" \t");
     if (start == std::string::npos || line.compare(start, key.size(), key) != 0) continue;
     size_t eq = line.find_first_not_of(" \t", start + key.size());
     if (eq == std::string::npos || line[eq] != '=') continue;
-    std::string value = line.substr(line.find_first_not_of(" \t", eq + 1) == std::string::npos
-                                        ? line.size()
-                                        : line.find_first_not_of(" \t", eq + 1));
+    value = line.substr(line.find_first_not_of(" \t", eq + 1) == std::string::npos
+                            ? line.size()
+                            : line.find_first_not_of(" \t", eq + 1));
     if (!value.empty() && (value[0] == '"' || value[0] == '\'')) {
       const size_t end = value.find(value[0], 1);
       value = value.substr(1, end == std::string::npos ? std::string::npos : end - 1);
     } else {
       value = value.substr(0, value.find_first_of(" \t#"));
     }
-    return value;
+    return true;
   }
-  return {};
+  return false;
+}
+
+std::string ReadSetting(const std::string& key) {
+  std::string value;
+  FindSetting(key, value);
+  return value;
 }
 
 // `value` as written (quoted by the caller when a string).
@@ -1323,6 +1518,10 @@ struct State {
   // Local change (24/11/2026): the multithreaded rendering (pgr4_native_draw_encode_thread), on
   // unless the toml says false (the game's default).
   bool multithread = true;
+  // Local change (10/12/2026, Tazz: the keyboard « doit proposer off / joueur 1 / joueur 2 et
+  // remplacer la manette »): 0 off (mnk_mode false, the SDK's default), else the player it is
+  // (mnk_player), in place of a controller.
+  int keyboard = 0;
   std::vector<Adapter> adapters;
   std::wstring profile;
 
@@ -1336,9 +1535,6 @@ struct State {
   bool rtx = false;
   bool gpu_ok = false;
   bool gpu_unsupported = false;  // a Direct3D 12 card without what the game needs
-  // A controller connected (the game needs one: PollPad's), and its name.
-  bool pad_ok = false;
-  std::wstring pad_name;
 
   std::wstring message;  // the last action's error, shown as help
 } g;
@@ -1748,6 +1944,10 @@ void Load() {
     if (g.adapters[i].ip == lan_ip) g.network = int(i) + 1;
   g.volumetric = ReadSetting("pgr4_native_volumetric_effects") == "true";
   g.multithread = ReadSetting("pgr4_native_draw_encode_thread") != "false";
+  // Local change (10/12/2026): as the game reads them (mnk_player 1 without its line).
+  g.keyboard = ReadSetting("mnk_mode") != "true" ? 0
+               : ReadSetting("mnk_player") == "2" ? 2
+                                                   : 1;
 
   // The release's layout found on its own: game\ and title-update\ beside the launcher (the
   // folders pgr4.exe looks for itself).
@@ -2968,12 +3168,19 @@ void PollUpdate(HWND hwnd) {
 // ---------------------------------------------------------------------------------------------
 // The menu.
 
-enum class Row { kPlay, kVcRedist, kName, kGameDir, kUpdate, kDlc, kLanguage, kNetwork, kVolumetric, kMultithread, kQuit, kNewVersion };
+enum class Row { kPlay, kVcRedist, kName, kGameDir, kUpdate, kDlc, kLanguage, kNetwork, kVolumetric, kMultithread, kKeyboard, kQuit, kNewVersion };
 
 std::vector<Row> g_rows;
 int g_selected = 0;
+// Local change (10/12/2026, Tazz: the selection kept under the button hints, « partout pour le
+// survol, car ça le fait aussi au menu principal »): the mouse moved off the menu's rows: none shown
+// selected (DrawMenu), no help, no A hint, until the mouse is on a row again or the controller's or
+// the keyboard's arrows or A bring the selection back where it was (that press doing nothing else).
+bool g_menu_none = false;
 
-bool Ready() { return g.game_ok && g.update_ok && g.vc_ok && g.gpu_ok && g.pad_ok; }
+// Local change (10/12/2026, Tazz, the controller check: « du coup ce check n'a plus lieu d'être »,
+// the keyboard playing in place of a controller): PLAY no longer waits for a controller.
+bool Ready() { return g.game_ok && g.update_ok && g.vc_ok && g.gpu_ok; }
 
 // The rows for where things stand: PLAY once everything is there, the game folder until then,
 // the title update only when the game is there without one. The selection stays on its row, or
@@ -2998,6 +3205,7 @@ void BuildRows() {
   g_rows.push_back(Row::kNetwork);
   g_rows.push_back(Row::kVolumetric);  // local change (22/11/2026)
   g_rows.push_back(Row::kMultithread);  // local change (24/11/2026)
+  g_rows.push_back(Row::kKeyboard);  // local change (10/12/2026)
   g_rows.push_back(Row::kQuit);
   auto index = [](Row row) {
     for (int i = 0; i < int(g_rows.size()); ++i)
@@ -3034,6 +3242,14 @@ std::wstring PickFolder(HWND hwnd, const wchar_t* title) {
   std::wstring result = path;
   CoTaskMemFree(path);
   return result;
+}
+
+// Local change (10/12/2026): the keyboard's choice a step on (off, player 1, player 2, around).
+void KeyboardStep(int delta) {
+  g.keyboard = (g.keyboard + delta + 3) % 3;
+  WriteSetting("mnk_mode", g.keyboard ? "true" : "false");
+  if (g.keyboard) WriteSetting("mnk_player", std::to_string(g.keyboard));
+  BuildRows();
 }
 
 void Step(Row row, int delta) {
@@ -3215,6 +3431,336 @@ void PollPrecompile(HWND hwnd) {
   }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Local change (10/12/2026, Tazz: « un onglet keyboard input dans le launcher où on peut remapper
+// les touches, et bien sûr activer le clavier en release »): the KEYBOARD page.
+//
+// How the game takes the keyboard (rexglue-sdk src/input/mnk/mnk_input_driver.cpp): with mnk_mode
+// on, a device of its own, synthetic, never taking a controller's ordinal (input_system.cpp
+// RefreshDevices); local change (10/12/2026): the player mnk_player says, alone, the controllers
+// taking the others in their order (device_assignment.cpp SlotAssignment); never vibrated
+// (SetState: pads only). Each button's keys:
+// keybind_<button>, alternatives split by commas, each with "Shift+", "Ctrl+" or "Alt+" before it
+// or not (held exactly: TakeModifiers, LiveModifiers), a key by its name in the SDK's table
+// (src/ui/keybinds.cpp kKeyNames, ParseVirtualKey), read again at each frame (PadBinds). A key is
+// taken by its place on the keyboard, not by its letter: SDL's scancode (window_sdl.cpp ->
+// ui/sdl_virtual_key.cpp TranslateSDLScancode), named after a US keyboard's key at that place.
+
+struct KeyButton {
+  const char* key;       // keybind_<key>
+  const char* defaults;  // the SDK's default (mnk_input_driver.cpp, its REXCVAR_DEFINE_STRING)
+};
+// Two columns of 12: the buttons, then the sticks and the d-pad. The guide button left out
+// (keybind_guide, empty in the SDK: the console's own button).
+constexpr int kKeyButtonCount = 24;
+constexpr KeyButton kKeyButtons[kKeyButtonCount] = {
+    {"a", "Semicolon,Space"},
+    {"b", "Quote,Backspace"},
+    {"x", "L"},
+    {"y", "P"},
+    {"left_shoulder", "1"},
+    {"right_shoulder", "3"},
+    {"left_trigger", "Q,I"},
+    {"right_trigger", "E,O"},
+    {"back", "Z,Tab"},
+    {"start", "X,Return"},
+    {"lstick_press", "F"},
+    {"rstick_press", "K"},
+    {"lstick_up", "W"},
+    {"lstick_down", "S"},
+    {"lstick_left", "A"},
+    {"lstick_right", "D"},
+    {"rstick_up", "Up"},
+    {"rstick_down", "Down"},
+    {"rstick_left", "Left"},
+    {"rstick_right", "Right"},
+    {"dpad_up", "Shift+Up"},
+    {"dpad_down", "Shift+Down"},
+    {"dpad_left", "Shift+Left"},
+    {"dpad_right", "Shift+Right"},
+};
+
+// A key's name for the game from its place: Windows' scan code (WM_KEYDOWN's lParam bits 16-22,
+// 0x80 added for an extended key, bit 24) as SDL takes it (SDL_windowsevents.c
+// WindowsScanCodeToSDLScanCode: its table events/scancodes_windows.h), then the SDK's key
+// (TranslateSDLScancode) and its name (kKeyNames, the first one for a key in the file). Made from
+// those three files, nothing added; nullptr: a key the game does not take.
+constexpr const char* kScanNames[256] = {
+    nullptr, "Escape", "1", "2", "3", "4", "5", "6",  // 0x00
+    "7", "8", "9", "0", "Minus", "Plus", "Backspace", "Tab",  // 0x08
+    "Q", "W", "E", "R", "T", "Y", "U", "I",  // 0x10
+    "O", "P", "LBracket", "RBracket", "Return", "Control", "A", "S",  // 0x18
+    "D", "F", "G", "H", "J", "K", "L", "Semicolon",  // 0x20
+    "Quote", "Backtick", "Shift", "Backslash", "Z", "X", "C", "V",  // 0x28
+    "B", "N", "M", "Comma", "Period", "Slash", "Shift", "NumpadStar",  // 0x30
+    "Alt", "Space", "CapsLock", "F1", "F2", "F3", "F4", "F5",  // 0x38
+    "F6", "F7", "F8", "F9", "F10", "NumLock", "ScrollLock", "Numpad7",  // 0x40
+    "Numpad8", "Numpad9", "NumpadMinus", "Numpad4", "Numpad5", "Numpad6", "NumpadPlus", "Numpad1",  // 0x48
+    "Numpad2", "Numpad3", "Numpad0", nullptr, nullptr, nullptr, nullptr, "F11",  // 0x50
+    "F12", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,  // 0x58
+    nullptr, nullptr, nullptr, nullptr, "F13", "F14", "F15", "F16",  // 0x60
+    "F17", "F18", "F19", "F20", "F21", "F22", "F23", nullptr,  // 0x68
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, "F24", nullptr,  // 0x70
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,  // 0x78
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,  // 0x80
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,  // 0x88
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,  // 0x90
+    nullptr, nullptr, nullptr, nullptr, "Return", "Control", nullptr, nullptr,  // 0x98
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,  // 0xa0
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,  // 0xa8
+    nullptr, nullptr, nullptr, nullptr, nullptr, "NumpadSlash", nullptr, "PrintScreen",  // 0xb0
+    "Alt", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,  // 0xb8
+    nullptr, nullptr, nullptr, nullptr, nullptr, "NumLock", "Pause", "Home",  // 0xc0
+    "Up", "PageUp", nullptr, "Left", nullptr, "Right", nullptr, "End",  // 0xc8
+    "Down", "PageDown", "Insert", "Delete", nullptr, nullptr, nullptr, nullptr,  // 0xd0
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,  // 0xd8
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,  // 0xe0
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,  // 0xe8
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,  // 0xf0
+    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,  // 0xf8
+};
+
+bool g_keys_page = false;
+// The selected item: row 0 the keyboard (columns 0-1) and the default keys (2-3); rows 1 to 12 a
+// button's two keys, on the left (columns 0-1: kKeyButtons 0-11) and on the right (2-3: 12-23).
+int g_key_row = 0, g_key_col = 0;
+bool g_key_capture = false;  // the selected key awaits the new one
+// Local change (10/12/2026, Tazz: « aller sur les boutons en bas garde le hover dans les touches à
+// configurer »): the mouse moved off the page's items: none shown selected (DrawKeys), A and X do
+// nothing, until the mouse is on one again or the controller's or the keyboard's arrows bring the
+// selection back where it was.
+bool g_key_none = false;
+// Local change (10/12/2026, Tazz: « touches par défaut doit demander une confirmation »): the
+// default keys asked for, waiting for VALIDER (Enter) or ANNULER (Escape, a click elsewhere).
+bool g_defaults_confirm = false;
+std::string g_keys[kKeyButtonCount][2];  // each button's keys, as keybind_ writes them
+
+int KeyButtonOf(int row, int col) { return row < 1 ? -1 : row - 1 + (col >= 2 ? 12 : 0); }
+
+// The first two keys of a keybind_ value.
+void ParseKeys(const std::string& value, std::string (&keys)[2]) {
+  keys[0].clear();
+  keys[1].clear();
+  int n = 0;
+  size_t pos = 0;
+  while (n < 2) {
+    const size_t comma = value.find(',', pos);
+    std::string token = value.substr(pos, comma == std::string::npos ? std::string::npos : comma - pos);
+    const size_t first = token.find_first_not_of(' ');
+    token = first == std::string::npos ? std::string()
+                                       : token.substr(first, token.find_last_not_of(' ') - first + 1);
+    if (!token.empty()) keys[n++] = token;
+    if (comma == std::string::npos) break;
+    pos = comma + 1;
+  }
+}
+
+void LoadKeys() {
+  for (int i = 0; i < kKeyButtonCount; ++i) {
+    std::string value;
+    if (!FindSetting(std::string("keybind_") + kKeyButtons[i].key, value))
+      value = kKeyButtons[i].defaults;  // as the game, without the line
+    ParseKeys(value, g_keys[i]);
+  }
+}
+
+void SaveKeys(int i) {
+  std::string value;
+  for (const std::string& key : g_keys[i]) {
+    if (key.empty()) continue;
+    if (!value.empty()) value += ',';
+    value += key;
+  }
+  WriteSetting(std::string("keybind_") + kKeyButtons[i].key, "\"" + value + "\"");
+}
+
+// A key's modifiers (TakeModifiers' names) and its name.
+struct KeyParts {
+  bool shift = false, ctrl = false, alt = false;
+  std::string key;
+};
+
+KeyParts SplitKey(const std::string& token) {
+  KeyParts parts;
+  std::string_view t = token;
+  for (;;) {
+    const size_t plus = t.find('+');
+    if (plus == std::string_view::npos || plus == 0) break;
+    const std::string_view head = t.substr(0, plus);
+    if (head == "Shift") {
+      parts.shift = true;
+    } else if (head == "Ctrl" || head == "Control") {
+      parts.ctrl = true;
+    } else if (head == "Alt") {
+      parts.alt = true;
+    } else {
+      break;
+    }
+    t.remove_prefix(plus + 1);
+  }
+  parts.key = std::string(t);
+  return parts;
+}
+
+std::string JoinKey(const KeyParts& parts) {
+  return std::string(parts.shift ? "Shift+" : "") + (parts.ctrl ? "Ctrl+" : "") +
+         (parts.alt ? "Alt+" : "") + parts.key;
+}
+
+// A name's place (kScanNames' index), -1 for none.
+int KeyIndex(const std::string& name) {
+  for (int i = 0; i < 256; ++i)
+    if (kScanNames[i] && name == kScanNames[i]) return i;
+  return -1;
+}
+
+// The key at that place as the player's own keyboard names it (Windows, its layout: a French
+// keyboard's Z for the game's W).
+std::wstring KeyCapLabel(int index) {
+  LONG lparam = LONG(index & 0x7F) << 16;
+  if (index & 0x80) lparam |= 1 << 24;
+  if (index == 0xC6) lparam = 0x45 << 16;  // Pause: SDL's 0xE046 for its scan code 0x45
+  wchar_t name[64] = {};
+  if (GetKeyNameTextW(lparam, name, 64) <= 0) return Widen(kScanNames[index]);
+  CharUpperW(name);
+  return name;
+}
+
+std::wstring KeyLabel(const std::string& token) {
+  const KeyParts parts = SplitKey(token);
+  std::wstring label;
+  if (parts.shift) label += KeyCapLabel(0x2A) + L"+";
+  if (parts.ctrl) label += KeyCapLabel(0x1D) + L"+";
+  if (parts.alt) label += KeyCapLabel(0x38) + L"+";
+  const int index = KeyIndex(parts.key);
+  return label + (index >= 0 ? KeyCapLabel(index) : Widen(parts.key));
+}
+
+// The keys the game itself takes in a release: F2 (bind_original_look, pgr4-native renderer.cpp),
+// F5 (the free camera, pgr4_freecam.cpp), the console's (bind_console "Backtick", the SDK's
+// rex_app.cpp), and Alt+F4 (Windows closes the game).
+bool KeyTaken(const KeyParts& parts) {
+  return parts.key == "F2" || parts.key == "F5" || parts.key == "Backtick" ||
+         (parts.alt && parts.key == "F4");
+}
+
+// The same key on another button too (both pressed by it), or a name the game does not know.
+bool KeyFaulty(const std::string& token) {
+  const KeyParts parts = SplitKey(token);
+  if (KeyIndex(parts.key) < 0) return true;
+  const std::string key = JoinKey(parts);
+  int count = 0;
+  for (const auto& keys : g_keys)
+    for (const std::string& other : keys)
+      if (!other.empty() && JoinKey(SplitKey(other)) == key) ++count;
+  return count > 1;
+}
+
+void OpenKeys() {
+  g_key_none = false;  // local change (10/12/2026)
+  g_defaults_confirm = false;
+  LoadKeys();
+  g_keys_page = true;
+  g_key_row = 0;
+  g_key_col = 0;
+  g_key_capture = false;
+  g.message.clear();
+}
+
+void CloseKeys() {
+  g_menu_none = false;  // local change (10/12/2026)
+  g_defaults_confirm = false;
+  g_keys_page = false;
+  g_key_capture = false;
+  g.message.clear();
+}
+
+void KeysMove(int rows, int cols) {
+  g.message.clear();
+  if (g_key_none) {  // local change (10/12/2026): the selection back where it was
+    g_key_none = false;
+    return;
+  }
+  // Local change (10/12/2026, Tazz: arrows « comme sur la page principale »): left and right
+  // change the keyboard's choice, as the menu's spinners do (the default keys: from the buttons
+  // under them, up).
+  if (rows == 0 && cols && g_key_row == 0 && g_key_col < 2) {
+    KeyboardStep(cols > 0 ? 1 : -1);
+    return;
+  }
+  g_key_row = (g_key_row + rows + 13) % 13;
+  if (g_key_row == 0 && cols) {
+    g_key_col = cols > 0 ? 2 : 0;  // two items on the first row
+  } else {
+    g_key_col = std::clamp(g_key_col + cols, 0, 3);
+  }
+}
+
+void KeysActivate() {
+  g.message.clear();
+  if (g_key_none) {  // local change (10/12/2026): the selection back first
+    g_key_none = false;
+    return;
+  }
+  if (g_key_row == 0 && g_key_col < 2) {
+    KeyboardStep(1);
+  } else if (g_key_row == 0) {
+    g_defaults_confirm = true;  // local change (10/12/2026): asked first (KeysResetDefaults)
+  } else {
+    g_key_capture = true;
+  }
+}
+
+// Local change (10/12/2026): the default keys, confirmed: every button's keys as the SDK's.
+void KeysResetDefaults() {
+  g_defaults_confirm = false;
+  g.message.clear();
+  for (int i = 0; i < kKeyButtonCount; ++i) {
+    ParseKeys(kKeyButtons[i].defaults, g_keys[i]);
+    SaveKeys(i);
+  }
+}
+
+void KeysErase() {
+  if (g_key_none) {  // local change (10/12/2026): the selection back first
+    g_key_none = false;
+    return;
+  }
+  const int i = KeyButtonOf(g_key_row, g_key_col);
+  if (i < 0) return;
+  g.message.clear();
+  g_keys[i][g_key_col & 1].clear();
+  SaveKeys(i);
+}
+
+// The new key for the selected one: WM_KEYDOWN's (or WM_SYSKEYDOWN's) lParam, the modifiers held
+// with it.
+void CaptureKey(LPARAM lparam) {
+  g_key_capture = false;
+  const int scan = int((lparam >> 16) & 0x7F);  // SDL drops the high bit too
+  const bool extended = ((lparam >> 24) & 1) != 0;
+  int index = scan | (extended ? 0x80 : 0);
+  if (!extended && scan == 0x45) index = 0xC6;  // Pause (SDL: 0xE046)
+  const char* name = scan ? kScanNames[index] : nullptr;
+  if (!name) {
+    g.message = T(kKeyUnusable);
+    return;
+  }
+  KeyParts parts;
+  parts.shift = GetKeyState(VK_SHIFT) < 0;
+  parts.ctrl = GetKeyState(VK_CONTROL) < 0;
+  parts.alt = GetKeyState(VK_MENU) < 0;
+  parts.key = name;
+  if (KeyTaken(parts)) {
+    g.message = T(kKeyTaken);
+    return;
+  }
+  const int i = KeyButtonOf(g_key_row, g_key_col);
+  if (i < 0) return;
+  g_keys[i][g_key_col & 1] = JoinKey(parts);
+  SaveKeys(i);
+}
+
 void Activate(HWND hwnd, Row row);
 
 // The name being edited (g_editing): its text and the cursor (a character's index, or the size
@@ -3354,6 +3900,9 @@ void Activate(HWND hwnd, Row row) {
     case Row::kVolumetric:
     case Row::kMultithread:
       Step(row, 1);
+      break;
+    case Row::kKeyboard:
+      OpenKeys();  // local change (10/12/2026): its page
       break;
     case Row::kQuit:
       DestroyWindow(hwnd);
@@ -3517,6 +4066,26 @@ D2D1_RECT_F RowRect(int i) {
   return {kMenuLeft, top, kMenuRight, top + height};
 }
 
+// Local change (10/12/2026): the KEYBOARD page's 13 rows from the menu's top, its help under them;
+// on a row a button's name, then its two keys, on the left half and on the right one.
+constexpr float kKeysRow = 30, kKeysHalf = 464, kKeysRight = 536, kKeysName = 164, kKeysCell = 146;
+
+float KeysHelpTop() { return kMenuTop + 13 * kKeysRow + 8; }
+
+D2D1_RECT_F KeyItemRect(int row, int col) {
+  const float top = kMenuTop + row * kKeysRow, bottom = top + kKeysRow - 4;
+  const float half = col < 2 ? kMenuLeft : kKeysRight;
+  if (row == 0) return {half, top, half + kKeysHalf, bottom};
+  const float left = half + kKeysName + (col & 1) * (kKeysCell + 8);
+  return {left, top, left + kKeysCell, bottom};
+}
+
+
+// Local change (10/12/2026): the keyboard's choice: off, player 1, player 2.
+std::wstring KeyboardValue() {
+  return g.keyboard == 1 ? T(kKeysPlayer1) : g.keyboard == 2 ? T(kKeysPlayer2) : T(kKeysOff);
+}
+
 std::wstring RowLabel(Row row) {
   switch (row) {
     case Row::kPlay: return T(kPlay);
@@ -3529,6 +4098,7 @@ std::wstring RowLabel(Row row) {
     case Row::kNetwork: return T(kNetwork);
     case Row::kVolumetric: return T(kVolumetric);
     case Row::kMultithread: return T(kMultithread);
+    case Row::kKeyboard: return T(kKeyboard);
     case Row::kQuit: return T(kQuit);
     case Row::kNewVersion: return T(kNewVersion);
   }
@@ -3547,6 +4117,7 @@ std::wstring RowHelp(Row row) {
     case Row::kNetwork: return T(kNetworkHelp);
     case Row::kVolumetric: return T(kVolumetricHelp);
     case Row::kMultithread: return T(kMultithreadHelp);
+    case Row::kKeyboard: return T(kKeyboardHelp);
     case Row::kQuit: return T(kQuitHelp);
     case Row::kNewVersion:
       return g_dev_build || CurrentRelease().zip_url.empty() ? T(kNewVersionPageHelp)
@@ -3573,6 +4144,7 @@ std::wstring RowValue(Row row) {
                        : T(kAuto);
     case Row::kVolumetric: return g.volumetric ? T(kEffectsOn) : T(kEffectsOff);
     case Row::kMultithread: return g.multithread ? T(kOneOn) : T(kOneOff);
+    case Row::kKeyboard: return KeyboardValue();
     case Row::kNewVersion:
       return L"V" + Widen(g_version) + L"  →  V" + Widen(CurrentRelease().version);
     default: return {};
@@ -3587,7 +4159,7 @@ bool IsSpinner(Row row) {
 // Local change (24/11/2026, Tazz: « affiche le texte sur la totalité de la longueur et les boutons
 // en dessous »): the help line spans the menu's left edge to the panel's right one, the button
 // hints under it, and the window as tall as the tallest help needs (each language, each row of
-// these rows, PLAY counted before it shows so a controller does not move it); 600 at least.
+// these rows, PLAY counted before it shows so a check does not move it); 600 at least.
 constexpr float kHelpRight = 1000;
 float g_height = kHeight;            // the window's height, DIPs
 float g_help_height = 50;            // the help box's height
@@ -3609,8 +4181,11 @@ void FitLayout() {
   if (g_rows == g_fitted_rows) return;
   g_fitted_rows = g_rows;
   const bool play = !g_rows.empty() && g_rows.front() == Row::kPlay;
-  const float top = std::max(498.0f, RowRect(int(g_rows.size()) - 1).bottom + 8 +
-                                         (play ? 0 : kPlayHeight + 8));
+  // Local change (10/12/2026): the KEYBOARD page's help as low as its rows need, the window the
+  // same height on both pages.
+  const float top = std::max({498.0f, KeysHelpTop(),
+                              RowRect(int(g_rows.size()) - 1).bottom + 8 +
+                                  (play ? 0 : kPlayHeight + 8)});
   float help = 50;
   const wchar_t* const* texts = g_texts;
   const bool playstation = g_playstation;
@@ -3620,6 +4195,9 @@ void FitLayout() {
       g_playstation = ps;
       help = std::max({help, HelpHeight(T(kPlayHelp)), HelpHeight(T(kNameEditHelp))});
       for (Row row : g_rows) help = std::max(help, HelpHeight(RowHelp(row)));
+      for (Str s : {kKeyboardUseHelp, kDefaultKeysHelp, kBindHelp, kPressKey, kKeyTaken,
+                    kKeyUnusable, kDefaultKeysAsk})  // local change (10/12/2026)
+        help = std::max(help, HelpHeight(T(s)));
     }
   }
   g_texts = texts;
@@ -3629,7 +4207,7 @@ void FitLayout() {
   g_height = std::max(kHeight, g_hints_y + 40);
 }
 
-// The window to g_height (the rows changed: a check, the controller).
+// The window to g_height (the rows changed: a check).
 void FitWindow(HWND hwnd) {
   FitLayout();
   RECT rc;
@@ -3778,7 +4356,7 @@ void DrawMenu() {
   for (int i = 0; i < int(g_rows.size()); ++i) {
     const Row row = g_rows[i];
     const D2D1_RECT_F r = RowRect(i);
-    const bool selected = i == g_selected;
+    const bool selected = !g_menu_none && i == g_selected;
     const bool play = row == Row::kPlay;
     const bool disabled = play && !Ready();
     if (selected) {
@@ -3855,7 +4433,8 @@ void DrawCheck(float y, const wchar_t* label, bool ok, const std::wstring& detai
 
 void DrawPanel() {
   const bool show_update = !kHasBuiltInUpdate || (g.game_ok && !g.update_ok);
-  const float bottom = kPanel.top + 50 + (show_update ? 5 : 4) * 58.0f + 8;
+  // Local change (10/12/2026): no controller check (Ready).
+  const float bottom = kPanel.top + 50 + (show_update ? 4 : 3) * 58.0f + 8;
   FillSlanted(kPanel.left, kPanel.top, kPanel.right, bottom, 0, Brush(kWhite, 0.75f));
   const float badge = TextWidth(T(kChecks), g_badge.Get()) + 40;
   FillSlanted(kPanel.left, kPanel.top, kPanel.left + badge, kPanel.top + 34, 10, Brush(kRed));
@@ -3877,9 +4456,6 @@ void DrawPanel() {
             g.gpu_ok            ? g.gpu_name + L" · " + (g.rtx ? T(kDlss) : T(kFsr))
             : g.gpu_unsupported ? std::wstring(T(kGpuUnsupported))
                                 : std::wstring(T(kNoGpu)));
-  y += 58;
-  // The game is played with a controller: PLAY waits for one.
-  DrawCheck(y, T(kCheckPad), g.pad_ok, g.pad_ok ? g.pad_name : std::wstring(T(kPadMissing)));
 }
 
 // A PlayStation face button: a dark disc and its symbol in its colour, for an Xbox letter.
@@ -3911,14 +4487,54 @@ void DrawPlayStationButton(float x, float y, wchar_t letter) {
   }
 }
 
-void DrawButtonHint(float x, float y, const wchar_t* letter, D2D1_COLOR_F color,
-                    const wchar_t* label) {
+// Local change (10/12/2026, Tazz: « quand la souris ou le clavier prend le contrôle, fais
+// disparaître les touches manette des boutons pour valider / retour », « et crée un hover souris
+// sur les boutons »): the controller's icons in the button hints only while the controller was
+// the last one used (PollPad: a press); the mouse moved or clicked, or a key pressed (WndProc):
+// the words alone, each on a red slant under the mouse, as the menu's selected row.
+bool g_pad_hints = true;
+D2D1_POINT_2F g_mouse = {-1, -1};  // the mouse in the window, DIPs; out of it: {-1, -1}
+
+bool Inside(D2D1_RECT_F r, D2D1_POINT_2F p);
+
+// A hint's width: its icon (the controller's) and its word.
+float HintWidth(const wchar_t* label) {
+  return (g_pad_hints ? 32 : 0) + TextWidth(label, g_menu.Get());
+}
+// Between two hints: as the footers had them, with icons; as the KEYBOARD page's, words alone.
+float HintGap() { return g_pad_hints ? 22.0f : 34.0f; }
+
+// A hint's area: clicked (g_hint_hits) and lit under the mouse.
+D2D1_RECT_F HintRect(float x, float y, float width) {
+  return {x - 6, y - 6, x + width + 6, y + 32};
+}
+
+// A word alone, on the red slant under the mouse when it can be clicked.
+void DrawWordHint(float x, float y, const wchar_t* label, bool clickable) {
+  const float width = TextWidth(label, g_menu.Get());
+  const D2D1_RECT_F r = HintRect(x, y, width);
+  const bool hover = clickable && Inside(r, g_mouse);
+  if (hover) FillSlanted(r.left - 7, r.top, r.right - 7, r.bottom, 14, Brush(kRed));
+  Text(label, g_menu.Get(), {x, y - 4, x + width + 40, y + 30}, hover ? kWhite : kInk);
+}
+
+// A controller's button: its Xbox letter in its colour, or its PlayStation symbol.
+void DrawButtonIcon(float x, float y, const wchar_t* letter, D2D1_COLOR_F color) {
   if (g_playstation) {
     DrawPlayStationButton(x, y, letter[0]);
   } else {
     g_render->FillEllipse({{x + 13, y + 13}, 13, 13}, Brush(color));
     Text(letter, g_badge.Get(), {x, y - 1, x + 26, y + 26}, kWhite, DWRITE_TEXT_ALIGNMENT_CENTER);
   }
+}
+
+void DrawButtonHint(float x, float y, const wchar_t* letter, D2D1_COLOR_F color,
+                    const wchar_t* label, bool clickable = true) {
+  if (!g_pad_hints) {  // local change (10/12/2026): the mouse or the keyboard last
+    DrawWordHint(x, y, label, clickable);
+    return;
+  }
+  DrawButtonIcon(x, y, letter, color);
   Text(label, g_menu.Get(), {x + 32, y - 4, x + 400, y + 30}, kInk);
 }
 
@@ -3960,8 +4576,8 @@ void DrawUpdate() {
          DWRITE_TEXT_ALIGNMENT_CENTER);
   }
   if (!installing) {
-    const float x = kHelpRight - 32 - TextWidth(T(kCancel), g_menu.Get());
-    DrawButtonHint(x, g_hints_y, L"B", kRed, T(kCancel));
+    const float x = kHelpRight - HintWidth(T(kCancel));  // local change (10/12/2026)
+    DrawButtonHint(x, g_hints_y, L"B", kRed, T(kCancel), false);
   }
 }
 
@@ -4195,13 +4811,20 @@ void DrawChangelog() {
     g_render->FillRectangle(g_changelog_thumb, Brush(g_changelog_drag ? kDarkRed : kRed));
   }
   // A: the update; B: back.
-  const float b_width = 32 + TextWidth(T(kReturn), g_menu.Get());
-  const float a_width = 32 + TextWidth(T(kInstallUpdate), g_menu.Get());
-  const float b_x = kHelpRight - b_width, a_x = b_x - 22 - a_width;
+  // Local change (10/12/2026): words alone after the mouse or the keyboard (HintWidth), their
+  // clicked area then the one lit (HintRect).
+  const float b_width = HintWidth(T(kReturn));
+  const float a_width = HintWidth(T(kInstallUpdate));
+  const float b_x = kHelpRight - b_width, a_x = b_x - HintGap() - a_width;
   DrawButtonHint(a_x, g_hints_y, L"A", kGreen, T(kInstallUpdate));
   DrawButtonHint(b_x, g_hints_y, L"B", kRed, T(kReturn));
-  g_changelog_hints[0] = {a_x, g_hints_y - 4, a_x + a_width, g_hints_y + 30};
-  g_changelog_hints[1] = {b_x, g_hints_y - 4, b_x + b_width, g_hints_y + 30};
+  if (g_pad_hints) {
+    g_changelog_hints[0] = {a_x, g_hints_y - 4, a_x + a_width, g_hints_y + 30};
+    g_changelog_hints[1] = {b_x, g_hints_y - 4, b_x + b_width, g_hints_y + 30};
+  } else {
+    g_changelog_hints[0] = HintRect(a_x, g_hints_y, a_width);
+    g_changelog_hints[1] = HintRect(b_x, g_hints_y, b_width);
+  }
 }
 
 bool Inside(D2D1_RECT_F r, D2D1_POINT_2F p);
@@ -4260,9 +4883,19 @@ void AutoShowChangelog() {
   ShowChangelog();
 }
 
+// Local change (10/12/2026, Tazz: « on peut pas interagir avec la souris dans le launcher pour faire
+// retour »): the button hints drawn this frame (DrawFooter, DrawKeysFooter), each clicked as its
+// button (PressHint).
+struct HintHit {
+  D2D1_RECT_F rect;
+  wchar_t letter;
+};
+std::vector<HintHit> g_hint_hits;
+
 void DrawFooter() {
   const std::wstring help = !g.message.empty() ? g.message
                            : g_editing         ? std::wstring(T(kNameEditHelp))
+                           : g_menu_none       ? std::wstring()  // local change (10/12/2026)
                                                : RowHelp(g_rows[std::clamp(g_selected, 0, int(g_rows.size()) - 1)]);
   const float top = HelpTop();
   Text(help, g_help.Get(), {kMenuLeft, top, kHelpRight, std::min(top + g_help_height, g_hints_y - 4)},
@@ -4272,14 +4905,21 @@ void DrawFooter() {
     D2D1_COLOR_F color;
     Str label;
   };
-  std::vector<Hint> hints = {{L"A", kGreen, kSelect}};
+  // Local change (10/12/2026): A only with a row selected (g_menu_none). Words alone (the mouse
+  // or the keyboard last, g_pad_hints false): no SELECT but while the name is typed (Tazz:
+  // « il est inutile en mode clavier souris »): the mouse leaving the rows takes the selection
+  // away, so it could never be clicked, and Enter does it on the keyboard.
+  std::vector<Hint> hints;
+  if (g_editing || (!g_menu_none && g_pad_hints)) hints.push_back({L"A", kGreen, kSelect});
   if (Ready()) hints.push_back({L"Y", kYellow, kLaunchHint});
   hints.push_back({L"B", kRed, kBack});
   float x = kHelpRight;
   for (int i = int(hints.size()) - 1; i >= 0; --i) {
-    x -= 32 + TextWidth(T(hints[i].label), g_menu.Get());
+    const float width = HintWidth(T(hints[i].label));  // local change (10/12/2026)
+    x -= width;
     DrawButtonHint(x, g_hints_y, hints[i].letter, hints[i].color, T(hints[i].label));
-    x -= 22;
+    g_hint_hits.push_back({HintRect(x, g_hints_y, width), hints[i].letter[0]});
+    x -= HintGap();
   }
   // The launcher's installed version, on the left of the hints' line (Tazz, 05/12/2026: then
   // « plus petit et en noir »): the menu's small size, in the hints' ink, centred on their line;
@@ -4288,8 +4928,133 @@ void DrawFooter() {
        kInk);
 }
 
+// Local change (10/12/2026): the KEYBOARD page. A button's name as the controller in use shows it
+// (DrawButtonHint's letters or symbols for A, B, X and Y).
+std::wstring KeyButtonName(int i) {
+  static const wchar_t* const kXbox[] = {L"LB", L"RB", L"LT", L"RT", L"BACK", L"START"};
+  static const wchar_t* const kPlayStation[] = {L"L1", L"R1", L"L2", L"R2", L"CREATE", L"OPTIONS"};
+  static const wchar_t* const kArrows[] = {L" ↑", L" ↓", L" ←", L" →"};
+  if (i >= 4 && i < 10) return (g_playstation ? kPlayStation : kXbox)[i - 4];
+  if (i == 10) return g_playstation ? L"L3" : std::wstring(L"LS ") + T(kStickClick);
+  if (i == 11) return g_playstation ? L"R3" : std::wstring(L"RS ") + T(kStickClick);
+  if (i >= 12 && i < 16) return L"LS" + std::wstring(kArrows[i - 12]);
+  if (i >= 16 && i < 20) return L"RS" + std::wstring(kArrows[i - 16]);
+  if (i >= 20) return T(kDpad) + std::wstring(kArrows[i - 20]);
+  return {};
+}
+
+// Local change (10/12/2026): the page's keyboard choice, its arrows: the right one at the item's
+// right edge, the left one past the widest of the three values.
+float KeysValueRight() { return KeyItemRect(0, 0).right - 16; }
+float KeysValueLeft() {
+  float width = 0;
+  for (Str s : {kKeysOff, kKeysPlayer1, kKeysPlayer2})
+    width = std::max(width, TextWidth(T(s), g_menu_small.Get()));
+  return KeysValueRight() - width - 28;
+}
+
+void DrawKeys() {
+  // The first row: the keyboard on or off, the default keys.
+  for (int c : {0, 2}) {
+    const D2D1_RECT_F r = KeyItemRect(0, c);
+    const bool selected = !g_key_none && g_key_row == 0 && (g_key_col < 2) == (c < 2);
+    if (selected) {
+      FillSlanted(r.left - 14, r.top, r.right, r.bottom, 10, Brush(kRed));
+    } else {
+      FillSlanted(r.left - 14, r.top, r.right, r.bottom, 10, Brush(kWhite, 0.75f));
+    }
+    const D2D1_COLOR_F ink = selected ? kWhite : kInk;
+    Text(c < 2 ? T(kKeyboard) : T(kDefaultKeys), g_menu_small.Get(),
+         {r.left + 8, r.top, r.right - 12, r.bottom}, ink);
+    if (c < 2) {
+      // Local change (10/12/2026, Tazz: « des petites flèches comme sur la page principale »):
+      // the menu's spinner, the value between two arrows.
+      const float left = KeysValueLeft(), right = KeysValueRight(), cy = (r.top + r.bottom) / 2;
+      const D2D1_COLOR_F arrow = selected ? kWhite : kRed;
+      FillTriangle({left, cy}, {left + 9, cy - 8}, {left + 9, cy + 8}, Brush(arrow));
+      FillTriangle({right, cy}, {right - 9, cy - 8}, {right - 9, cy + 8}, Brush(arrow));
+      Text(KeyboardValue(), g_menu_small.Get(), {left + 14, r.top, right - 14, r.bottom},
+           selected ? kWhite : kRed, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+  }
+  static const wchar_t* const kFace[] = {L"A", L"B", L"X", L"Y"};
+  const D2D1_COLOR_F face[] = {kGreen, kRed, D2D1::ColorF(0.10f, 0.40f, 0.85f), kYellow};
+  for (int row = 1; row < 13; ++row) {
+    for (int half = 0; half < 2; ++half) {
+      const int i = row - 1 + half * 12;
+      const D2D1_RECT_F first = KeyItemRect(row, half * 2);
+      const float name_left = first.left - kKeysName;
+      if (i < 4) {
+        DrawButtonIcon(name_left + 4, first.top + (first.bottom - first.top - 26) / 2, kFace[i],
+                       face[i]);
+      } else {
+        Text(KeyButtonName(i), g_menu_small.Get(), {name_left, first.top, first.left - 8, first.bottom},
+             kInk);
+      }
+      for (int slot = 0; slot < 2; ++slot) {
+        const int col = half * 2 + slot;
+        const D2D1_RECT_F r = KeyItemRect(row, col);
+        const bool selected = !g_key_none && g_key_row == row && g_key_col == col;
+        FillSlanted(r.left, r.top, r.right, r.bottom, 8,
+                    selected ? Brush(kRed) : Brush(kWhite, 0.75f));
+        const std::string& key = g_keys[i][slot];
+        std::wstring text;
+        D2D1_COLOR_F ink = kInk;
+        if (selected && g_key_capture) {
+          text = std::fmod(g_time, 1.0) < 0.6 ? L"…" : L"";
+          ink = kWhite;
+        } else if (key.empty()) {
+          text = L"—";
+          ink = selected ? kWhite : kGrey;
+        } else {
+          text = KeyLabel(key);
+          ink = selected ? kWhite : KeyFaulty(key) ? kRed : kInk;
+        }
+        Text(text, g_value.Get(), {r.left + 6, r.top, r.right - 2, r.bottom}, ink,
+             DWRITE_TEXT_ALIGNMENT_CENTER);
+      }
+    }
+  }
+}
+
+void DrawKeysFooter() {
+  const std::wstring help = !g.message.empty() ? g.message
+                            : g_defaults_confirm ? std::wstring(T(kDefaultKeysAsk))
+                            : g_key_capture    ? std::wstring(T(kPressKey))
+                            : g_key_none || g_key_row > 0 ? std::wstring(T(kBindHelp))
+                            : g_key_col < 2    ? std::wstring(T(kKeyboardUseHelp))
+                                               : std::wstring(T(kDefaultKeysHelp));
+  const float top = KeysHelpTop();
+  Text(help, g_help.Get(), {kMenuLeft, top, kHelpRight, std::min(top + g_help_height, g_hints_y - 4)},
+       g.message.empty() ? kInk : kRed);
+  // Local change (10/12/2026, Tazz: A and X « pas utiles dans le menu clavier », « pas besoin
+  // d'afficher la touche B, juste retour », « ce menu est clavier souris, pas manette »): words
+  // only, clicked (PressHint: 'A' confirms, 'B' gives up or goes back).
+  struct Hint {
+    wchar_t action;
+    Str label;
+  };
+  std::vector<Hint> hints;
+  if (g_defaults_confirm) {
+    hints = {{L'A', kSelect}, {L'B', kCancel}};
+  } else if (g_key_capture) {
+    hints = {{L'B', kCancel}};
+  } else {
+    hints = {{L'B', kReturn}};
+  }
+  float x = kHelpRight;
+  for (int i = int(hints.size()) - 1; i >= 0; --i) {
+    const float width = TextWidth(T(hints[i].label), g_menu.Get());
+    x -= width;
+    DrawWordHint(x, g_hints_y, T(hints[i].label), true);  // local change (10/12/2026): lit
+    g_hint_hits.push_back({HintRect(x, g_hints_y, width), hints[i].action});
+    x -= 34;
+  }
+}
+
 void Draw() {
   g_render->SetTransform(D2D1::Matrix3x2F::Identity());
+  g_hint_hits.clear();  // local change (10/12/2026): the footers' hints, drawn again
   DrawBackdrop();
   DrawHeader();
   if (g_precompile || g_show_precompile) {  // local change (24/11/2026): the step alone
@@ -4302,6 +5067,11 @@ void Draw() {
   }
   if (g_changelog && g_update_state == UpdateState::kAvailable) {  // local change (05/12/2026)
     DrawChangelog();
+    return;
+  }
+  if (g_keys_page) {  // local change (10/12/2026)
+    DrawKeys();
+    DrawKeysFooter();
     return;
   }
   DrawMenu();
@@ -4390,6 +5160,22 @@ int RowAt(D2D1_POINT_2F p) {
     if (Inside(r, p)) return i;
   }
   return -1;
+}
+
+// The item under the mouse (a button's name: its first key).
+bool KeyItemAt(D2D1_POINT_2F p, int& row, int& col) {
+  for (int r = 0; r < 13; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      D2D1_RECT_F rect = KeyItemRect(r, c);
+      if (r > 0 && (c & 1) == 0) rect.left -= kKeysName;
+      if (Inside(rect, p)) {
+        row = r;
+        col = c;
+        return true;
+      }
+    }
+  }
+  return false;
 }
 
 void Move(int delta) {
@@ -4536,40 +5322,24 @@ bool ReadSdlPad(WORD& buttons, SHORT& lx, SHORT& ly) {
   return true;
 }
 
-// Whether a controller is connected, each frame: SDL's first gamepad (its name), else an XInput
-// pad. A change makes the rows again (PLAY needs one).
+// SDL's first gamepad kept open, each frame, for PollPad (XInput pads are read there). Local change
+// (10/12/2026): no longer a check (Ready).
 void CheckPad() {
-  bool ok = false;
-  std::wstring name;
-  if (g_sdl) {
-    SDL_UpdateGamepads();
-    if (g_gamepad && !SDL_GamepadConnected(g_gamepad)) {
-      SDL_CloseGamepad(g_gamepad);
-      g_gamepad = nullptr;
-    }
-    if (!g_gamepad) {
-      int count = 0;
-      SDL_JoystickID* ids = SDL_GetGamepads(&count);
-      if (ids && count > 0) g_gamepad = SDL_OpenGamepad(ids[0]);
-      SDL_free(ids);
-    }
-    if (g_gamepad) {
-      ok = true;
-      const char* n = SDL_GetGamepadName(g_gamepad);
-      name = Widen(n ? n : "");
-    }
+  if (!g_sdl) return;
+  SDL_UpdateGamepads();
+  if (g_gamepad && !SDL_GamepadConnected(g_gamepad)) {
+    SDL_CloseGamepad(g_gamepad);
+    g_gamepad = nullptr;
   }
-  if (!ok) {
-    XINPUT_STATE state = {};
-    for (DWORD i = 0; i < XUSER_MAX_COUNT && !ok; ++i) ok = XInputGetState(i, &state) == ERROR_SUCCESS;
-    if (ok) name = L"XInput";
-  }
-  g.pad_name = name;
-  if (ok != g.pad_ok) {
-    g.pad_ok = ok;
-    BuildRows();
+  if (!g_gamepad) {
+    int count = 0;
+    SDL_JoystickID* ids = SDL_GetGamepads(&count);
+    if (ids && count > 0) g_gamepad = SDL_OpenGamepad(ids[0]);
+    SDL_free(ids);
   }
 }
+
+void PressHint(HWND hwnd, wchar_t letter);
 
 void PollPad(HWND hwnd) {
   WORD buttons = 0;
@@ -4595,6 +5365,7 @@ void PollPad(HWND hwnd) {
   if (lx > kDead) buttons |= XINPUT_GAMEPAD_DPAD_RIGHT;
   if (lx < -kDead) buttons |= XINPUT_GAMEPAD_DPAD_LEFT;
   const WORD pressed = buttons & ~g_pad.buttons;
+  if (pressed) g_pad_hints = true;  // local change (10/12/2026)
   constexpr WORD kDirections = XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN |
                                XINPUT_GAMEPAD_DPAD_LEFT | XINPUT_GAMEPAD_DPAD_RIGHT;
   WORD act = pressed;
@@ -4639,6 +5410,12 @@ void PollPad(HWND hwnd) {
     }
     return;
   }
+  // Local change (10/12/2026, Tazz: « ce menu est clavier souris, pas manette »): the KEYBOARD
+  // page takes the controller's B only, as RETOUR (or ANNULER): never stuck there.
+  if (g_keys_page) {
+    if (act & XINPUT_GAMEPAD_B) PressHint(hwnd, L'B');
+    return;
+  }
   if (g_editing) {
     if (act & XINPUT_GAMEPAD_DPAD_UP) EditCycle(1);
     if (act & XINPUT_GAMEPAD_DPAD_DOWN) EditCycle(-1);
@@ -4649,6 +5426,14 @@ void PollPad(HWND hwnd) {
     if (act & XINPUT_GAMEPAD_B) EndEdit(false);
     return;
   }
+  // Local change (10/12/2026): no row selected (the mouse off them): the arrows or A bring the
+  // selection back, nothing else.
+  constexpr WORD kMenuKeys = XINPUT_GAMEPAD_DPAD_UP | XINPUT_GAMEPAD_DPAD_DOWN |
+                             XINPUT_GAMEPAD_DPAD_LEFT | XINPUT_GAMEPAD_DPAD_RIGHT | XINPUT_GAMEPAD_A;
+  if (g_menu_none && (act & kMenuKeys)) {
+    g_menu_none = false;
+    act &= WORD(~kMenuKeys);
+  }
   if (act & XINPUT_GAMEPAD_DPAD_UP) Move(-1);
   if (act & XINPUT_GAMEPAD_DPAD_DOWN) Move(1);
   if (act & XINPUT_GAMEPAD_DPAD_LEFT) Step(g_rows[g_selected], -1);
@@ -4656,6 +5441,36 @@ void PollPad(HWND hwnd) {
   if (act & XINPUT_GAMEPAD_A) Activate(hwnd, g_rows[g_selected]);
   if (act & XINPUT_GAMEPAD_Y) PlayNow(hwnd);
   if (act & XINPUT_GAMEPAD_B) DestroyWindow(hwnd);
+}
+
+// Local change (10/12/2026): a button hint clicked: what its button does there (PollPad's).
+void PressHint(HWND hwnd, wchar_t letter) {
+  if (g_keys_page) {
+    // Local change (10/12/2026): VALIDER / ANNULER of the default keys, ANNULER of a key awaited,
+    // RETOUR.
+    if (g_defaults_confirm) {
+      if (letter == L'A') KeysResetDefaults();
+      if (letter == L'B') g_defaults_confirm = false;
+      return;
+    }
+    if (g_key_capture) {
+      if (letter == L'B') g_key_capture = false;
+      return;
+    }
+    if (letter == L'B') {
+      CloseKeys();
+      g_menu_none = true;  // the mouse on the hints, off the rows
+    }
+    return;
+  }
+  if (g_editing) {
+    if (letter == L'A') EndEdit(true);
+    if (letter == L'B') EndEdit(false);
+    return;
+  }
+  if (letter == L'A' && !g_menu_none) Activate(hwnd, g_rows[g_selected]);
+  if (letter == L'Y') PlayNow(hwnd);
+  if (letter == L'B') DestroyWindow(hwnd);
 }
 
 static int g_autostart_ticks = 0;  // --autostart (wWinMain)
@@ -4671,7 +5486,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       CheckPad();
       g_changelog_pad = 0;  // local change (05/12/2026): set again by PollPad while held
       // Local change (pgr4 project): --autostart, for some 5 seconds at most: a check still
-      // missing then (no controller, say) leaves the launcher open, as PLAY would.
+      // missing then leaves the launcher open, as PLAY would.
       if (g_autostart_ticks > 0) {
         --g_autostart_ticks;
         if (Ready()) {
@@ -4716,16 +5531,38 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     }
     case WM_MOUSEMOVE: {
       const D2D1_POINT_2F p = ToDips(lparam);
+      // Local change (10/12/2026): a real move (not the one Windows sends when the window shows
+      // under the mouse): the words alone in the hints.
+      if (g_mouse.x >= 0 && (p.x != g_mouse.x || p.y != g_mouse.y)) g_pad_hints = false;
+      g_mouse = p;
       if (g_changelog_drag) {  // local change (05/12/2026): the changelog's thumb dragged
         ChangelogDragTo(p.y);
         return 0;
       }
       g_hover_button = Inside(kMinimize, p) ? 0 : Inside(kClose, p) ? 1 : -1;
-      const int row = RowAt(p);
-      if (!g_editing && !g_precompile && !UpdateBusy() && !ChangelogShown() && row >= 0 &&
-          row != g_selected) {
-        g.message.clear();
-        g_selected = row;
+      if (g_keys_page) {  // local change (10/12/2026): the KEYBOARD page's items
+        int key_row = 0, key_col = 0;
+        if (!g_key_capture && !g_precompile && !UpdateBusy() && !ChangelogShown()) {
+          if (!KeyItemAt(p, key_row, key_col)) {
+            g_key_none = true;  // local change (10/12/2026): off the items, none selected
+          } else if (g_key_none || key_row != g_key_row || key_col != g_key_col) {
+            g.message.clear();
+            g_key_none = false;
+            g_key_row = key_row;
+            g_key_col = key_col;
+          }
+        }
+      } else {
+        const int row = RowAt(p);
+        if (!g_editing && !g_precompile && !UpdateBusy() && !ChangelogShown()) {
+          if (row < 0) {
+            g_menu_none = true;  // local change (10/12/2026): off the rows, none selected
+          } else if (g_menu_none || row != g_selected) {
+            g.message.clear();
+            g_menu_none = false;
+            g_selected = row;
+          }
+        }
       }
       TRACKMOUSEEVENT track = {sizeof(track), TME_LEAVE, hwnd, 0};
       TrackMouseEvent(&track);
@@ -4733,8 +5570,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     }
     case WM_MOUSELEAVE:
       g_hover_button = -1;
+      g_mouse = {-1, -1};  // local change (10/12/2026)
+      if (g_keys_page && !g_key_capture) g_key_none = true;  // local change (10/12/2026)
+      if (!g_keys_page && !g_editing) g_menu_none = true;
       return 0;
     case WM_LBUTTONDOWN: {
+      g_pad_hints = false;  // local change (10/12/2026)
       // Local change (05/12/2026, Tazz: « la barre de scroll ne marche pas à la souris »): the
       // changelog's thumb taken (where it was gripped), or the track pressed: the thumb's middle
       // there, then dragged.
@@ -4754,6 +5595,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       g_changelog_drag = false;  // local change (05/12/2026)
       break;
     case WM_SETCURSOR:
+      // Local change (10/12/2026): the hand over the footers' button hints.
+      if (LOWORD(lparam) == HTCLIENT && !ChangelogShown()) {
+        POINT pt;
+        GetCursorPos(&pt);
+        ScreenToClient(hwnd, &pt);
+        const D2D1_POINT_2F p = {pt.x * 96.0f / g_dpi, pt.y * 96.0f / g_dpi};
+        for (const HintHit& hit : g_hint_hits) {
+          if (Inside(hit.rect, p)) {
+            SetCursor(LoadCursorW(nullptr, IDC_HAND));
+            return TRUE;
+          }
+        }
+      }
       // Local change (05/12/2026): the hand over the changelog's links, its scroll bar, its hints.
       if (LOWORD(lparam) == HTCLIENT && ChangelogShown()) {
         POINT pt;
@@ -4768,6 +5622,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       }
       break;
     case WM_LBUTTONUP: {
+      g_pad_hints = false;  // local change (10/12/2026)
       const D2D1_POINT_2F p = ToDips(lparam);
       if (g_changelog_drag) {  // local change (05/12/2026): the thumb let go, nothing clicked
         g_changelog_drag = false;
@@ -4796,6 +5651,33 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         }
         return 0;
       }
+      // Local change (10/12/2026): a button hint clicked as its button.
+      for (const HintHit& hit : g_hint_hits) {
+        if (Inside(hit.rect, p)) {
+          PressHint(hwnd, hit.letter);
+          return 0;
+        }
+      }
+      // Local change (10/12/2026): the KEYBOARD page; a click while a key is awaited gives up.
+      if (g_keys_page) {
+        int key_row = 0, key_col = 0;
+        if (g_defaults_confirm) {
+          g_defaults_confirm = false;  // local change (10/12/2026): a click elsewhere: given up
+        } else if (g_key_capture) {
+          g_key_capture = false;
+        } else if (KeyItemAt(p, key_row, key_col)) {
+          g_key_none = false;
+          g_key_row = key_row;
+          g_key_col = key_col;
+          // Local change (10/12/2026): the keyboard's value, left of its middle back, right on.
+          if (key_row == 0 && key_col < 2 && p.x >= KeysValueLeft() - 8) {
+            KeyboardStep(p.x < (KeysValueLeft() + KeysValueRight()) / 2 ? -1 : 1);
+          } else {
+            KeysActivate();
+          }
+        }
+        return 0;
+      }
       const int row = RowAt(p);
       if (g_editing) {
         // A click elsewhere keeps the name typed, if it is one.
@@ -4804,12 +5686,32 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       }
       if (row < 0) return 0;
       g_selected = row;
+      g_menu_none = false;  // local change (10/12/2026)
       if (IsSpinner(g_rows[row])) {
         // Left of the value's middle steps back, right of it forward.
         const D2D1_RECT_F r = RowRect(row);
         Step(g_rows[row], p.x < (330.0f + r.right) / 2 ? -1 : 1);
       } else {
         Activate(hwnd, g_rows[row]);
+        // Local change (10/12/2026): the KEYBOARD page opened by the click: selected only what
+        // is under the mouse.
+        int key_row = 0, key_col = 0;
+        if (g_keys_page && !KeyItemAt(p, key_row, key_col)) g_key_none = true;
+      }
+      return 0;
+    }
+    case WM_RBUTTONUP: {
+      g_pad_hints = false;  // local change (10/12/2026)
+      // Local change (10/12/2026, Tazz: the page « clavier souris »): a right-click on a key
+      // erases it.
+      const D2D1_POINT_2F p = ToDips(lparam);
+      int key_row = 0, key_col = 0;
+      if (g_keys_page && !g_key_capture && !g_defaults_confirm && !g_precompile && !UpdateBusy() &&
+          !ChangelogShown() && KeyItemAt(p, key_row, key_col) && key_row > 0) {
+        g_key_none = false;
+        g_key_row = key_row;
+        g_key_col = key_col;
+        KeysErase();
       }
       return 0;
     }
@@ -4817,6 +5719,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       if (g_editing && !g_precompile && wparam >= 32) EditType(wchar_t(wparam));
       return 0;
     case WM_KEYDOWN:
+      g_pad_hints = false;  // local change (10/12/2026)
       if (g_precompile) return 0;  // local change (24/11/2026): the shaders being prepared
       // Local change (05/12/2026): during the update only Escape, which cancels its download.
       if (UpdateBusy()) {
@@ -4856,6 +5759,52 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         }
         return 0;
       }
+      // Local change (10/12/2026): the KEYBOARD page. A key awaited: the next one pressed (not a
+      // held key's repeats; Shift, Ctrl and Alt are taken with it), Escape gives up. Else the
+      // arrows, Enter (Space) the item, Delete (Backspace) erases a key, Escape back to the menu
+      // (its repeats then do nothing there: g_changelog_key).
+      if (g_keys_page) {
+        const bool repeat = (lparam & (1 << 30)) != 0;
+        // Local change (10/12/2026): the default keys asked for: Enter confirms, Escape gives up.
+        if (g_defaults_confirm) {
+          if (!repeat && (wparam == VK_RETURN || wparam == VK_SPACE)) KeysResetDefaults();
+          if (!repeat && wparam == VK_ESCAPE) {
+            g_defaults_confirm = false;
+            g_changelog_key = wparam;  // its repeats: nothing on the page
+          }
+          return 0;
+        }
+        if (g_key_capture) {
+          if (repeat) return 0;
+          if (wparam == VK_ESCAPE) {
+            g_key_capture = false;
+          } else if (wparam != VK_SHIFT && wparam != VK_CONTROL && wparam != VK_MENU &&
+                     wparam != VK_LWIN && wparam != VK_RWIN) {
+            CaptureKey(lparam);
+          }
+          return 0;
+        }
+        switch (wparam) {
+          case VK_UP: KeysMove(-1, 0); break;
+          case VK_DOWN: KeysMove(1, 0); break;
+          case VK_LEFT: KeysMove(0, -1); break;
+          case VK_RIGHT: KeysMove(0, 1); break;
+          case VK_RETURN:
+          case VK_SPACE:
+            if (!repeat) KeysActivate();
+            break;
+          case VK_DELETE:
+          case VK_BACK: KeysErase(); break;
+          case VK_F5: PlayNow(hwnd); break;
+          case VK_ESCAPE:
+            if (!repeat) {
+              g_changelog_key = wparam;
+              CloseKeys();
+            }
+            break;
+        }
+        return 0;
+      }
       if (g_editing) {
         switch (wparam) {
           case VK_LEFT: EditMove(-1); break;
@@ -4873,6 +5822,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         }
         return 0;
       }
+      // Local change (10/12/2026): no row selected: the arrows, Enter or Space bring it back only.
+      if (g_menu_none && (wparam == VK_UP || wparam == VK_DOWN || wparam == VK_LEFT ||
+                          wparam == VK_RIGHT || wparam == VK_RETURN || wparam == VK_SPACE)) {
+        g_menu_none = false;
+        return 0;
+      }
       switch (wparam) {
         case VK_UP: Move(-1); break;
         case VK_DOWN: Move(1); break;
@@ -4887,7 +5842,20 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
     case WM_KEYUP:
       if (wparam == g_changelog_key) g_changelog_key = 0;  // local change (05/12/2026)
       return 0;
+    // Local change (10/12/2026): a key awaited on the KEYBOARD page: Alt held with it, or F10
+    // (Windows' system keys), taken too, and Alt alone does not open the window's menu.
+    case WM_SYSKEYDOWN:
+    case WM_SYSKEYUP:
+      if (msg == WM_SYSKEYDOWN) g_pad_hints = false;  // local change (10/12/2026)
+      if (g_keys_page && g_key_capture) {
+        if (msg == WM_SYSKEYDOWN && !(lparam & (1 << 30)) && wparam != VK_MENU &&
+            wparam != VK_SHIFT && wparam != VK_CONTROL)
+          CaptureKey(lparam);
+        return 0;
+      }
+      break;
     case WM_MOUSEWHEEL:  // local change (05/12/2026): the changelog scrolled
+      g_pad_hints = false;  // local change (10/12/2026)
       if (ChangelogShown()) {
         ScrollChangelog(-float(GET_WHEEL_DELTA_WPARAM(wparam)) / WHEEL_DELTA * 60);
         return 0;
@@ -4911,7 +5879,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
 }  // namespace
 
 // --autostart (the game, after a change of render scale): the game gone first, then as PLAY once
-// the checks are done (the controller's comes with the timer: WM_TIMER).
+// the checks are done.
 static void WaitForGameExit() {
   for (int tries = 0; tries < 300; ++tries) {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
@@ -5011,6 +5979,17 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     if (argc >= 6 && std::wstring(argv[5]) == L"changelog") {
       ShowChangelog();
       if (argc >= 7) g_changelog_scroll = g_changelog_target = float(_wtof(argv[6]));
+    }
+    // Local change (10/12/2026): "keys": the KEYBOARD page, a seventh argument its item (row * 4 +
+    // column), an eighth "capture": that key awaited.
+    if (argc >= 6 && std::wstring(argv[5]) == L"keys") {
+      OpenKeys();
+      if (argc >= 7) {
+        const int item = std::clamp(_wtoi(argv[6]), 0, 51);
+        g_key_row = item / 4;
+        g_key_col = item % 4;
+      }
+      if (argc >= 8 && std::wstring(argv[7]) == L"capture") g_key_capture = true;
     }
     const bool ok = RenderToPng(argv[2]);
     CoUninitialize();

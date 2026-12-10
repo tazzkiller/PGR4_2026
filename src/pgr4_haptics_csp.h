@@ -97,6 +97,10 @@ void SetPopCeiling(float ceiling);
 // pgr4_haptics_coil_road_scale (08/12/2026): the roads' rolling sounds (the motors' kMoRoad class) into
 // the coils x scale (0 to 1; 1: as the game's sound).
 void SetCoilRoadScale(float scale);
+// pgr4_haptics_coil_wheel_sides (10/12/2026): a wheel's skid and rolling sounds on its own side's coil
+// (the physics' wheels 0, 2 left, 1, 3 right), as Custom Shaders Patch 0.3.1 sends its two sides'
+// skid_int and wheel; off: on both coils, as before.
+void SetCoilWheelSides(bool on);
 void MergeStats(Stats& into, const Stats& from);
 
 // The tap's and renderer's probe texts (dev), their counts restarted; FAULTs appended to faults.

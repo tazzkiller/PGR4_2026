@@ -741,7 +741,10 @@ REX_HOOK_RAW(sub_827DA5C0) {
 // every other frame against the drawn car (0.35 m to the side of its centre), and the wheel and the
 // mirror, 0.6 m away, shook by some 20 px. The eye is put back at the drawn car's pose plus its place
 // in the car averaged over 0.3 s: the head's motion kept, the frame-to-frame jumps gone.
-REXCVAR_DEFINE_BOOL(pgr4_cockpit_body_follow, true, "PGR4",
+// Off by default since 10/12/2026 20:45 (Tazz, after a hot test: « passe par defaut a false pour le
+// cockpit body follow »): the game's own eye; settings version 16 (pgr4_profile.cpp) brings a
+// pgr4.toml holding the former default (true) to false.
+REXCVAR_DEFINE_BOOL(pgr4_cockpit_body_follow, false, "PGR4",
                     "In the cockpit view, the eye held to the drawn car (the cockpit steady around it)");
 namespace {
 std::unordered_map<uint32_t, std::array<float, 3>> g_eye_places;  // camera -> eye in the car's axes
@@ -3861,7 +3864,73 @@ REX_HOOK_RAW(sub_82437230) {
     if (const uint32_t car = Be32(base, mgr + i * 4)) g_car_shadow_in_view[car] = base[car + 324];
 }
 REX_EXTERN(__imp__sub_82438418);
+extern std::atomic<bool> g_pgr4_dev;                     // pgr4-native draw.cpp: development only
+extern std::atomic<uint64_t> g_pgr4_car_shadow_draws;   // pgr4-native draw.cpp (CarShadowNote)
+extern std::atomic<uint32_t> g_pgr4_view_mode;          // pgr4-native draw.cpp
+REXCVAR_DECLARE(bool, pgr4_native_car_shadow_probe);    // pgr4-native draw.cpp
+// Development (10/12/2026, issue 49: the cars' shadows white or gone on the end of race's screen):
+// the shadow pass as the game makes it, every 2 s with the draw side's probe (draw.cpp
+// CarShadowNote): the passes by their mode (r4, which sub_82419DB8 passes on: 1 sub_824197F8,
+// 2 sub_82419958 the blob, else sub_82419B48 when car+0x144 is set), the cars the pass gives a
+// shadow (car+0x3224 bit 2, car+0x321a set, car+0x321c clear: the game's own test), their
+// projected-shadow flag (car+0x144) before and after our fix, their map size (car+0x3204). Cars
+// given a shadow while no shadow draw reached the renderer: FAULT.
+static void CarShadowPassProbe(uint8_t* base, uint32_t mgr, uint32_t mode,
+                               const std::vector<std::pair<uint32_t, uint8_t>>& before) {
+  static std::mutex mutex;
+  static std::map<uint32_t, uint32_t> passes;  // mode -> passes
+  static uint32_t given = 0, cars_seen = 0, pass_off = 0;  // pass_off: mgr+0x130 clear (no pass)
+  static std::string sample;
+  static uint64_t draws_at = g_pgr4_car_shadow_draws.load(std::memory_order_relaxed);
+  static auto last = std::chrono::steady_clock::now();
+  std::lock_guard<std::mutex> lock(mutex);
+  ++passes[mode];
+  const bool pass_on = Be32(base, mgr + 0x130) != 0;  // the game's gate: no pass without it
+  pass_off += !pass_on;
+  const uint32_t n = Be32(base, mgr + 84);
+  for (uint32_t i = 0; i < n && i < 16; ++i) {
+    const uint32_t car = Be32(base, mgr + 44 + i * 4);
+    if (!car) continue;
+    ++cars_seen;
+    const bool gets = (base[car + 0x3224] & 4) && base[car + 0x321a] && !base[car + 0x321c];
+    given += gets && pass_on;
+    if (sample.size() < 900) {
+      uint8_t was = 0xFF;
+      for (const auto& [c, f] : before)
+        if (c == car) was = f;
+      sample += fmt::format(" {:08X} mode {} gets {} (3224 {:02X} 321a {} 321c {}) 0x144 {}->{} "
+                            "map {} 0x31ec {:g} 0x321d {} |",
+                            car, mode, int(gets), base[car + 0x3224], base[car + 0x321a],
+                            base[car + 0x321c], was, base[car + 0x144],
+                            int32_t(Be32(base, car + 0x3204)), BeF(base + car + 0x31ec),
+                            base[car + 0x321d]);
+    }
+  }
+  const auto now = std::chrono::steady_clock::now();
+  if (now - last < std::chrono::seconds(2)) return;
+  last = now;
+  const uint64_t draws = g_pgr4_car_shadow_draws.load(std::memory_order_relaxed);
+  std::string by_mode;
+  for (const auto& [m, k] : passes) by_mode += fmt::format(" mode {} x{}", m, k);
+  REXLOG_INFO("PGR4 car shadow pass probe (view {}): passes{} ({} off: mgr+0x130 clear); {} cars "
+              "seen, {} given a shadow; {} shadow draws reached the renderer{}; first cars:{}",
+              g_pgr4_view_mode.load(std::memory_order_relaxed), by_mode, pass_off, cars_seen, given,
+              draws - draws_at, given && draws == draws_at ? " FAULT NO SHADOW DRAWN" : "", sample);
+  passes.clear();
+  given = cars_seen = pass_off = 0;
+  sample.clear();
+  draws_at = draws;
+}
 REX_HOOK_RAW(sub_82438418) {
+  // Development (10/12/2026, issue 49): the cars' projected-shadow flags before our fix.
+  const bool probe = g_pgr4_dev.load(std::memory_order_relaxed) &&
+                     REXCVAR_GET(pgr4_native_car_shadow_probe);
+  std::vector<std::pair<uint32_t, uint8_t>> before;
+  if (probe) {
+    const uint32_t mgr = ctx.r3.u32, n = Be32(base, mgr + 84);
+    for (uint32_t i = 0; i < n && i < 16; ++i)
+      if (const uint32_t car = Be32(base, mgr + 44 + i * 4)) before.emplace_back(car, base[car + 0x144]);
+  }
   if (REXCVAR_GET(pgr4_car_shadow_fix)) {
     const uint32_t mgr = ctx.r3.u32, n = Be32(base, mgr + 84);
     std::lock_guard<std::mutex> lock(g_car_shadow_mutex);
@@ -3877,6 +3946,7 @@ REX_HOOK_RAW(sub_82438418) {
           }
         }
   }
+  if (probe) CarShadowPassProbe(base, ctx.r3.u32, ctx.r4.u32, before);  // after the fix
   __imp__sub_82438418(ctx, base);
 }
 
@@ -5448,10 +5518,18 @@ void MixerHook(PPCContext& ctx, uint8_t* base, bool bike,
       last_n = active ? n : INT32_MIN;
     }
   }
+  // The probe (development, a car's active passes): its knock [2] and gear change [3] before each
+  // pass, its sources recomputed after it (pgr4_haptics::OnCarMixerRun); the game's call unchanged.
+  const bool mix_probe = !bike && active && pgr4_haptics::CarMixerProbeWanted();
   for (int i = 0; i < runs; ++i) {
+    float knock = 0.0f, gear = 0.0f;
+    if (mix_probe) {
+      pgr4_haptics::CarMixerBefore(base, state, knock, gear);
+    }
     ctx.r3.u64 = state;
     ctx.r4.u64 = r4;
     mix(ctx, base);
+    if (mix_probe) pgr4_haptics::OnCarMixerRun(base, state, knock, gear);
   }
   if (bike) pgr4_haptics::OnBikeMixer(base, state, active);
   else pgr4_haptics::OnCarMixer(base, state, active);

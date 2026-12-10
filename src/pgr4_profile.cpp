@@ -11,6 +11,7 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/xmemory.h>
 #include <rex/system/xam/user_profile.h>
+#include <rex/ui/keybinds.h>
 
 #include <rex/hook.h>
 #include <rex/ppc/func.h>
@@ -43,6 +44,36 @@ uint32_t FfxSceneHeight();  // pgr4-native fidelityfx.cpp: the render height
 }
 REXCVAR_DECLARE(bool, pgr4_native_upscaler);
 REXCVAR_DECLARE(int32_t, pgr4_rumble_ds_preset);  // pgr4_hooks.cpp
+REXCVAR_DECLARE(bool, pgr4_cockpit_body_follow);  // pgr4_hooks.cpp
+// Local change (10/12/2026): the keyboard, the player it is (in place of a controller) and its
+// keys (the SDK's src/input/mnk/mnk_input_driver.cpp; the launcher's KEYBOARD page writes them).
+REXCVAR_DECLARE(bool, mnk_mode);
+REXCVAR_DECLARE(int32_t, mnk_player);
+REXCVAR_DECLARE(std::string, keybind_a);
+REXCVAR_DECLARE(std::string, keybind_b);
+REXCVAR_DECLARE(std::string, keybind_x);
+REXCVAR_DECLARE(std::string, keybind_y);
+REXCVAR_DECLARE(std::string, keybind_left_shoulder);
+REXCVAR_DECLARE(std::string, keybind_right_shoulder);
+REXCVAR_DECLARE(std::string, keybind_left_trigger);
+REXCVAR_DECLARE(std::string, keybind_right_trigger);
+REXCVAR_DECLARE(std::string, keybind_back);
+REXCVAR_DECLARE(std::string, keybind_start);
+REXCVAR_DECLARE(std::string, keybind_guide);
+REXCVAR_DECLARE(std::string, keybind_lstick_press);
+REXCVAR_DECLARE(std::string, keybind_rstick_press);
+REXCVAR_DECLARE(std::string, keybind_lstick_up);
+REXCVAR_DECLARE(std::string, keybind_lstick_down);
+REXCVAR_DECLARE(std::string, keybind_lstick_left);
+REXCVAR_DECLARE(std::string, keybind_lstick_right);
+REXCVAR_DECLARE(std::string, keybind_rstick_up);
+REXCVAR_DECLARE(std::string, keybind_rstick_down);
+REXCVAR_DECLARE(std::string, keybind_rstick_left);
+REXCVAR_DECLARE(std::string, keybind_rstick_right);
+REXCVAR_DECLARE(std::string, keybind_dpad_up);
+REXCVAR_DECLARE(std::string, keybind_dpad_down);
+REXCVAR_DECLARE(std::string, keybind_dpad_left);
+REXCVAR_DECLARE(std::string, keybind_dpad_right);
 REXCVAR_DECLARE(bool, pgr4_native_dlss_fg);
 REXCVAR_DECLARE(bool, pgr4_native_frame_generation);
 REXCVAR_DECLARE(double, pgr4_native_gtao_radius);     // pgr4-native scene_effects.cpp
@@ -570,7 +601,7 @@ void Pgr4MigrateSettings() {
   // Local change (16/11/2026): each step once, for a pgr4.toml older than it (pgr4_settings_version;
   // pgr4.default.toml has the current one). Before, the steps ran at every start: a player who
   // chose the GTAO's old values again had them replaced at the next.
-  constexpr int32_t kSettingsVersion = 15;
+  constexpr int32_t kSettingsVersion = 16;
   const int32_t from = REXCVAR_GET(pgr4_settings_version);
   if (from >= kSettingsVersion) return;
   if (from < 1) MigrateToVersion1();
@@ -731,10 +762,87 @@ void Pgr4MigrateSettings() {
                 "# DualSense: DUALSENSE EFFECTS' profile, STRONG the new default (src/pgr4_profile.cpp).");
     REXLOG_INFO("PGR4 settings: pgr4_rumble_ds_preset in pgr4.toml from 0 (BALANCED) to 2 (STRONG)");
   }
+  // Version 16 (10/12/2026 20:45, Tazz: « passe par defaut a false pour le cockpit body follow »):
+  // the cockpit's eye held to the drawn car off by default (pgr4_cockpit_body_follow,
+  // pgr4_hooks.cpp); the same rule as versions 4 and 5: exactly the former default (true, which
+  // pgr4.default.toml wrote) gets the new one.
+  if (from < 16 && REXCVAR_GET(pgr4_cockpit_body_follow)) {
+    REXCVAR_SET(pgr4_cockpit_body_follow, false);
+    SaveSetting("pgr4_cockpit_body_follow", "false",
+                "# Cockpit view: the eye held to the drawn car, off the new default (src/pgr4_profile.cpp).");
+    REXLOG_INFO("PGR4 settings: pgr4_cockpit_body_follow in pgr4.toml from true to false");
+  }
   REXCVAR_SET(pgr4_settings_version, kSettingsVersion);
   SaveSetting("pgr4_settings_version", std::to_string(kSettingsVersion),
               "# The version of these settings (src/pgr4_profile.cpp: brought up to date once).");
   REXLOG_INFO("PGR4 settings: pgr4.toml brought up to version {}", kSettingsVersion);
+}
+
+// Local change (10/12/2026): the keyboard in the log at each start, as the game reads it: off or
+// the player it is, each button's keys (keybind_<button>, the launcher's KEYBOARD page writes them); a key the
+// game never presses as a warning: a name rex::ui::ParseVirtualKey does not know (the SDK's
+// TokenPressed: no key), or Shift, Ctrl or Alt alone (LiveModifiers: held, they are modifiers).
+void Pgr4LogKeyboard() {
+  const std::pair<const char*, std::string> binds[] = {
+      {"a", REXCVAR_GET(keybind_a)},
+      {"b", REXCVAR_GET(keybind_b)},
+      {"x", REXCVAR_GET(keybind_x)},
+      {"y", REXCVAR_GET(keybind_y)},
+      {"left_shoulder", REXCVAR_GET(keybind_left_shoulder)},
+      {"right_shoulder", REXCVAR_GET(keybind_right_shoulder)},
+      {"left_trigger", REXCVAR_GET(keybind_left_trigger)},
+      {"right_trigger", REXCVAR_GET(keybind_right_trigger)},
+      {"back", REXCVAR_GET(keybind_back)},
+      {"start", REXCVAR_GET(keybind_start)},
+      {"guide", REXCVAR_GET(keybind_guide)},
+      {"lstick_press", REXCVAR_GET(keybind_lstick_press)},
+      {"rstick_press", REXCVAR_GET(keybind_rstick_press)},
+      {"lstick_up", REXCVAR_GET(keybind_lstick_up)},
+      {"lstick_down", REXCVAR_GET(keybind_lstick_down)},
+      {"lstick_left", REXCVAR_GET(keybind_lstick_left)},
+      {"lstick_right", REXCVAR_GET(keybind_lstick_right)},
+      {"rstick_up", REXCVAR_GET(keybind_rstick_up)},
+      {"rstick_down", REXCVAR_GET(keybind_rstick_down)},
+      {"rstick_left", REXCVAR_GET(keybind_rstick_left)},
+      {"rstick_right", REXCVAR_GET(keybind_rstick_right)},
+      {"dpad_up", REXCVAR_GET(keybind_dpad_up)},
+      {"dpad_down", REXCVAR_GET(keybind_dpad_down)},
+      {"dpad_left", REXCVAR_GET(keybind_dpad_left)},
+      {"dpad_right", REXCVAR_GET(keybind_dpad_right)},
+  };
+  std::string list;
+  for (const auto& [name, keys] : binds) {
+    list += fmt::format("{}{}=\"{}\"", list.empty() ? "" : " ", name, keys);
+    std::string_view rest = keys;
+    while (!rest.empty()) {
+      const size_t comma = rest.find(',');
+      std::string_view token = rest.substr(0, comma);
+      rest = comma == std::string_view::npos ? std::string_view() : rest.substr(comma + 1);
+      while (!token.empty() && token.front() == ' ') token.remove_prefix(1);
+      while (!token.empty() && token.back() == ' ') token.remove_suffix(1);
+      if (token.empty()) continue;
+      std::string_view key = token;
+      for (;;) {  // the SDK's TakeModifiers
+        const size_t plus = key.find('+');
+        if (plus == std::string_view::npos || plus == 0) break;
+        const std::string_view head = key.substr(0, plus);
+        if (head != "Shift" && head != "Ctrl" && head != "Control" && head != "Alt") break;
+        key.remove_prefix(plus + 1);
+      }
+      if (rex::ui::ParseVirtualKey(key) == rex::ui::VirtualKey::kNone) {
+        REXLOG_WARN("PGR4 keyboard: keybind_{} \"{}\": no key named \"{}\", never pressed", name,
+                    token, key);
+      } else if (key == "Shift" || key == "Control" || key == "Alt") {
+        REXLOG_WARN("PGR4 keyboard: keybind_{} \"{}\": {} alone, never pressed (a modifier)", name,
+                    token, key);
+      }
+    }
+  }
+  REXLOG_INFO("PGR4 keyboard: {}; keys: {}",
+              REXCVAR_GET(mnk_mode) ? fmt::format("player {} (in place of a controller)",
+                                                  REXCVAR_GET(mnk_player))
+                                    : std::string("off"),
+              list);
 }
 
 // --pgr4_unlock_all: every Cool Wall pack unlocked in the signed-in profiles, so every car and

@@ -401,6 +401,8 @@ std::atomic<uint64_t> g_pop{0};
 std::atomic<float> g_pop_ceiling{0.0f};  // pgr4_haptics_coil_pop_ceiling
 // pgr4_haptics_coil_road_scale (08/12/2026): the roads' rolling in the coils x this (1 until set).
 std::atomic<float> g_coil_road{1.0f};
+// pgr4_haptics_coil_wheel_sides (10/12/2026): off until set.
+std::atomic<bool> g_coil_sides{false};
 // Each pad's vehicle (SetPadVehicle), 0 none.
 std::atomic<uint32_t> g_pad_vehicle[kSlots] = {};
 
@@ -484,6 +486,8 @@ struct TapState {
   std::array<int16_t, kHashSize> hash{};
   float acc[kSlots][kChans][kBlock] = {};
   float mo[kSlots][kMos][kBlock] = {};  // pgr4_haptics_motor_sounds: each class's sum, this block
+  // Each slot's vehicle a bike (its link's vehicle +16 is 1, Resolve), this block: no wheels by side.
+  bool bike[kSlots] = {};
   std::thread::id thread;
 } g_ts;
 
@@ -500,6 +504,17 @@ struct TapStats {
   // largest |sample| into the coils before and after it.
   uint32_t road_reads = 0;
   float road_scale = 1.0f, road_before = 0.0f, road_after = 0.0f;
+  // pgr4_haptics_coil_wheel_sides: the setting as the reads took it (blocks on / off); each wheel
+  // family's (kSkid, kWheel, kBodywork) reads sent to the left coil alone, the right alone or both
+  // (by the wheel index: 0, 2 left, 1, 3 right; -1 none), each wheel's largest |sample| sent per
+  // side, and the wheel indices out of 0-3.
+  uint32_t sides_on = 0, sides_off = 0;
+  uint32_t side_reads[3][3] = {};  // [fam - kSkid][0 left, 1 right, 2 both]
+  float side_peak[3][4][2] = {};   // [fam - kSkid][wheel][coil]
+  uint32_t side_bad_wheel = 0;
+  // A bike's wheel sounds (skid, rolling, knocks together): sent to the left coil alone, the right
+  // alone, both. A bike has a front and a rear wheel, no sides: both coils always.
+  uint32_t side_bike[3] = {};
   std::string last_analyzed;
   // Per slot: blocks with a vehicle's sounds, its graph, its wheels (least, most) and their graph,
   // the sounds read into it, each channel's largest |sample| (the game's sound x its mix gain), and
@@ -711,6 +726,8 @@ void Prepass(const uint8_t* base, uint32_t mgr, TapStats& st) {
   const uint32_t sys = Ok(root) ? U32(base, root + 0x2820u + 0x420u) : 0;
   Link lk[kSlots];
   for (int p = 0; p < kSlots; ++p) lk[p] = Resolve(base, sys, g_pad_vehicle[p].load(std::memory_order_relaxed));
+  // A slot's sounds are its pad's linked vehicle's alone (sel[p] below), so its kind is the link's.
+  for (int p = 0; p < kSlots; ++p) g_ts.bike[p] = lk[p].state == kLnOk && lk[p].kind == 1;
   SlotSel sel[kSlots];
   SlotSel first;  // the first focused vehicle (the probe's)
   int focused = 0;
@@ -951,6 +968,7 @@ void AddBuf(const uint8_t* base, uint32_t addr, float g, int fam, int wheel, int
     gc = g * st.road_scale;
     ++st.road_reads;
   }
+  int side = 2;  // the probe's: 0 the left coil alone, 1 the right alone, 2 both
   if (fam < kSkid) {
     a = g_ts.acc[slot][fam];
   } else {
@@ -959,7 +977,30 @@ void AddBuf(const uint8_t* base, uint32_t addr, float g, int fam, int wheel, int
     a = g_ts.acc[slot][ChanOf(fam, 0)];
     b = g_ts.acc[slot][ChanOf(fam, 1)];
     gb = gc;
+    // pgr4_haptics_coil_wheel_sides (10/12/2026, Tazz: « une clé dans le toml pour l'activer »): as
+    // Custom Shaders Patch 0.3.1 in DualSense mode (dwrite.dll: its skid_int and wheel sounds made
+    // once per side, 0x180B45083; its mixer 0x180B47192 sends the shared sounds + side 1 to the left
+    // coil, the shared sounds + side 2 to the right one; every other family on both), a wheel's skid
+    // and rolling go to its own side's coil alone; its knocks (kBodywork, CSP's bodywork) stay on
+    // both. The side is the game's own: its audio debug display sub_826A38B8 names the physics'
+    // wheels 0 FrontLeft, 1 FrontRight, 2 RearLeft, 3 RearRight (0x821F0C48, 0x821F0C30, 0x821F0C18,
+    // 0x821F0C00), the array the wheel index (WheelStartOffset) is of. No gain of our own: each coil
+    // has its own side's wheels as the game made their sounds.
+    // A car's alone (10/12/2026, Tazz: a bike's two wheels are one behind the other, no left or
+    // right): a bike's wheel sounds stay on both coils, as before.
+    const bool on = g_coil_sides.load(std::memory_order_relaxed);
+    if (on) ++st.sides_on; else ++st.sides_off;
+    if (wheel > 3) ++st.side_bad_wheel;
+    if (on && !g_ts.bike[slot] && (fam == kSkid || fam == kWheel) && wheel >= 0 && wheel <= 3) {
+      side = wheel & 1;  // 0, 2 left; 1, 3 right
+      if (side == 1) {
+        a = b;
+        gc = gb;
+      }
+      b = nullptr;
+    }
   }
+  float pk = 0.0f;
   for (int k = 0; k < kBlock; ++k) {
     const uint32_t bits = uint32_t(p[4 * k]) << 24 | uint32_t(p[4 * k + 1]) << 16 |
                           uint32_t(p[4 * k + 2]) << 8 | p[4 * k + 3];
@@ -972,6 +1013,17 @@ void AddBuf(const uint8_t* base, uint32_t addr, float g, int fam, int wheel, int
       st.road_before = std::max(st.road_before, std::fabs(g * x));
       st.road_after = std::max(st.road_after, std::fabs(gc * x));
     }
+    pk = std::max(pk, std::fabs(gc * x));
+  }
+  // The probe: where this wheel sound went, and its largest |sample| on each coil it went to.
+  if (fam >= kSkid && g_ts.bike[slot]) {
+    ++st.side_bike[side];
+  } else if (fam >= kSkid) {
+    ++st.side_reads[fam - kSkid][side];
+    if (wheel >= 0 && wheel <= 3)
+      for (int c = 0; c < 2; ++c)
+        if (side == 2 || side == c)
+          st.side_peak[fam - kSkid][wheel][c] = std::max(st.side_peak[fam - kSkid][wheel][c], pk);
   }
 }
 
@@ -1042,6 +1094,15 @@ void Merge(TapStats& b) {
   if (b.road_reads) s.road_scale = b.road_scale;
   s.road_before = std::max(s.road_before, b.road_before);
   s.road_after = std::max(s.road_after, b.road_after);
+  s.sides_on += b.sides_on;
+  s.sides_off += b.sides_off;
+  s.side_bad_wheel += b.side_bad_wheel;
+  for (int k = 0; k < 3; ++k) s.side_bike[k] += b.side_bike[k];
+  for (int f = 0; f < 3; ++f) {
+    for (int k = 0; k < 3; ++k) s.side_reads[f][k] += b.side_reads[f][k];
+    for (int w = 0; w < 4; ++w)
+      for (int c = 0; c < 2; ++c) s.side_peak[f][w][c] = std::max(s.side_peak[f][w][c], b.side_peak[f][w][c]);
+  }
   if (!b.last_analyzed.empty()) s.last_analyzed = b.last_analyzed;
   for (int k = 0; k < kSlots; ++k) {
     s.sl_blocks[k] += b.sl_blocks[k];
@@ -1265,6 +1326,7 @@ int SlotOf(int pad) { return Slot(pad); }
 void SetCoilRoadScale(float scale) {
   g_coil_road.store(std::isfinite(scale) ? std::clamp(scale, 0.0f, 1.0f) : 1.0f, std::memory_order_relaxed);
 }
+void SetCoilWheelSides(bool on) { g_coil_sides.store(on, std::memory_order_relaxed); }
 void SetPopCeiling(float ceiling) {
   g_pop_ceiling.store(std::isfinite(ceiling) && ceiling > 0.0f ? ceiling : 0.0f, std::memory_order_relaxed);
 }
@@ -1535,7 +1597,7 @@ std::string ProbeText(std::string& faults, bool moving) {
   std::string offs;
   for (int w = 0; w < 4; ++w)
     if (s.offsets & (1u << w)) offs += fmt::format("{}{}", offs.empty() ? "" : " ", w);
-  const std::string t = fmt::format(
+  std::string t = fmt::format(
       "; csp tap: {} blocks ({} pushed, ring full {}), sounds per pad {} blocks "
       "(pgr4_haptics_sounds_per_pad), coils' pad {}, no vehicle's sounds {}, several focused {} (split "
       "screen, each pad its own: {}), wheels of no pad's vehicle {} (indices seen {}), mixers read at most "
@@ -1549,6 +1611,44 @@ std::string ProbeText(std::string& faults, bool moving) {
   if (s.road_reads && s.road_after > s.road_before * s.road_scale + 1e-6f)
     fault(fmt::format("csp tap: the roads' rolling past its scale ({:.4f} > {:.4f} x {:.2f})", s.road_after,
                       s.road_before, s.road_scale));
+  // pgr4_haptics_coil_wheel_sides: where the wheels' sounds went, each wheel's peak per coil.
+  {
+    static const char* const kSideFam[3] = {"skids", "rolling", "knocks"};
+    static const char* const kWheelName[4] = {"FL", "FR", "RL", "RR"};
+    std::string w;
+    for (int f = 0; f < 3; ++f) {
+      w += fmt::format("{}{}: left alone {}, right alone {}, both {} (", f ? "; " : "", kSideFam[f],
+                       s.side_reads[f][0], s.side_reads[f][1], s.side_reads[f][2]);
+      for (int i = 0; i < 4; ++i)
+        w += fmt::format("{}{} L {:.4f} R {:.4f}", i ? ", " : "", kWheelName[i], s.side_peak[f][i][0],
+                         s.side_peak[f][i][1]);
+      w += ")";
+    }
+    t += fmt::format("; wheels by side (pgr4_haptics_coil_wheel_sides) on in {} reads, off in {}: {}; "
+                     "wheel indices out of 0-3: {}; a bike's wheel sounds (both coils, no sides): left "
+                     "alone {}, right alone {}, both {}",
+                     s.sides_on, s.sides_off, w, s.side_bad_wheel, s.side_bike[0], s.side_bike[1],
+                     s.side_bike[2]);
+    if (s.side_bike[0] || s.side_bike[1])
+      fault(fmt::format("csp tap: a bike's wheel sounds sent to one coil alone ({})",
+                        s.side_bike[0] + s.side_bike[1]));
+    // Sides on: a known wheel's skid or rolling sent to both coils (only a sound of no wheel may be:
+    // compared against the reads that had a wheel, which the peaks show). Sides off: any wheel sound
+    // on one coil alone, the path before changed.
+    for (int f = 0; f < 2; ++f)
+      for (int i = 0; i < 4; ++i)
+        if (s.sides_on && !s.sides_off && s.side_peak[f][i][0] > 0.0f && s.side_peak[f][i][1] > 0.0f)
+          fault(fmt::format("csp tap: wheels by side on, the {} of wheel {} on both coils (L {:.4f} R {:.4f})",
+                            kSideFam[f], kWheelName[i], s.side_peak[f][i][0], s.side_peak[f][i][1]));
+    if (s.sides_off && !s.sides_on)
+      for (int f = 0; f < 3; ++f)
+        if (s.side_reads[f][0] || s.side_reads[f][1])
+          fault(fmt::format("csp tap: wheels by side off, {} {} sent to one coil alone", s.side_reads[f][0] +
+                            s.side_reads[f][1], kSideFam[f]));
+    if (s.side_reads[2][0] || s.side_reads[2][1])
+      fault(fmt::format("csp tap: the wheels' knocks sent to one coil alone ({})", s.side_reads[2][0] + s.side_reads[2][1]));
+    if (s.side_bad_wheel) fault(fmt::format("csp tap: {} wheel sounds of a wheel index past 3", s.side_bad_wheel));
+  }
   if (s.blocks == 0) fault("csp tap: no audio block rendered");
   if (s.full) fault(fmt::format("csp tap: ring full {} blocks (the coils' thread not reading)", s.full));
   if (moving && s.blocks && s.no_focus * 2 > s.blocks)

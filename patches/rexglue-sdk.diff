@@ -1344,6 +1344,35 @@ index 4d85a2b..81f5a79 100644
                                  void* context, void* data, uint64_t argument,
                                  bool invalidated_by_gpu);
    typedef void* WatchHandle;
+diff --git a/include/rex/input/device.h b/include/rex/input/device.h
+index 22f7804..0516d28 100644
+--- a/include/rex/input/device.h
++++ b/include/rex/input/device.h
+@@ -29,6 +29,9 @@ struct DeviceInfo {
+   std::string guid;
+   uint8_t subtype = 0x01;  // XINPUT_DEVSUBTYPE_*
+   bool synthetic = false;  // keyboard/mouse emulation or the NOP stand-in
++  // Local change (pgr4 project, 10/12/2026): a guest user of its own (the keyboard as player N,
++  // mnk_player), the pads skipping it (SlotAssignment); -1: none.
++  int32_t user = -1;
+ };
+ 
+ }  // namespace rex::input
+diff --git a/include/rex/input/device_assignment.h b/include/rex/input/device_assignment.h
+index a318f2c..69699f8 100644
+--- a/include/rex/input/device_assignment.h
++++ b/include/rex/input/device_assignment.h
+@@ -28,7 +28,9 @@ class DeviceAssignment {
+   virtual void DevicesForUser(uint32_t user_index, std::vector<DeviceId>& out) const = 0;
+ };
+ 
+-/// Device ordinal N feeds guest user N. Synthetic devices feed user 0.
++/// Device ordinal N feeds guest user N. Synthetic devices feed user 0. Local change (pgr4
++/// project, 10/12/2026): a device with a user of its own (DeviceInfo::user) feeds that user, and
++/// the pads skip it, in their order.
+ class SlotAssignment final : public DeviceAssignment {
+  public:
+   void OnDevicesChanged(const std::vector<DeviceInfo>& devices) override;
 diff --git a/include/rex/input/input.h b/include/rex/input/input.h
 index 96520b8..73c6a3b 100644
 --- a/include/rex/input/input.h
@@ -8632,8 +8661,48 @@ index 3ea3535..77232d5 100644
  else()
      target_sources(rexinput PRIVATE sdl/sdl_input_driver.cpp)
  endif()
+diff --git a/src/input/device_assignment.cpp b/src/input/device_assignment.cpp
+index 52e0073..e5e4c6a 100644
+--- a/src/input/device_assignment.cpp
++++ b/src/input/device_assignment.cpp
+@@ -18,13 +18,32 @@ void SlotAssignment::OnDevicesChanged(const std::vector<DeviceInfo>& devices) {
+     user.clear();
+   }
+ 
++  // Local change (pgr4 project, 10/12/2026, Tazz: the keyboard « doit proposer off / joueur 1 /
++  // joueur 2 et remplacer la manette »): a device with a user of its own (the keyboard,
++  // mnk_player) takes it, and the pads skip it: the keyboard as player 1, the first pad is player
++  // 2; as player 2, the first pad stays player 1 and the second is player 3.
++  int32_t reserved = -1;
++  for (const auto& device : devices) {
++    if (device.user >= 0 && device.user < int32_t(kMaxGuestUsers)) {
++      reserved = device.user;
++    }
++  }
++
+   // Key off the ordinal rather than list position, so unplugging pad one does
+   // not promote pad two to player one.
+   for (const auto& device : devices) {
+-    if (device.synthetic) {
++    if (device.user >= 0 && device.user < int32_t(kMaxGuestUsers)) {
++      users_[device.user].push_back(device.id);
++    } else if (device.synthetic) {
+       users_[0].push_back(device.id);
+-    } else if (device.ordinal < kMaxGuestUsers) {
+-      users_[device.ordinal].push_back(device.id);
++    } else {
++      uint32_t user = device.ordinal;
++      if (reserved >= 0 && user >= uint32_t(reserved)) {
++        ++user;
++      }
++      if (user < kMaxGuestUsers) {
++        users_[user].push_back(device.id);
++      }
+     }
+   }
+ }
 diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
-index 40740ee..6f86cba 100644
+index 40740ee..76406f0 100644
 --- a/src/input/input_system.cpp
 +++ b/src/input/input_system.cpp
 @@ -10,7 +10,9 @@
@@ -8670,7 +8739,19 @@ index 40740ee..6f86cba 100644
  InputSystem::InputSystem(rex::ui::Window* window) : window_(window) {}
  
  InputSystem::~InputSystem() = default;
-@@ -156,6 +166,11 @@ void InputSystem::RefreshDevices() {
+@@ -114,6 +124,11 @@ void InputSystem::RefreshDevices() {
+                                  [&](const DeviceInfo& d) { return d.id == seen[i].id; });
+     if (existing != devices_.end()) {
+       seen[i].ordinal = existing->ordinal;
++      // Local change (pgr4 project, 10/12/2026): the keyboard moved to another player
++      // (mnk_player): the users assigned again.
++      if (existing->user != seen[i].user) {
++        changed = true;
++      }
+       continue;
+     }
+     fresh[i] = true;
+@@ -156,6 +171,11 @@ void InputSystem::RefreshDevices() {
                       [&](const DeviceInfo& d) { return d.id == old.id; })) {
        active_devices_.Forget(old.id);
        changed = true;
@@ -8682,7 +8763,7 @@ index 40740ee..6f86cba 100644
      }
    }
  
-@@ -178,6 +193,106 @@ void InputSystem::RefreshDevices() {
+@@ -178,6 +198,106 @@ void InputSystem::RefreshDevices() {
    if (changed && assignment_) {
      assignment_->OnDevicesChanged(devices_);
    }
@@ -8789,7 +8870,7 @@ index 40740ee..6f86cba 100644
  }
  
  InputDriver* InputSystem::DriverForDevice(DeviceId id) {
-@@ -290,9 +405,29 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+@@ -290,9 +410,29 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
      out_state->gamepad.buttons = static_cast<uint16_t>(buttons & ~consumed_buttons_[user_index]);
    }
  
@@ -8819,7 +8900,7 @@ index 40740ee..6f86cba 100644
  X_RESULT InputSystem::GetStateForUI(uint32_t user_index, X_INPUT_STATE* out_state) {
    SCOPE_profile_cpu_f("hid");
    if (!assignment_) {
-@@ -365,6 +500,7 @@ void InputSystem::ToggleVibration() {
+@@ -365,6 +505,7 @@ void InputSystem::ToggleVibration() {
    X_INPUT_VIBRATION silence = {};
    for (uint32_t user_index = 0; user_index < kMaxGuestUsers; user_index++) {
      SetState(user_index, &silence);
@@ -8827,7 +8908,7 @@ index 40740ee..6f86cba 100644
    }
  }
  
-@@ -426,6 +562,18 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
+@@ -426,6 +567,18 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
    assignment_->DevicesForUser(user_index, ids);
  
    const X_INPUT_VIBRATION modified = ModifyVibrationLevel(vibration);
@@ -8846,7 +8927,7 @@ index 40740ee..6f86cba 100644
  
    // Every pad on this user belongs to the same player, so all of them buzz.
    // Only pads decide the result: synthetic devices accept any vibration and
-@@ -441,7 +589,8 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
+@@ -441,7 +594,8 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
        continue;
      }
      X_INPUT_VIBRATION per_device = modified;
@@ -8856,7 +8937,7 @@ index 40740ee..6f86cba 100644
      if (info->synthetic) {
        any_synthetic = true;
        continue;
-@@ -459,6 +608,23 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
+@@ -459,6 +613,23 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
    return any_synthetic ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
  }
  
@@ -8880,7 +8961,7 @@ index 40740ee..6f86cba 100644
  X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
                                     X_INPUT_KEYSTROKE* out_keystroke) {
    SCOPE_profile_cpu_f("hid");
-@@ -523,3 +689,58 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
+@@ -523,3 +694,58 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
  }
  
  }  // namespace rex::input
@@ -8939,6 +9020,37 @@ index 40740ee..6f86cba 100644
 +  *low = *high = 0;
 +  return input ? input->TitleGameLevels(user_index, low, high) : 0;
 +}
+diff --git a/src/input/mnk/mnk_input_driver.cpp b/src/input/mnk/mnk_input_driver.cpp
+index 3d2c378..d1ecbaa 100644
+--- a/src/input/mnk/mnk_input_driver.cpp
++++ b/src/input/mnk/mnk_input_driver.cpp
+@@ -24,6 +24,14 @@
+ #include <string_view>
+ 
+ REXCVAR_DEFINE_BOOL(mnk_mode, false, "Input", "Enable keyboard/mouse controller emulation");
++// Local change (pgr4 project, 10/12/2026, Tazz: the keyboard « doit proposer off / joueur 1 /
++// joueur 2 et remplacer la manette »): with mnk_mode, the player the keyboard is, alone: it takes
++// that player's place, the pads the others in their order (SlotAssignment). Before, it was merged
++// with player 1's pad.
++REXCVAR_DEFINE_INT32(mnk_player, 1, "Input",
++                     "With mnk_mode: the player the keyboard is (1 to 4), in place of a controller; "
++                     "the controllers take the other players in their order")
++    .range(1, 4);
+ REXCVAR_DEFINE_BOOL(mnk_mouse, false, "Input",
+                     "Use the mouse for the right stick. Off means the right stick comes "
+                     "from the keybind_rstick_* keys only");
+@@ -393,6 +401,11 @@ void MnkInputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {
+   info.subtype =
+       IsPassthroughEnabled() ? XINPUT_DEVSUBTYPE_USB_KEYBOARD : XINPUT_DEVSUBTYPE_GAMEPAD;
+   info.synthetic = true;
++  // Local change (pgr4 project, 10/12/2026): its own player (mnk_player), not merged with player
++  // 1's pad; passthrough keeps no user (its keystrokes only, GetDeviceKeystroke).
++  if (!IsPassthroughEnabled()) {
++    info.user = std::clamp(REXCVAR_GET(mnk_player), 1, int32_t(kMaxGuestUsers)) - 1;
++  }
+   out.push_back(info);
+ }
+ 
 diff --git a/src/input/sdl/sdl_input_driver.cpp b/src/input/sdl/sdl_input_driver.cpp
 index 57f65c4..077ffae 100644
 --- a/src/input/sdl/sdl_input_driver.cpp

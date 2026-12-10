@@ -13,6 +13,7 @@ void Pgr4SetupProfile(rex::Runtime* runtime);
 void Pgr4DumpImage();
 void Pgr4FirstLaunchConfig();
 void Pgr4MigrateSettings();  // src/pgr4_profile.cpp: settings whose defaults changed
+void Pgr4LogKeyboard();      // src/pgr4_profile.cpp: the keyboard and its keys, in the log
 // src/pgr4_menu.cpp: the game's window brought to the front (the launcher allows it).
 void Pgr4BringWindowToFront();
 // src/pgr4_profile.cpp: started by the launcher to compile the shaders only.
@@ -70,6 +71,7 @@ class Pgr4App : public rex::ReXApp {
     Pgr4DumpImage();
     Pgr4FirstLaunchConfig();
     Pgr4MigrateSettings();
+    Pgr4LogKeyboard();  // local change (10/12/2026)
     Pgr4SetupProfile(runtime());
   }
 
