@@ -123,6 +123,11 @@ class NativeRenderer {
   // (frame_pacer.h): the guest D3D then presents without waiting for a vblank
   // (Pgr4PresentationInterval in pgr4_d3d_trace.cpp). Any thread.
   static bool PacesFrames() { return paces_frames_.load(std::memory_order_relaxed); }
+  // Local addition (12/12/2026, branch xe): XeSS-FG chosen now would wait for the next launch
+  // (DLSS-G ran in this session and XeSS-FG's proxy is not up; Intel's Unreal plugin: "Real-time
+  // switching between frame generation techniques is not supported"). The menu asks for the
+  // restart (pgr4_menu.cpp PN_AskXefg). Any thread.
+  static bool XessFgNeedsRelaunch();
 
   // Hook entry points. `base` is the guest memory base the hook received (guest virtual
   // address a is at base + a, plus 0x1000 for a >= 0xE0000000 like the generated code).
@@ -201,7 +206,8 @@ class NativeRenderer {
   // FidelityFX's frame generation follows --pgr4_native_frame_generation from the next frame;
   // possible with the frame pacer only.
   void RequestFsrFrameGeneration() { fsr_fg_requested_.store(true, std::memory_order_relaxed); }
-  bool CanFsrFrameGeneration() const { return paced_; }
+  // Local change (branch xe): not with XeSS-FG asked at the start (its proxy swapchain).
+  bool CanFsrFrameGeneration() const;
 
   ~NativeRenderer();
 
@@ -273,6 +279,17 @@ class NativeRenderer {
   // surface is disconnected before ours is created, and ours released before it is connected
   // again. Returns false when the swapchain cannot be created (logged).
   bool OwnGameWindow(bool own);
+  // Local addition (11/12/2026, branch xe): the swapchain made (AttachSwapchain) and the pacer on it.
+  bool AttachPacedSwapchain();
+  // Local addition (11/12/2026, branch xe): XeSS-FG chosen in the menu (XeSS the upscaler chosen,
+  // its frame generation on, available here), and the window's swapchain following it live: XeSS-FG's
+  // proxy made or left between two frames, no restart (FollowXessFgSwapchain, at ExecuteSwap).
+  bool XessFgWanted() const;
+  // Local addition (12/12/2026, branch xe): XeSS-FG as chosen in the settings (XessFgWanted: and not
+  // waiting for a relaunch, XessFgNeedsRelaunch).
+  bool XessFgChosen() const;
+  bool FollowXessFgSwapchain();
+  bool FollowDlssgSwapchain();  // local addition (12/12/2026, branch xe)
   // OwnGameWindow(false) from any state, including a half-done OwnGameWindow(true).
   void ReleaseGameWindow();
   // Render thread mode.
@@ -323,6 +340,7 @@ class NativeRenderer {
   std::atomic<bool> last_frame_scene_{false};  // LimitFrameRate
   // SplitScreenUpscaler's (render thread).
   bool scene_drawn_since_resolve_ = false, upscaler_split_off_ = false;
+  bool xess_fg_held_logged_ = false;  // FollowXessFgSwapchain (branch xe)
   uint32_t scene_passes_ = 0, single_pass_frames_ = 0;
   // Local change (25/11/2026): the last frame had two scene passes (its views: volumetrics.h
   // g_pgr4_scene_view), and the rows each pass's depth resolve covered.

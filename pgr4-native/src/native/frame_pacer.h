@@ -92,7 +92,10 @@ class FramePacer {
 
   uint32_t frame_latency() const { return latency_; }
   // Whether frames are paced: a swapchain is attached and L > 0.
-  bool pacing() const { return waitable_ && latency_ > 0; }
+  bool pacing() const { return attached_ && latency_ > 0; }
+  // Local addition (12/12/2026, branch xe): WaitToBegin's gate on or off (off: no wait for an
+  // earlier frame shown; the frame rate limits, LimitBegin, stay). Render thread.
+  void set_gate(bool gate) { gate_ = gate; }
 
   // Render thread. Attach: the swapchain the frames are presented to from here on, by its frame
   // latency waitable (D3D12Device::TakeFrameLatencyWaitable before its first Present; owned by
@@ -104,6 +107,8 @@ class FramePacer {
   // signals only while DLSS-G generates frames: otherwise every frame waited kWaitTimeoutMs
   // (100 ms, 10 FPS on the loading screens). The present's vsync still paces the display.
   void set_shown_on_fence(bool on) { shown_on_fence_ = on; }
+  // (12/12/2026, branch xe: Attach's waitable may be null, for XeSS-FG's swapchain made as Intel's
+  // sample, without one: the frames then count as shown on the fence alone, set_shown_on_fence.)
   // Local change (pgr4 project): after WaitToBegin, the frame begins at least `interval_ns`
   // after the last one that called this; 0 only records the begin. Returns the time slept.
   uint64_t LimitBegin(uint64_t interval_ns);
@@ -165,7 +170,9 @@ class FramePacer {
   const bool low_latency_;
   const int64_t margin_ns_;
   const std::unique_ptr<AsyncFile> log_;
-  UniqueHandle waitable_;           // render thread: the attached swapchain's
+  UniqueHandle waitable_;           // render thread: the attached swapchain's (may be none)
+  bool attached_ = false;           // render thread: from Attach to Detach (branch xe)
+  bool gate_ = true;                // WaitToBegin's gate (set_gate; branch xe)
   ID3D12Fence* fence_ = nullptr;    // render thread: with waitable_
   const UniqueHandle thread_stop_;  // Detach ends the waiting thread with it
   const UniqueHandle fence_event_;  // set when the GPU finished the oldest present not seen ready

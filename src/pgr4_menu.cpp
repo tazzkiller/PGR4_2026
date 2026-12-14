@@ -21,6 +21,7 @@
 #include "native/render_targets.h"
 #include "native/renderer.h"
 #include "native/streamline.h"
+#include "native/xess.h"  // local addition (11/12/2026, branch xe)
 
 #include <rex/cvar.h>
 #include <rex/hook.h>
@@ -58,7 +59,13 @@ REXCVAR_DECLARE(std::string, pgr4_native_fsr_mode);  // pgr4-native upscaler.cpp
 REXCVAR_DECLARE(std::string, pgr4_native_dlss_preset);
 REXCVAR_DECLARE(bool, pgr4_native_dlss_fg);
 REXCVAR_DECLARE(int32_t, pgr4_native_dlss_fg_frames);
+REXCVAR_DECLARE(int32_t, pgr4_native_xess_fg_frames);  // local addition (13/12/2026)
 REXCVAR_DECLARE(bool, pgr4_native_frame_generation);
+// Local addition (11/12/2026, branch xe): Intel XeSS (pgr4-native xess.cpp, upscaler.cpp).
+REXCVAR_DECLARE(bool, pgr4_native_xess);
+REXCVAR_DECLARE(bool, pgr4_native_xess_fg);
+REXCVAR_DECLARE(std::string, pgr4_native_xess_mode);
+REXCVAR_DECLARE(double, pgr4_native_sharpen_xess);
 REXCVAR_DECLARE(int32_t, pgr4_native_resolution_scale);
 REXCVAR_DECLARE(int32_t, pgr4_render_height);  // pgr4-native renderer.cpp
 REXCVAR_DECLARE(bool, pgr4_split_side_by_side);  // src/pgr4_hooks.cpp (DISPLAY's split screen)
@@ -277,6 +284,9 @@ enum Text : uint32_t {
   kDsPresetBalanced,
   kDsPresetComfort,
   kDsPresetStrong,
+  // Local addition (11/12/2026, branch xe): the upscaler's INTEL XESS, the same in every language
+  // as NVIDIA DLSS and AMD FSR.
+  kUpscalerXess,
   kTextCount
 };
 // IDS_OVER_A_SYSTEM_LINK_HELP (PGR4UIStrings.loc), the Multiplayer menu's system link line:
@@ -298,7 +308,7 @@ const char16_t* const kTexts[kTextCount] = {
     nullptr,  nullptr,  nullptr,  nullptr,  nullptr,  nullptr,  nullptr, nullptr,
     nullptr,  u"X2",    u"X3",    u"X4",    u"X5",    u"X6",    u"MSAA",
     u"DLSS FRAME GENERATION", u"FSR FRAME GENERATION", nullptr, u"60%", u"70%", u"80%", u"90%",
-    u"100%", u"110%", u"120%", u"130%", u"140%", u"150%", u"V1.81 (TAZZ)",
+    u"100%", u"110%", u"120%", u"130%", u"140%", u"150%", u"V1.83 (TAZZ)",
 };
 
 // The others, in each of the game's languages (the loc folders' order), every glyph one the game's
@@ -1363,6 +1373,7 @@ const char16_t* TextIn(Lang lang, Text t) {
         u"DUALSENSE 效果"};
     return kName[lang];
   }
+  if (t == kUpscalerXess) return u"INTEL XESS";
   if (t == kDsPresetBalanced) return u"BALANCED";
   // 08/12/2026 17:35 (Tazz: « dur / équilbré / léger / off »): COMFORT shown as LIGHT.
   if (t == kDsPresetComfort) return u"LIGHT";
@@ -1415,7 +1426,7 @@ struct Row {
   int value;
 };
 
-// The page's values: the upscaler (0 native, 1 DLSS, 2 FSR) and the others as row indices.
+// The page's values: the upscaler (0 native, 1 DLSS, 2 FSR, 3 XeSS) and the others as row indices.
 struct Values {
   int upscaler = 0, scale = 1, msaa = 1, aniso = 0;
   // Local change (17/11/2026): each upscaler its own, [1] DLSS's and [2] FSR's ([0] unused): the
@@ -1424,13 +1435,15 @@ struct Values {
   // (ShownKind). Before, one quality mode served both (pgr4_native_dlss_mode), the frame
   // generation row set DLSS-G and FSR's together, and the page showed the sharpening of the
   // upscaler in use whichever it was shown for: a change for one changed the other.
-  int mode[3] = {0, 0, 0};
-  int framegen[3] = {0, 0, 0};
-  int sharp[3] = {3, 3, 3};
+  // Local change (11/12/2026, branch xe): [3] XeSS's.
+  int mode[4] = {0, 0, 0, 0};
+  int framegen[4] = {0, 0, 0, 0};
+  int sharp[4] = {3, 3, 3, 3};
   int window = 1;  // windowed, borderless, exclusive fullscreen (the SDK's window cvars)
   int blur = 0;    // motion blur off / on (pgr4_disable_motion_blur)
   int res = 0;     // index in ScreenModes (fullscreen_resolution)
   int dlssfg = 0;  // DLSS-G off, or its frames generated (the dlssfg row, MfgRow)
+  int xefg = 0;    // XeSS-FG off, or its frames generated (the xefg row, XessMfgRow; 13/12/2026)
   int bright = 4;  // index in kBrightLevels (pgr4_native_brightness)
   int fps = 0;     // index in FpsChoices (pgr4_native_present_interval, pgr4_native_fps_limit)
   int vsync = 1;   // off / on (d3d12_present_vsync)
@@ -1449,21 +1462,60 @@ struct Values {
 // MSAA).
 enum Page { kDisplayPage, kGraphicsPage, kImagePage };
 
+// Local addition (11/12/2026, branch xe): the upscalers offered, as their items' kinds (0 none,
+// 1 DLSS, 2 FSR, 3 XeSS), DLSS with Streamline up, XeSS with libxess.dll there.
+std::vector<int> UpscalerKinds() {
+  std::vector<int> kinds = {0};
+  if (pgr4::native::streamline::Active()) kinds.push_back(1);
+  kinds.push_back(2);
+  if (pgr4::native::xess::SrAvailable()) kinds.push_back(3);
+  return kinds;
+}
+// The item of `kind` among them; one not offered: FSR's (as DLSS's was without Streamline).
+int UpscalerItem(int kind) {
+  const std::vector<int> kinds = UpscalerKinds();
+  for (size_t i = 0; i < kinds.size(); ++i)
+    if (kinds[i] == kind) return int(i);
+  for (size_t i = 0; i < kinds.size(); ++i)
+    if (kind != 0 && kinds[i] == 2) return int(i);
+  return 0;
+}
+std::vector<Text> UpscalerTexts() {
+  std::vector<Text> texts;
+  for (const int kind : UpscalerKinds())
+    texts.push_back(kind == 1   ? kUpscalerDlss
+                    : kind == 2 ? kUpscalerFsr
+                    : kind == 3 ? kUpscalerXess
+                                : kUpscalerOff);
+  return texts;
+}
+
 Values CurrentValues() {
   NativeRenderer* r = NativeRenderer::Live();
   const bool dlss_ok = pgr4::native::streamline::Active();
   Values v;
-  v.upscaler = !(r && r->upscaler_on()) ? 0 : (dlss_ok && REXCVAR_GET(pgr4_native_dlss) ? 1 : 2);
+  // Local change (branch xe): XeSS first when asked, as Upscaler::Initialize chooses.
+  v.upscaler = !(r && r->upscaler_on())                                       ? 0
+               : pgr4::native::xess::SrAvailable() && REXCVAR_GET(pgr4_native_xess) ? 3
+               : dlss_ok && REXCVAR_GET(pgr4_native_dlss)                     ? 1
+                                                                              : 2;
   v.mode[1] = ModeIndex(REXCVAR_GET(pgr4_native_dlss_mode));
   v.mode[2] = ModeIndex(REXCVAR_GET(pgr4_native_fsr_mode));
+  v.mode[3] = ModeIndex(REXCVAR_GET(pgr4_native_xess_mode));
   v.framegen[1] = REXCVAR_GET(pgr4_native_dlss_fg) ? 1 : 0;
   v.framegen[2] = REXCVAR_GET(pgr4_native_frame_generation) ? 1 : 0;
+  v.framegen[3] = REXCVAR_GET(pgr4_native_xess_fg) ? 1 : 0;
   // As its row can show it (RowsFor: x2 to x6, up to the maximum), so that an unchanged row is
   // not taken for a change (ApplyPage).
   v.dlssfg = REXCVAR_GET(pgr4_native_dlss_fg)
                  ? int(std::min({pgr4::native::streamline::GeneratedFrames(), 5u,
                                  pgr4::native::streamline::MaxGeneratedFrames()}))
                  : 0;
+  // Local addition (13/12/2026): as its row can show it (RowsFor: x2 to x4, up to the maximum).
+  v.xefg = REXCVAR_GET(pgr4_native_xess_fg)
+               ? std::clamp(REXCVAR_GET(pgr4_native_xess_fg_frames), 1,
+                            int(std::min(3u, pgr4::native::xess::MaxGeneratedFrames())))
+               : 0;
   v.scale = std::clamp(REXCVAR_GET(pgr4_native_resolution_scale), 1, 4) - 1;
   v.aspect = IndexOf(kAspects, int(REXCVAR_GET(pgr4_render_height)), 0);
   v.split = REXCVAR_GET(pgr4_split_side_by_side) ? 1 : 0;
@@ -1485,6 +1537,7 @@ Values CurrentValues() {
   v.volumetric = REXCVAR_GET(pgr4_native_volumetric) ? 1 : 0;
   v.sharp[1] = std::clamp(int(std::lround(REXCVAR_GET(pgr4_native_sharpen_dlss) * 20)), 0, 20);
   v.sharp[2] = std::clamp(int(std::lround(REXCVAR_GET(pgr4_native_sharpen_fsr) * 20)), 0, 20);
+  v.sharp[3] = std::clamp(int(std::lround(REXCVAR_GET(pgr4_native_sharpen_xess) * 20)), 0, 20);
   const std::vector<ScreenMode> modes = ScreenModes();
   const ScreenMode chosen = ChosenMode();
   // A mode the list lacks (another screen's): the desktop's shown (local change, 17/11/2026; the
@@ -1512,8 +1565,15 @@ Values CurrentValues() {
 
 // Whether DLSS-G generates more than one frame per drawn frame here: the dlssfg row.
 bool MfgRow() {
-  return pgr4::native::streamline::FrameGenerationActive() &&
+  // (11/12/2026, branch xe: supported, off or not while XeSS-FG runs: streamline.h.)
+  return pgr4::native::streamline::FrameGenerationSupported() &&
          pgr4::native::streamline::MaxGeneratedFrames() > 1;
+}
+
+// Local addition (13/12/2026, Tazz): whether XeSS-FG generates more than one frame per drawn frame
+// here (an Intel GPU: xess::QueryMaxGeneratedFrames): the xefg row, as DLSS-G's dlssfg row.
+bool XessMfgRow() {
+  return pgr4::native::xess::FgAvailable() && pgr4::native::xess::MaxGeneratedFrames() > 1;
 }
 
 // The upscaler whose own values the page shows: the one chosen on it, else (MSAA, its rows hidden)
@@ -1526,7 +1586,6 @@ int ShownKind(const Values& v) {
 // generation (when that upscaler has it) with one (PN_Layout).
 std::vector<Row> RowsFor(Page page, const Values& v) {
   NativeRenderer* r = NativeRenderer::Live();
-  const bool dlss_ok = pgr4::native::streamline::Active();
   std::vector<Row> rows;
   if (page == kDisplayPage) {
     rows.push_back({"window", kWindowRow, {kWindowed, kBorderless, kFullscreen}, v.window});
@@ -1546,10 +1605,9 @@ std::vector<Row> RowsFor(Page page, const Values& v) {
     rows.push_back({"bright", kBrightRow, bright, v.bright});
     return rows;
   }
-  const std::vector<Text> upscalers = dlss_ok
-                                          ? std::vector<Text>{kUpscalerOff, kUpscalerDlss, kUpscalerFsr}
-                                          : std::vector<Text>{kUpscalerOff, kUpscalerFsr};
-  const int upscaler = dlss_ok ? v.upscaler : (v.upscaler ? 1 : 0);
+  // Local change (11/12/2026, branch xe): the upscalers offered (UpscalerKinds), XeSS's added.
+  const std::vector<Text> upscalers = UpscalerTexts();
+  const int upscaler = UpscalerItem(v.upscaler);
   if (page == kGraphicsPage) {
     // IMAGE AND SMOOTHNESS: the upscaler, its page on A (PN_open).
     rows.push_back({"image", kImageOpen, upscalers, upscaler});
@@ -1571,10 +1629,7 @@ std::vector<Row> RowsFor(Page page, const Values& v) {
     rows.push_back({"blur", kBlurRow, {kBlurOff, kBlurOn}, v.blur});
     return rows;
   }
-  if (dlss_ok)
-    rows.push_back({"upscaler", kUpscaler, {kUpscalerOff, kUpscalerDlss, kUpscalerFsr}, v.upscaler});
-  else
-    rows.push_back({"upscaler", kUpscaler, {kUpscalerOff, kUpscalerFsr}, v.upscaler ? 1 : 0});
+  rows.push_back({"upscaler", kUpscaler, upscalers, upscaler});
   // The quality mode, DLSS's or FSR's (Upscaler::Initialize), each its own; the DLSS preset is the
   // setting's (E).
   const int kind = ShownKind(v);
@@ -1591,8 +1646,11 @@ std::vector<Row> RowsFor(Page page, const Values& v) {
     for (int i = 0; i <= 20; ++i) items.push_back(Text(kSharp0 + i));
     rows.push_back({"sharp", kSharpRow, items, v.sharp[kind]});
   }
-  // Frame generation with the upscaler's own: DLSS-G with DLSS, FidelityFX's with FSR.
-  if (pgr4::native::streamline::FrameGenerationActive() || (r && r->CanFsrFrameGeneration()))
+  // Frame generation with the upscaler's own: DLSS-G with DLSS, FidelityFX's with FSR, XeSS-FG
+  // with XeSS (branch xe).
+  // (11/12/2026, branch xe: each offered whichever runs now; the swapchain follows the choice.)
+  if (pgr4::native::streamline::FrameGenerationSupported() ||
+      (r && r->CanFsrFrameGeneration()) || pgr4::native::xess::FgAvailable())
     rows.push_back({"framegen", kFrameGen, {kOff, kOn}, v.framegen[kind]});
   // DLSS-G's multipliers in its place when it generates more than one frame (an RTX 50, or an
   // RTX 40 unlocked: mfg_unlock.h): off, x2 up to x(maximum + 1).
@@ -1601,6 +1659,15 @@ std::vector<Row> RowsFor(Page page, const Values& v) {
     for (uint32_t n = 1; n <= std::min(5u, pgr4::native::streamline::MaxGeneratedFrames()); ++n)
       items.push_back(Text(kFgX2 + n - 1));
     rows.push_back({"dlssfg", kFrameGen, items, std::min(v.dlssfg, int(items.size()) - 1)});
+  }
+  // Local addition (13/12/2026, Tazz): XeSS-FG's multipliers in its place on an Intel GPU that
+  // generates more than one frame (the guide's "Controlling the Number of Generated Frames"): off,
+  // x2 up to x(maximum + 1), at most x4 (--pgr4_native_xess_fg_frames' range).
+  if (XessMfgRow()) {
+    std::vector<Text> items = {kOff};
+    for (uint32_t n = 1; n <= std::min(3u, pgr4::native::xess::MaxGeneratedFrames()); ++n)
+      items.push_back(Text(kFgX2 + n - 1));
+    rows.push_back({"xefg", kFrameGen, items, std::min(v.xefg, int(items.size()) - 1)});
   }
   rows.push_back({"msaa", kMsaaRow, {kMsaa1, kMsaa2, kMsaa4, kMsaa8}, v.msaa});
   return rows;
@@ -1623,16 +1690,17 @@ Values g_graphics_values;
 // `digits` (one per g_page_rows row) over g_page_values.
 Values DecodePage(const std::string& digits) {
   Values v = g_page_values;
-  const bool dlss_ok = pgr4::native::streamline::Active();
+  const std::vector<int> kinds = UpscalerKinds();  // branch xe
   for (size_t i = 0; i < g_page_rows.size() && i < digits.size(); ++i) {
     const char c = char(std::tolower(static_cast<unsigned char>(digits[i])));
     const int d = c >= 'a' && c <= 'z' ? c - 'a' + 10 : c - '0';
     if (d < 0 || d >= int(g_page_rows[i].items.size())) continue;
     const std::string_view name = g_page_rows[i].name;
-    if (name == "upscaler" || name == "image") v.upscaler = dlss_ok ? d : (d ? 2 : 0);
+    if (name == "upscaler" || name == "image") v.upscaler = kinds[size_t(d)];
     else if (name == "mode") v.mode[ShownKind(v)] = d;
     else if (name == "framegen") v.framegen[ShownKind(v)] = d;
     else if (name == "dlssfg") v.dlssfg = d;
+    else if (name == "xefg") v.xefg = d;
     else if (name == "scale") v.scale = d;
     else if (name == "aspect") v.aspect = d;
     else if (name == "split") v.split = d;
@@ -1651,10 +1719,10 @@ Values DecodePage(const std::string& digits) {
     else if (name == "fps") v.fps = d;
     else if (name == "vsync") v.vsync = d;
   }
-  // The upscaler's page: after its rows, DLSS's then FSR's quality mode, sharpening and frame
-  // generation (PN_Digits, PN_per), each as last chosen for it on the page.
-  if (g_page == kImagePage && digits.size() == g_page_rows.size() + 6) {
-    for (int kind = 1; kind <= 2; ++kind) {
+  // The upscaler's page: after its rows, DLSS's, FSR's then XeSS's quality mode, sharpening and
+  // frame generation (PN_Digits, PN_per), each as last chosen for it on the page.
+  if (g_page == kImagePage && digits.size() == g_page_rows.size() + 9) {
+    for (int kind = 1; kind <= 3; ++kind) {
       int d[3];
       for (int k = 0; k < 3; ++k) {
         const char c = char(std::tolower(
@@ -1666,6 +1734,9 @@ Values DecodePage(const std::string& digits) {
       if (d[2] == 0 || d[2] == 1) v.framegen[kind] = d[2];
     }
   }
+  // Local addition (13/12/2026): with XeSS-FG's multipliers, its on/off is theirs (the framegen row
+  // is hidden for XeSS then), for the restart's question and the pages' values.
+  if (XessMfgRow()) v.framegen[3] = v.xefg > 0 ? 1 : 0;
   return v;
 }
 
@@ -1684,17 +1755,23 @@ std::string PageScript(Page page, const Values& values) {
   s += "PN_rows = {";
   for (const Row& row : rows) s += "\"" + std::string(row.name) + "_ID\",";
   s += "}\n";
-  // The upscaler of each of its row's items (0 none, 1 DLSS, 2 FSR), and which has frame
+  // The upscaler of each of its row's items (0 none, 1 DLSS, 2 FSR, 3 XeSS), and which has frame
   // generation.
   NativeRenderer* r = NativeRenderer::Live();
-  s += pgr4::native::streamline::Active() ? "PN_kinds = {[0] = 0, [1] = 1, [2] = 2}\n"
-                                          : "PN_kinds = {[0] = 0, [1] = 2}\n";
+  {
+    const std::vector<int> kinds = UpscalerKinds();
+    s += "PN_kinds = {";
+    for (size_t i = 0; i < kinds.size(); ++i)
+      s += "[" + std::to_string(i) + "] = " + std::to_string(kinds[i]) + ", ";
+    s += "}\n";
+  }
   s += std::string("PN_mfg = ") + (MfgRow() ? "true" : "false") + "\n";
+  s += std::string("PN_xmfg = ") + (XessMfgRow() ? "true" : "false") + "\n";  // 13/12/2026
   // The upscaler's page: each upscaler's own quality mode, sharpening and frame generation, put on
   // the rows when it is chosen there (FrameUpdate) and sent after them (PN_Digits).
   if (page == kImagePage) {
     s += "PN_per = {";
-    for (int kind = 1; kind <= 2; ++kind)
+    for (int kind = 1; kind <= 3; ++kind)
       s += "[" + std::to_string(kind) + "] = {" + std::to_string(values.mode[kind]) + ", " +
            std::to_string(values.sharp[kind]) + ", " + std::to_string(values.framegen[kind]) +
            "}, ";
@@ -1703,8 +1780,9 @@ std::string PageScript(Page page, const Values& values) {
     s += "PN_per = nil\n";
   }
   s += std::string("PN_fg = {[1] = ") +
-       (pgr4::native::streamline::FrameGenerationActive() ? "true" : "false") + ", [2] = " +
-       (r && r->CanFsrFrameGeneration() ? "true" : "false") + "}\n";
+       (pgr4::native::streamline::FrameGenerationSupported() ? "true" : "false") + ", [2] = " +
+       (r && r->CanFsrFrameGeneration() ? "true" : "false") + ", [3] = " +
+       (pgr4::native::xess::FgAvailable() ? "true" : "false") + "}\n";
   if (g_from_pause) {
     // As Ingame\IngameOptions.lua: the race faded behind, the in-game slide group and frame, the
     // frame down to the main menu's bottom (its own, 38 points higher, left rows to scroll to).
@@ -1788,6 +1866,16 @@ std::string PageScript(Page page, const Values& values) {
     s += "  GUI.restart_title = " + Id(kRestartTitle) + "\n";
     s += "  GUI.restart_message = " + Id(kRestartMessage) + "\n";
   }
+  // Local addition (12/12/2026, branch xe): XeSS-FG chosen after DLSS-G ran in this session applies
+  // at the next launch (NativeRenderer::XessFgNeedsRelaunch): the restart asked on leaving (PN_AskXefg).
+  if (page != kDisplayPage && NativeRenderer::XessFgNeedsRelaunch() &&
+      pgr4::native::xess::FgAvailable()) {
+    s += "  GUI.xefg_relaunch = true\n";
+    s += "  GUI.xefg_saved = " + std::to_string(values.framegen[3]) + "\n";
+    if (page == kGraphicsPage) s += "  GUI.xefg_row_start = UIButtons.GetSelection(GUI.image_ID)\n";
+    s += "  GUI.restart_title = " + Id(kRestartTitle) + "\n";
+    s += "  GUI.restart_message = " + Id(kRestartMessage) + "\n";
+  }
   s += R"(  -- Where the rows went, for PN_Layout to place them again.
   GUI.pos = {}
   for i = 1, #PN_rows do
@@ -1811,8 +1899,9 @@ function PN_Shows(name)
   if GUI.upscaler_ID ~= nil then kind = PN_kinds[UIButtons.GetSelection(GUI.upscaler_ID)] or 0 end
   if name == "mode_ID" then return kind ~= 0 end
   if name == "sharp_ID" then return kind ~= 0 end
-  if name == "framegen_ID" then return kind ~= 0 and PN_fg[kind] == true and not (kind == 1 and PN_mfg) end
+  if name == "framegen_ID" then return kind ~= 0 and PN_fg[kind] == true and not (kind == 1 and PN_mfg) and not (kind == 3 and PN_xmfg) end
   if name == "dlssfg_ID" then return kind == 1 and PN_mfg end
+  if name == "xefg_ID" then return kind == 3 and PN_xmfg end
   if name == "msaa_ID" then return kind == 0 end
   return true
 end
@@ -1853,6 +1942,7 @@ function StartLoop(a) return true end
 function MessageUpdate(msg, a, b, c, d)
   if GUI.finished == true then return end
   if (msg == "BUTTON_BACK" or msg == "BUTTON_NEXT") and PN_AskRestart() then return end
+  if (msg == "BUTTON_BACK" or (msg == "BUTTON_NEXT" and not (PN_open ~= nil and GUI.visible[GUI.optionChosen + 1] == PN_open))) and PN_AskXefg() then return end
   if (msg == "BUTTON_BACK" or msg == "BUTTON_NEXT") and PN_TellNextRace() then return end
   if msg == "BUTTON_BACK" then
     GUI.finished = true
@@ -1903,6 +1993,44 @@ function PN_AskRestart()
   SetupCustomPopup("PGR4_RESTART")
   return true
 end
+-- XeSS chosen with its frame generation after DLSS-G ran in this session (GUI.xefg_relaunch): it
+-- applies at the next launch, as Intel's plugin asks (no real-time switching between frame
+-- generations); the restart asked as the render scale's. No: XeSS's frame generation off (the
+-- upscaler's page), or the upscaler as it was (GRAPHICS).
+function PN_AskXefg()
+  if GUI.xefg_relaunch ~= true or CustomPopup == nil or SetupCustomPopup == nil then return false end
+  local row = GUI.upscaler_ID
+  if row == nil then row = GUI.image_ID end
+  if row == nil or (PN_kinds[UIButtons.GetSelection(row)] or 0) ~= 3 then return false end
+  local fg = GUI.xefg_saved
+  if PN_per ~= nil then
+    PN_Keep(3)
+    fg = PN_per[3][3]
+  end
+  if GUI.xefg_ID ~= nil and PN_xmfg then
+    if UIButtons.GetSelection(GUI.xefg_ID) > 0 then fg = 1 else fg = 0 end
+  end
+  if fg ~= 1 then return false end
+  CustomPopup.Data["PGR4_XEFG"] = {
+    darken = true,
+    title_text_ID = GUI.restart_title,
+    message_text_ID = GUI.restart_message,
+    next_text_ID = UIText.IDS_YES_A,
+    back_text_ID = UIText.IDS_NO_B,
+    next_screen = "Intro\\PX_" .. PN_Digits() .. ".lua",
+    back_CB = function()
+      if PN_per ~= nil then
+        PN_per[3][3] = 0
+        if GUI.framegen_ID ~= nil then UIButtons.SetSelection(GUI.framegen_ID, 0) end
+        if GUI.xefg_ID ~= nil then UIButtons.SetSelection(GUI.xefg_ID, 0) end
+      elseif GUI.xefg_row_start ~= nil then
+        UIButtons.SetSelection(row, GUI.xefg_row_start)
+      end
+    end,
+  }
+  SetupCustomPopup("PGR4_XEFG")
+  return true
+end
 -- The split screen changed from the pause: it applies from the next race (the game lays the views
 -- out at a race's load); told by the game's popup, A only, then the page saved as it would be.
 function PN_TellNextRace()
@@ -1926,7 +2054,7 @@ function PN_Char(s)
   if s >= 10 then return PN_letters[s - 9] end
   return "" .. s
 end
--- The rows of the upscaler `kind` (1 DLSS, 2 FSR) into PN_per, or PN_per's onto them.
+-- The rows of the upscaler `kind` (1 DLSS, 2 FSR, 3 XeSS) into PN_per, or PN_per's onto them.
 function PN_Keep(kind)
   if PN_per == nil or PN_per[kind] == nil then return end
   PN_per[kind][1] = UIButtons.GetSelection(GUI.mode_ID)
@@ -1944,10 +2072,10 @@ function PN_Digits()
   for i = 1, #PN_rows do
     digits = digits .. PN_Char(UIButtons.GetSelection(GUI[PN_rows[i]]))
   end
-  -- The upscaler's page: DLSS's then FSR's own values after the rows (DecodePage).
+  -- The upscaler's page: DLSS's, FSR's then XeSS's own values after the rows (DecodePage).
   if PN_per ~= nil and GUI.upscaler_ID ~= nil then
     PN_Keep(PN_kinds[UIButtons.GetSelection(GUI.upscaler_ID)] or 0)
-    for kind = 1, 2 do
+    for kind = 1, 3 do
       digits = digits .. PN_Char(PN_per[kind][1]) .. PN_Char(PN_per[kind][2]) .. PN_Char(PN_per[kind][3])
     end
   end
@@ -2015,11 +2143,15 @@ std::string PageChanges(const Values& opened, const Values& want) {
   note("upscaler", opened.upscaler, want.upscaler);
   note("dlss mode", opened.mode[1], want.mode[1]);
   note("fsr mode", opened.mode[2], want.mode[2]);
+  note("xess mode", opened.mode[3], want.mode[3]);
   note("dlss sharpening", opened.sharp[1], want.sharp[1]);
   note("fsr sharpening", opened.sharp[2], want.sharp[2]);
+  note("xess sharpening", opened.sharp[3], want.sharp[3]);
   note("dlss-g", opened.framegen[1], want.framegen[1]);
   note("fsr frame generation", opened.framegen[2], want.framegen[2]);
+  note("xess frame generation", opened.framegen[3], want.framegen[3]);
   note("dlss-g frames", opened.dlssfg, want.dlssfg);
+  note("xess-fg frames", opened.xefg, want.xefg);
   note("scale", opened.scale, want.scale);
   note("aspect", opened.aspect, want.aspect);
   note("split screen", opened.split, want.split);
@@ -2103,13 +2235,19 @@ void ApplyPage(const Values& want, const Values& opened, bool restart = false) {
     REXCVAR_SET(pgr4_native_sharpen_dlss, want.sharp[1] * 0.05);
   if (want.sharp[2] != opened.sharp[2])
     REXCVAR_SET(pgr4_native_sharpen_fsr, want.sharp[2] * 0.05);
+  if (want.sharp[3] != opened.sharp[3])
+    REXCVAR_SET(pgr4_native_sharpen_xess, want.sharp[3] * 0.05);
   r->QueueSettings([r, want, opened, changes, restart] {
     bool recreate = false, rebuild = false, msaa = false, aniso = false;
     if (want.upscaler != opened.upscaler) {
       if (want.upscaler) {
         const bool dlss = want.upscaler == 1;
-        if (dlss != REXCVAR_GET(pgr4_native_dlss)) recreate = true;
+        // Local change (branch xe): XeSS's switch too (Upscaler::Initialize: XeSS first).
+        const bool xess = want.upscaler == 3;
+        if (dlss != REXCVAR_GET(pgr4_native_dlss) || xess != REXCVAR_GET(pgr4_native_xess))
+          recreate = true;
         REXCVAR_SET(pgr4_native_dlss, dlss);
+        REXCVAR_SET(pgr4_native_xess, xess);
       }
       r->RequestUpscaler(want.upscaler != 0);
     }
@@ -2122,6 +2260,10 @@ void ApplyPage(const Values& want, const Values& opened, bool restart = false) {
     if (want.mode[2] != opened.mode[2]) {
       REXCVAR_SET(pgr4_native_fsr_mode, std::string(kModes[want.mode[2]]));
       if (want.upscaler == 2) recreate = true;
+    }
+    if (want.mode[3] != opened.mode[3]) {
+      REXCVAR_SET(pgr4_native_xess_mode, std::string(kModes[want.mode[3]]));
+      if (want.upscaler == 3) recreate = true;
     }
     // Each frame generation its own choice (local change, 17/11/2026; before, both followed the
     // row whichever upscaler it was shown for): DLSS-G its row's, or its multiplier's with Multi
@@ -2136,6 +2278,18 @@ void ApplyPage(const Values& want, const Values& opened, bool restart = false) {
     }
     if (want.framegen[2] != opened.framegen[2])
       REXCVAR_SET(pgr4_native_frame_generation, want.framegen[2] == 1);
+    // XeSS-FG (branch xe): read at each frame; its proxy swapchain made or left at the next frame
+    // (11/12/2026: NativeRenderer::FollowXessFgSwapchain, no restart).
+    // Local change (13/12/2026): its multipliers' row on an Intel GPU (XessMfgRow), as DLSS-G's;
+    // the count applied at the next present (xess.cpp BeforePresent: xefgSwapChainSetNumInterpolatedFrames).
+    if (XessMfgRow()) {
+      if (want.xefg != opened.xefg) {
+        REXCVAR_SET(pgr4_native_xess_fg, want.xefg > 0);
+        if (want.xefg > 0) REXCVAR_SET(pgr4_native_xess_fg_frames, want.xefg);
+      }
+    } else if (want.framegen[3] != opened.framegen[3]) {
+      REXCVAR_SET(pgr4_native_xess_fg, want.framegen[3] == 1);
+    }
     if (want.upscaler && r->CanFsrFrameGeneration()) r->RequestFsrFrameGeneration();
     if (!want.upscaler && want.msaa != opened.msaa) {
       REXCVAR_SET(pgr4_native_msaa, kMsaa[want.msaa]);

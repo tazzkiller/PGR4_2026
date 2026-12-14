@@ -19,6 +19,7 @@
 #include <sl_pcl.h>
 
 #include <cstdint>
+#include <functional>  // local addition (12/12/2026): LoadFrameGeneration
 
 struct ID3D12Device;
 
@@ -30,6 +31,38 @@ bool DlssRequested();
 // available after SetDevice.
 bool FrameGenerationRequested();
 bool FrameGenerationActive();
+// Local addition (11/12/2026, branch xe): DLSS-G and Reflex supported, suspended or not (the menu's).
+bool FrameGenerationSupported();
+// Local addition (11/12/2026, branch xe): while XeSS-FG's proxy swapchain is the window's, DLSS-G and
+// Reflex off and none of their calls (Suspend(true), before Streamline's swapchain goes); DLSS-SR
+// stays. Suspend(false) once Streamline's swapchain is back.
+void Suspend(bool suspend);
+bool Suspended();
+// Local addition (12/12/2026, branch xe): DLSS-G unloaded for XeSS-FG's swapchain and loaded again
+// before Streamline's, as DLSS-G's guide switches it (section 18: GPU idle, swapchain released,
+// slSetFeatureLoaded, swapchain made). wait_idle: the GPU idle first.
+void LoadFrameGeneration(bool load, const std::function<void()>& wait_idle);
+// Local addition (12/12/2026, branch xe): DLSS-G's guide, section 18, for any swapchain: DLSS-G loaded
+// when it is chosen (DLSS and its frame generation), unloaded when not
+// (pgr4_native_dlss_fg_unload_when_off) or under XeSS-FG (pgr4_native_xess_fg_unload_dlss_g).
+// FrameGenerationLoadChange: the swapchain to make again at this frame's start (no XeSS-FG);
+// ShutDownFrameGeneration first when it goes off (6.4: eOff, then slFreeResources).
+bool FrameGenerationShouldLoad(bool xess_fg);
+bool FrameGenerationLoadChange();
+void ShutDownFrameGeneration(const char* why);
+// Local addition (12/12/2026, branch xe): NVIDIA's Streamline sample turns DLSS-G off in a frame that
+// is then presented (StreamlineSample::RenderScene, then donut's Present) and makes the swapchain
+// again only at the next frame's start (DeviceManagerOverride_DX12::BeginFrame); DLSS-G's guide:
+// slDLSSGSetOptions "takes effect in the next Present() call". Asked at a frame's start, before
+// BeginFrame: true once DLSS-G is off and a frame was presented so (or nothing to turn off); false:
+// DLSS-G set off for this frame (BeginFrame keeps it off), asked again at the next frame's start.
+bool CloseFrameGeneration();
+// Local addition (12/12/2026, branch xe): DLSS-G generated frames at least once in this session
+// (its mode set on), for XeSS-FG's relaunch (NativeRenderer::XessFgNeedsRelaunch).
+bool FrameGenerationRanThisSession();
+// Local addition (11/12/2026, branch xe): the native interface behind a Streamline proxy (for
+// another SDK, as Streamline's manual hooking guide asks), else the interface itself.
+void* NativeInterface(void* iface);
 // Local change (pgr4 project): DLSS-G's mode is on (FrameGenerationActive: it is only available).
 bool FrameGenerationOn();
 // Local change (pgr4 project): whether this frame's generation restarts (DLSS-G's reset) after a

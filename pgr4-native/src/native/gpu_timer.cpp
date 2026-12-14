@@ -249,7 +249,8 @@ void GpuTimer::Collect(uint32_t slot) {
   ++frames_collected_;
   frame_ticks_ += end - begin;
   frame_ticks_max_ = std::max(frame_ticks_max_, end - begin);
-  if (last_end_ && begin > last_end_) idle_ticks_ += begin - last_end_;
+  last_idle_ticks_ = last_end_ && begin > last_end_ ? begin - last_end_ : 0;
+  idle_ticks_ += last_idle_ticks_;
   last_end_ = end;
   spans_collected_ += spans;
 }

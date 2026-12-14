@@ -6,6 +6,7 @@
 #include "frame_generation.h"
 #include "log.h"
 #include "streamline.h"
+#include "xess.h"
 
 #include <ffx_upscale.h>
 #include <dx12/ffx_api_dx12.h>
@@ -91,6 +92,28 @@ REXCVAR_DEFINE_STRING(pgr4_native_fsr_mode, "auto", "PGR4 native",
                       "FSR's quality mode, as pgr4_native_dlss_mode's: auto, dlaa (native), "
                       "quality, balanced, performance or ultra_performance")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+// Local addition (11/12/2026, branch xe): Intel XeSS Super Resolution's own settings (xess.h).
+REXCVAR_DEFINE_STRING(pgr4_native_xess_mode, "auto", "PGR4 native",
+                      "XeSS's quality mode, as pgr4_native_dlss_mode's: auto, dlaa (XeSS's native "
+                      "anti-aliasing), quality, balanced, performance or ultra_performance (the "
+                      "render size from xessGetOptimalInputResolution)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_DOUBLE(pgr4_native_sharpen_xess, 0.15, "PGR4 native",
+                      "The same after XeSS (as DLSS's and FSR's)")
+    .range(0.0, 1.0);
+REXCVAR_DEFINE_BOOL(pgr4_native_reactive_xess, true, "PGR4 native",
+                    "XeSS takes the reactive mask too (as its responsive pixel mask; read at the "
+                    "upscaler's creation for XeSS's flag)");
+REXCVAR_DEFINE_INT32(pgr4_native_xess_jitter_sign, 1, "PGR4 native",
+                     "XeSS: sign of the jitter offset given to XeSS against the draws' (1 or -1; "
+                     "the draws' shear is the one the XeSS guide gives: 1)");
+// Local change (11/12/2026): off by default, exposure 1 as DLSS is given (Streamline's sl_dlss.h:
+// exposureScale 1.0, useAutoExposure eFalse; renders validated with DLSS). The game's own exposure
+// of the scene is about 1 (its final pass's gain measured 1.00 to 1.25, PGR4_RECOMP_NOTES, 04/12).
+// With XeSS's auto exposure, bright reflections on the cars too white (Tazz, 11/12/2026).
+REXCVAR_DEFINE_BOOL(pgr4_native_xess_autoexposure, false, "PGR4 native",
+                    "XeSS computes the scene's exposure (XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE); off: "
+                    "exposure 1, as DLSS. Changed live: XeSS made again (renderer.cpp)");
 // Local change (31/10/2026): E by default. The transformer models (J, K, and NVIDIA's default,
 // K in DLAA) smeared the road along its motion in races; E, the CNN model, keeps it sharp.
 REXCVAR_DEFINE_STRING(pgr4_native_dlss_preset, "E", "PGR4 native",
@@ -397,31 +420,75 @@ float Halton(uint32_t index, uint32_t base) {
   return r;
 }
 
+// XeSS's quality presets for the menu's modes (local addition, branch xe).
+struct XessModeInfo {
+  const char* name;
+  xess_quality_settings_t quality;
+};
+constexpr XessModeInfo kXessModes[] = {
+    {"dlaa", XESS_QUALITY_SETTING_AA},
+    {"quality", XESS_QUALITY_SETTING_QUALITY},
+    {"balanced", XESS_QUALITY_SETTING_BALANCED},
+    {"performance", XESS_QUALITY_SETTING_PERFORMANCE},
+    {"ultra_performance", XESS_QUALITY_SETTING_ULTRA_PERFORMANCE},
+};
+const char* XessQualityName(xess_quality_settings_t q) {
+  switch (q) {
+    case XESS_QUALITY_SETTING_ULTRA_PERFORMANCE: return "Ultra Performance";
+    case XESS_QUALITY_SETTING_PERFORMANCE: return "Performance";
+    case XESS_QUALITY_SETTING_BALANCED: return "Balanced";
+    case XESS_QUALITY_SETTING_QUALITY: return "Quality";
+    case XESS_QUALITY_SETTING_ULTRA_QUALITY: return "Ultra Quality";
+    case XESS_QUALITY_SETTING_ULTRA_QUALITY_PLUS: return "Ultra Quality Plus";
+    case XESS_QUALITY_SETTING_AA: return "Native Anti-Aliasing";
+    default: return "?";
+  }
+}
+
 }  // namespace
 
 bool Upscaler::Requested() { return REXCVAR_GET(pgr4_native_upscaler); }
 
 Upscaler::~Upscaler() {
   if (context_) api_->destroy(&context_, nullptr);
+  if (xess_context_)
+    if (const xess::SrApi* a = xess::LoadSr())
+      a->destroy_context(static_cast<xess_context_handle_t>(xess_context_));
 }
 
 bool Upscaler::Initialize(ID3D12Device* device) {
   device_ = device;
   max_width_ = RenderExtent(REXCVAR_GET(pgr4_native_upscaler_width), kSceneWidth);
   max_height_ = RenderExtent(REXCVAR_GET(pgr4_native_upscaler_height), SceneHeight());
+  // Local addition (11/12/2026, branch xe): XeSS Super Resolution (xess.h), its render size from
+  // its own quality mode (CreateXess); FSR if it is unavailable.
+  if (xess::SrRequested()) {
+    xess_ = CreateXess();
+    if (!xess_)
+      REXLOG_WARN("PGR4 native upscaler: XeSS unavailable (see the XeSS lines); using {}",
+                  streamline::DlssRequested() && streamline::Active() ? "DLSS" : "FSR");
+  }
   // The quality mode (local change), DLSS's or FSR's: the render size from the output's.
-  const bool dlss = streamline::DlssRequested() && streamline::Active();
-  if (const DlssModeInfo* m = ModeSetting(dlss)) {
+  const bool dlss = !xess_ && streamline::DlssRequested() && streamline::Active();
+  if (const DlssModeInfo* m = xess_ ? nullptr : ModeSetting(dlss)) {
     max_width_ = RenderExtent(int32_t(std::lround(float(OutputWidth()) * m->ratio)), kSceneWidth);
     max_height_ =
         RenderExtent(int32_t(std::lround(float(OutputHeight()) * m->ratio)), SceneHeight());
   }
   if (const int32_t fps = REXCVAR_GET(pgr4_native_upscaler_target_fps); fps > 0) {
-    const uint32_t min_height =
-        RenderExtent(REXCVAR_GET(pgr4_native_upscaler_min_height), SceneHeight());
+    // XeSS: within its range for its quality mode (xessGetOptimalInputResolution's minimum).
+    const uint32_t min_height = std::max(
+        RenderExtent(REXCVAR_GET(pgr4_native_upscaler_min_height), SceneHeight()),
+        std::min(xess_min_height_, max_height_));
     const uint32_t min_level =
         (min_height * DynamicResolution::kSteps + max_height_ - 1) / max_height_;
     dynamic_.emplace(min_level, uint64_t(1'000'000'000 / fps));
+  }
+  if (xess_) {
+    REXLOG_INFO("PGR4 native upscaler: Intel XeSS {} from {}x{}{} to {}x{}",
+                XessQualityName(xess_quality_settings_t(xess_quality_)), max_width_, max_height_,
+                dynamic_ ? " or less" : "", OutputWidth(), OutputHeight());
+    return SetLevel(DynamicResolution::kSteps) && CreateTargets() && CreatePasses();
   }
   // DLSS through Streamline (local change): no FidelityFX context.
   if (dlss) {
@@ -637,6 +704,7 @@ void Upscaler::UpdateCamera() {
   const sl::float4x4 world_to_clip = transposed(view_projection_);
   sl::float4x4 world_to_view, view_to_world;
   sl::matrixMul(world_to_view, world_to_clip, clip_to_view);
+  from_sl(world_to_view, world_to_view_);  // local addition (branch xe): XeSS-FG's view matrix
   sl::matrixFullInvert(view_to_world, world_to_view);
   float* const axes[3] = {camera_right_, camera_up_, camera_fwd_};
   for (int r = 0; r < 3; ++r) {
@@ -975,8 +1043,13 @@ bool Upscaler::SetLevel(uint32_t level) {
   const float ratio = std::min(float(render_width_) / float(OutputWidth()),
                                float(render_height_) / float(OutputHeight()));
   mip_bias_quarters_ = uint32_t(std::lround(-4.0f * (std::log2(ratio) - 1.0f)));
-  if (dlss_) {
-    // NVIDIA's recommendation: 8 phases per output pixel per render pixel (DLSS guide).
+  // Local addition (branch xe): Intel's for XeSS, log2(render / output) (xess_sr_developer_guide,
+  // "Mip Bias": -1 at 2.0x).
+  if (xess_) mip_bias_quarters_ = uint32_t(std::max(0L, std::lround(-4.0f * std::log2(ratio))));
+  if (dlss_ || xess_) {
+    // NVIDIA's recommendation: 8 phases per output pixel per render pixel (DLSS guide). XeSS's
+    // the same: a sequence of 8 at native becomes 8 * (output / render)^2 (xess_sr_developer_guide,
+    // "Jitter Sequence").
     phase_count_ = std::max(8, int32_t(std::ceil(8.0f / (ratio * ratio))));
     return true;
   }
@@ -1095,8 +1168,8 @@ bool Upscaler::BeginFrame(uint64_t frame, uint64_t gpu_busy_ns) {
   const uint64_t now = NowNs();
   frame_ms_ = last_ns_ ? float(double(now - last_ns_) * 1e-6) : 0.0f;
   last_ns_ = now;
-  if (dlss_) {
-    // Halton (2, 3) in [-0.5, 0.5) render pixels, as FSR's.
+  if (dlss_ || xess_) {
+    // Halton (2, 3) in [-0.5, 0.5) render pixels, as FSR's (XeSS's range: [-0.5, 0.5]).
     const uint32_t i = uint32_t(frame % uint64_t(phase_count_)) + 1;
     jitter_[0] = Halton(i, 2) - 0.5f;
     jitter_[1] = Halton(i, 3) - 0.5f;
@@ -1113,7 +1186,7 @@ bool Upscaler::BeginFrame(uint64_t frame, uint64_t gpu_busy_ns) {
 }
 
 bool Upscaler::SetDebugView(bool on) {
-  if (on && dlss_) return false;  // FSR's view only
+  if (on && (dlss_ || xess_)) return false;  // FSR's view only
   if (on && !debug_context_ && !CreateContext(true)) return false;
   debug_view_ = on;
   return true;
@@ -1211,7 +1284,8 @@ RenderTarget* Upscaler::Upscale(ID3D12GraphicsCommandList* list, RenderTargets& 
   // The reactive mask (local change), from the copy before this frame's transparents.
   const bool reactive = reactive_pso_ && opaque_ && opaque_frame_ == frame_ &&
                         REXCVAR_GET(pgr4_native_reactive_mask) &&
-                        (!dlss_ || REXCVAR_GET(pgr4_native_reactive_dlss));
+                        (!dlss_ || REXCVAR_GET(pgr4_native_reactive_dlss)) &&
+                        (!xess_ || REXCVAR_GET(pgr4_native_reactive_xess));
   if (reactive) {
     if (opaque_state_ != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
       const D3D12_RESOURCE_BARRIER b = TransitionBarrier(opaque_.Get(), opaque_state_,
@@ -1232,6 +1306,8 @@ RenderTarget* Upscaler::Upscale(ID3D12GraphicsCommandList* list, RenderTargets& 
 
   if (dlss_) {
     if (!EvaluateDlss(list, depth)) return nullptr;
+  } else if (xess_) {
+    if (!EvaluateXess(list, depth)) return nullptr;  // local addition (branch xe)
   } else {
   ffxDispatchDescUpscale d = {};
   d.header.type = FFX_API_DISPATCH_DESC_TYPE_UPSCALE;
@@ -1319,7 +1395,9 @@ RenderTarget* Upscaler::Upscale(ID3D12GraphicsCommandList* list, RenderTargets& 
 
 void Upscaler::Sharpen(ID3D12GraphicsCommandList* list) {
   const float strength =
-      float(dlss_ ? REXCVAR_GET(pgr4_native_sharpen_dlss) : REXCVAR_GET(pgr4_native_sharpen_fsr));
+      float(dlss_   ? REXCVAR_GET(pgr4_native_sharpen_dlss)
+            : xess_ ? REXCVAR_GET(pgr4_native_sharpen_xess)
+                    : REXCVAR_GET(pgr4_native_sharpen_fsr));
   if (!sharpen_pso_ || strength <= 0.0f) return;
   const D3D12_RESOURCE_DESC od = output_.resource->GetDesc();
   if (sharpen_src_) {
@@ -1365,7 +1443,8 @@ bool Upscaler::wants_opaque() const {
   // DLSS on its own switch: it took the mask as its bias towards the current color and ghosted
   // more with it (tested in race, 30/10/2026), but rain left trails on the mirrors without it.
   return reactive_pso_ && REXCVAR_GET(pgr4_native_reactive_mask) &&
-         (!dlss_ || REXCVAR_GET(pgr4_native_reactive_dlss));
+         (!dlss_ || REXCVAR_GET(pgr4_native_reactive_dlss)) &&
+         (!xess_ || REXCVAR_GET(pgr4_native_reactive_xess));  // branch xe
 }
 
 void Upscaler::SnapshotOpaque(ID3D12GraphicsCommandList* list, RenderTarget* color) {
@@ -1416,6 +1495,41 @@ void Upscaler::SnapshotOpaque(ID3D12GraphicsCommandList* list, RenderTarget* col
     list->ResourceBarrier(1, &b);
   }
   opaque_frame_ = frame_;
+}
+
+// The scene's depth as R32_FLOAT (local change; moved out of EvaluateDlss on 11/12/2026, branch xe,
+// unchanged, for XeSS's too).
+ID3D12Resource* Upscaler::FloatDepth(ID3D12GraphicsCommandList* list, RenderTarget* depth) {
+  ID3D12Resource* depth_resource = depth->resource.Get();
+  if (depth_copy_pso_ && fill_signature_) {
+    if (!dlss_depth_) {
+      D3D12_RESOURCE_DESC d = motion_->GetDesc();
+      d.Format = DXGI_FORMAT_R32_FLOAT;
+      d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+      D3D12_HEAP_PROPERTIES hp = {};
+      hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+      dlss_depth_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+      if (Failed(device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, dlss_depth_state_,
+                                                  nullptr, IID_PPV_ARGS(&dlss_depth_)),
+                 "DLSS depth"))
+        depth_copy_pso_.Reset();
+    }
+    if (dlss_depth_) {
+      if (dlss_depth_state_ != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+        const D3D12_RESOURCE_BARRIER b = TransitionBarrier(dlss_depth_.Get(), dlss_depth_state_,
+                                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        list->ResourceBarrier(1, &b);
+      }
+      FillMotion(list, depth, dlss_depth_.Get(), depth_copy_pso_.Get(), 4,
+                 DXGI_FORMAT_R32_FLOAT);
+      const D3D12_RESOURCE_BARRIER b = TransitionBarrier(
+          dlss_depth_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kInputState);
+      list->ResourceBarrier(1, &b);
+      dlss_depth_state_ = kInputState;
+      depth_resource = dlss_depth_.Get();
+    }
+  }
+  return depth_resource;
 }
 
 // Local change (pgr4 project): DLSS Super Resolution through Streamline (streamline.h).
@@ -1512,35 +1626,7 @@ bool Upscaler::EvaluateDlss(ID3D12GraphicsCommandList* list, RenderTarget* depth
   sl::Resource color_res(sl::ResourceType::eTex2d, input_.Get(), uint32_t(kInputState));
   // The depth as R32_FLOAT (depth_copy_pso_): Streamline's copy and DLSS-G read the typeless
   // depth-stencil format of the scene's target as something else.
-  ID3D12Resource* depth_resource = depth->resource.Get();
-  if (depth_copy_pso_ && fill_signature_) {
-    if (!dlss_depth_) {
-      D3D12_RESOURCE_DESC d = motion_->GetDesc();
-      d.Format = DXGI_FORMAT_R32_FLOAT;
-      d.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-      D3D12_HEAP_PROPERTIES hp = {};
-      hp.Type = D3D12_HEAP_TYPE_DEFAULT;
-      dlss_depth_state_ = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
-      if (Failed(device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, dlss_depth_state_,
-                                                  nullptr, IID_PPV_ARGS(&dlss_depth_)),
-                 "DLSS depth"))
-        depth_copy_pso_.Reset();
-    }
-    if (dlss_depth_) {
-      if (dlss_depth_state_ != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
-        const D3D12_RESOURCE_BARRIER b = TransitionBarrier(dlss_depth_.Get(), dlss_depth_state_,
-                                                           D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-        list->ResourceBarrier(1, &b);
-      }
-      FillMotion(list, depth, dlss_depth_.Get(), depth_copy_pso_.Get(), 4,
-                 DXGI_FORMAT_R32_FLOAT);
-      const D3D12_RESOURCE_BARRIER b = TransitionBarrier(
-          dlss_depth_.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, kInputState);
-      list->ResourceBarrier(1, &b);
-      dlss_depth_state_ = kInputState;
-      depth_resource = dlss_depth_.Get();
-    }
-  }
+  ID3D12Resource* depth_resource = FloatDepth(list, depth);
   sl::Resource depth_res(sl::ResourceType::eTex2d, depth_resource, uint32_t(kInputState));
   sl::Resource motion_res(sl::ResourceType::eTex2d, motion_.Get(), uint32_t(kInputState));
   sl::Resource output_res(sl::ResourceType::eTex2d, output_.resource.Get(),
@@ -1605,6 +1691,162 @@ bool Upscaler::EvaluateDlss(ID3D12GraphicsCommandList* list, RenderTarget* depth
   // resolves that follow set their own, and the draws bind theirs again after a resolve.
   // DLSS-G generates from this frame's depth and motion (copied: eOnlyValidNow).
   streamline::MarkScene();
+  return true;
+}
+
+// Local addition (11/12/2026, branch xe): XeSS Super Resolution's context (xess_sr_developer_guide:
+// "Initialization", "Fixed Input Resolution", "Dynamic Input Resolution"). Sets the largest render
+// size from XeSS's quality mode; false (logged) on failure, nothing kept.
+bool Upscaler::CreateXess() {
+  const xess::SrApi* a = xess::LoadSr();
+  if (!a) return false;
+  xess_context_handle_t ctx = nullptr;
+  if (const xess_result_t r = a->create_context(device_, &ctx); r != XESS_RESULT_SUCCESS) {
+    REXLOG_ERROR("PGR4 native XeSS-SR: xessD3D12CreateContext failed ({}, {})", int(r),
+                 xess::SrResultName(r));
+    return false;
+  }
+  xess::SetSrLogging(ctx);
+  // The guide's "Driver Verification": an advisory only, XeSS still runs.
+  if (a->is_optimal_driver(ctx) == XESS_RESULT_WARNING_OLD_DRIVER)
+    REXLOG_WARN("PGR4 native XeSS-SR: the GPU driver is older than XeSS's best; a newer one is "
+                "recommended");
+  const xess_2d_t output = {OutputWidth(), OutputHeight()};
+  // The quality mode: the menu's (its render size the optimal one for it), or auto: the render
+  // size from --pgr4_native_upscaler_width/height (Initialize's) and the mode whose dynamic range
+  // (the guide's "Dynamic Input Resolution" table: 1.0x up to 1.5, 1.7, 2.0, 2.3, 3.0) is the
+  // first to take its ratio.
+  const std::string mode = Lower(REXCVAR_GET(pgr4_native_xess_mode));
+  const XessModeInfo* named = nullptr;
+  for (const XessModeInfo& m : kXessModes)
+    if (mode == m.name) named = &m;
+  if (!named && mode != "auto" && !mode.empty())
+    PGR4_WARN_ONCE("PGR4 native XeSS: unknown mode '{}'; auto", mode);
+  xess_quality_settings_t quality;
+  if (named) {
+    quality = named->quality;
+  } else {
+    const float ratio = std::max(float(output.x) / float(max_width_),
+                                 float(output.y) / float(max_height_));
+    quality = ratio <= 1.0f   ? XESS_QUALITY_SETTING_AA
+              : ratio <= 1.5f ? XESS_QUALITY_SETTING_ULTRA_QUALITY
+              : ratio <= 1.7f ? XESS_QUALITY_SETTING_QUALITY
+              : ratio <= 2.0f ? XESS_QUALITY_SETTING_BALANCED
+              : ratio <= 2.3f ? XESS_QUALITY_SETTING_PERFORMANCE
+                              : XESS_QUALITY_SETTING_ULTRA_PERFORMANCE;
+  }
+  xess_2d_t optimal = {}, least = {}, most = {};
+  if (const xess_result_t r = a->optimal_input(ctx, &output, quality, &optimal, &least, &most);
+      r != XESS_RESULT_SUCCESS) {
+    REXLOG_ERROR("PGR4 native XeSS-SR: xessGetOptimalInputResolution failed ({}, {})", int(r),
+                 xess::SrResultName(r));
+    a->destroy_context(ctx);
+    return false;
+  }
+  if (named) {
+    max_width_ = RenderExtent(int32_t(optimal.x), kSceneWidth);
+    max_height_ = RenderExtent(int32_t(optimal.y), SceneHeight());
+  }
+  if (max_width_ < least.x || max_height_ < least.y || max_width_ > most.x || max_height_ > most.y)
+    REXLOG_WARN("PGR4 native XeSS-SR: render size {}x{} outside XeSS's {}x{} to {}x{} for {}",
+                max_width_, max_height_, least.x, least.y, most.x, most.y,
+                XessQualityName(quality));
+  xess_min_height_ = least.y;
+  // The scene is linear light (HDR: the game's exposure and tone map come after), its depth
+  // reversed; its motion vectors low-res, un-jittered, current to previous in UV units
+  // (xessSetVelocityScale by the render size, EvaluateXess). Exposure 1 (exposureScale, as DLSS's),
+  // or XeSS's own with --pgr4_native_xess_autoexposure.
+  uint32_t flags = XESS_INIT_FLAG_INVERTED_DEPTH;
+  if (REXCVAR_GET(pgr4_native_xess_autoexposure)) flags |= XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE;
+  if (REXCVAR_GET(pgr4_native_reactive_mask) && REXCVAR_GET(pgr4_native_reactive_xess))
+    flags |= XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK;
+  // The pipelines built while the rest is made; Init waits for them (the guide).
+  a->build_pipelines(ctx, nullptr, false, flags);
+  xess_d3d12_init_params_t init = {};
+  init.outputResolution = output;
+  init.qualitySetting = quality;
+  init.initFlags = flags;
+  if (const xess_result_t r = a->init(ctx, &init); r != XESS_RESULT_SUCCESS) {
+    REXLOG_ERROR("PGR4 native XeSS-SR: xessD3D12Init failed ({}, {})", int(r),
+                 xess::SrResultName(r));
+    a->destroy_context(ctx);
+    return false;
+  }
+  xess_context_ = ctx;
+  xess_quality_ = int(quality);
+  xess_flags_ = flags;
+  xess_velocity_[0] = xess_velocity_[1] = 0;
+  REXLOG_INFO("PGR4 native XeSS-SR: {} for {}x{}: optimal {}x{}, range {}x{} to {}x{}; auto "
+              "exposure {}, responsive mask {}",
+              XessQualityName(quality), output.x, output.y, optimal.x, optimal.y, least.x, least.y,
+              most.x, most.y, (flags & XESS_INIT_FLAG_ENABLE_AUTOEXPOSURE) ? "on" : "off",
+              (flags & XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK) ? "on" : "off");
+  return true;
+}
+
+// Local addition (11/12/2026, branch xe): XeSS Super Resolution's execution
+// (xess_sr_developer_guide, "Inputs and Outputs"), then XeSS-FG's scene tags (xess.h).
+bool Upscaler::EvaluateXess(ID3D12GraphicsCommandList* list, RenderTarget* depth) {
+  const xess::SrApi* a = xess::LoadSr();
+  const auto ctx = static_cast<xess_context_handle_t>(xess_context_);
+  if (!a || !ctx) return false;
+  // Any depth format is taken; the R32_FLOAT copy as DLSS's (FloatDepth), also XeSS-FG's.
+  ID3D12Resource* const depth_resource = FloatDepth(list, depth);
+  // UV units to pixels (the guide's "Velocity Scale"), as FSR's motionVectorScale.
+  if (xess_velocity_[0] != render_width_ || xess_velocity_[1] != render_height_) {
+    a->set_velocity_scale(ctx, float(render_width_), float(render_height_));
+    xess_velocity_[0] = render_width_;
+    xess_velocity_[1] = render_height_;
+  }
+  xess_d3d12_execute_params_t e = {};
+  e.pColorTexture = input_.Get();
+  e.pVelocityTexture = motion_.Get();
+  e.pDepthTexture = depth_resource;
+  if (xess_flags_ & XESS_INIT_FLAG_RESPONSIVE_PIXEL_MASK) {
+    // The flag needs a mask each frame: a frame without one gives zeros (no change to XeSS's own
+    // choice: the guide's "Responsive Pixel Mask").
+    if (!reactive_ && !xess_zero_mask_) {
+      D3D12_HEAP_PROPERTIES hp = {};
+      hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+      D3D12_RESOURCE_DESC d = motion_->GetDesc();
+      d.Format = DXGI_FORMAT_R8_UNORM;
+      d.Flags = D3D12_RESOURCE_FLAG_NONE;
+      // A committed resource's memory starts zeroed (no D3D12_HEAP_FLAG_CREATE_NOT_ZEROED).
+      if (Failed(device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, kInputState,
+                                                  nullptr, IID_PPV_ARGS(&xess_zero_mask_)),
+                 "XeSS zero mask"))
+        return false;
+    }
+    e.pResponsivePixelMaskTexture = reactive_ ? opaque_.Get() : xess_zero_mask_.Get();
+  }
+  e.pOutputTexture = output_.resource.Get();
+  const float sign = REXCVAR_GET(pgr4_native_xess_jitter_sign) < 0 ? -1.0f : 1.0f;
+  e.jitterOffsetX = sign * jitter_[0];
+  e.jitterOffsetY = sign * jitter_[1];
+  e.exposureScale = 1.0f;
+  e.resetHistory = reset_ ? 1u : 0u;
+  e.inputWidth = render_width_;
+  e.inputHeight = render_height_;
+  if (const xess_result_t r = a->execute(ctx, list, &e); r != XESS_RESULT_SUCCESS) {
+    PGR4_LOG_FIRST(8, WARN, "PGR4 native XeSS-SR: xessD3D12Execute failed ({}, {})", int(r),
+                   xess::SrResultName(r));
+    if (int(r) < 0) return false;
+  }
+  // XeSS-FG (xess.h): this frame's motion, depth and camera, valid until its present: both stay
+  // NON_PIXEL_SHADER_RESOURCE until the next frame's (motion_ until MotionTarget, the depth copy
+  // until FloatDepth). The depth only as that copy: the scene's own target is drawn on after.
+  if (xess::Active() && depth_resource != dlss_depth_.Get())
+    PGR4_WARN_ONCE("PGR4 native XeSS-FG: no R32 copy of the depth; no frame generated");
+  if (xess::Active() && depth_resource == dlss_depth_.Get()) {
+    xess::SceneConstants c;
+    c.view = world_to_view_;
+    c.projection = view_to_clip_;
+    c.jitter[0] = e.jitterOffsetX;
+    c.jitter[1] = e.jitterOffsetY;
+    c.reset = reset_;
+    c.frame_ms = frame_ms_;
+    xess::TagScene(motion_.Get(), depth_resource, render_width_, render_height_, c);
+  }
   return true;
 }
 

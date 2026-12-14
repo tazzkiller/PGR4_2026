@@ -85,6 +85,9 @@ class GpuTimer {
   // GPU time of the frame collected last, in ms: after D3D12Device::EndFrame, the frame before
   // the one just submitted (its slot's fence was waited for when the next list opened).
   double last_frame_ms() const { return double(last_frame_ticks_) * 1000.0 / double(frequency_); }
+  // Local addition (12/12/2026): the GPU's idle time before that frame (from the frame before's
+  // end to its start), in ms; 0 for the first.
+  double last_idle_ms() const { return double(last_idle_ticks_) * 1000.0 / double(frequency_); }
 
  private:
   struct Span {
@@ -129,6 +132,7 @@ class GpuTimer {
   // The window Log reports.
   std::unordered_map<uint64_t, Group> groups_;
   uint64_t frames_collected_ = 0, frame_ticks_ = 0, frame_ticks_max_ = 0, idle_ticks_ = 0;
+  uint64_t last_idle_ticks_ = 0;  // local addition (12/12/2026): last_idle_ms
   uint64_t spans_collected_ = 0;
   uint64_t last_end_ = 0;  // end timestamp of the last collected frame
   uint64_t last_frame_ticks_ = 0;

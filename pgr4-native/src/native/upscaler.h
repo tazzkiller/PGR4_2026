@@ -110,6 +110,9 @@ class Upscaler {
   // Local change (pgr4 project): the overlay's (overlay.h).
   uint32_t render_width() const { return render_width_; }
   bool dlss() const { return dlss_; }
+  // Local addition (11/12/2026, branch xe): Intel XeSS Super Resolution in place of FSR and DLSS
+  // (--pgr4_native_xess, xess.h).
+  bool xess() const { return xess_; }
   // The upscaled scene's size: the guest's times the draw resolution scale (local change, pgr4
   // project: the output is at the scale every other target renders at).
   static uint32_t OutputWidth() { return kSceneWidth * DrawResolutionScale(); }
@@ -177,6 +180,14 @@ class Upscaler {
   // of FSR, with --pgr4_native_dlss: records the evaluation of the frame's upscaling into `list`
   // from input_ (clamped color), `depth` and motion_ into output_; false (logged once) on failure.
   bool EvaluateDlss(ID3D12GraphicsCommandList* list, RenderTarget* depth);
+  // Local addition (branch xe): XeSS Super Resolution's context, with the largest render size from
+  // its quality mode (--pgr4_native_xess_mode); and the frame's execution from the same inputs as
+  // DLSS's, then XeSS-FG's tags of the scene (xess.h). False (logged) on failure.
+  bool CreateXess();
+  bool EvaluateXess(ID3D12GraphicsCommandList* list, RenderTarget* depth);
+  // The scene's depth as R32_FLOAT (dlss_depth_, recorded into `list`), or the scene's own
+  // without the copy's pass.
+  ID3D12Resource* FloatDepth(ID3D12GraphicsCommandList* list, RenderTarget* depth);
   // Local change: the frame's camera from SetViewProjection (row vectors, as Streamline's): the
   // view-to-clip transform and its inverse, the clip-to-previous-clip transform (identity without
   // this frame's or the last one's transform), and the camera's position and axes.
@@ -242,6 +253,16 @@ class Upscaler {
   // and output sizes; 0 none yet.
   bool dlss_ = false;
   uint64_t dlss_options_ = 0;
+  // XeSS in place of FSR (local addition, branch xe): its context (xess_context_handle_t), quality
+  // mode (xess_quality_settings_t), init flags, the velocity scale last set, the least render
+  // height of its range, and a zero responsive mask for the frames without the reactive mask.
+  bool xess_ = false;
+  void* xess_context_ = nullptr;
+  int xess_quality_ = 0;
+  uint32_t xess_flags_ = 0;
+  uint32_t xess_velocity_[2] = {};
+  uint32_t xess_min_height_ = 0;
+  ComPtr<ID3D12Resource> xess_zero_mask_;
   // SetViewProjection's rows (column vectors: clip = rows . world), and the last ones DLSS used.
   float view_projection_[16] = {};
   uint64_t view_projection_frame_ = UINT64_MAX;
@@ -249,6 +270,7 @@ class Upscaler {
   bool has_previous_view_projection_ = false;
   // UpdateCamera's results (row-major, row vectors).
   float view_to_clip_[16] = {}, clip_to_view_[16] = {};
+  float world_to_view_[16] = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1};  // branch xe
   float clip_to_prev_clip_[16] = {}, prev_clip_to_clip_[16] = {};
   float camera_pos_[3] = {}, camera_right_[3] = {1, 0, 0}, camera_up_[3] = {0, 1, 0},
         camera_fwd_[3] = {0, 0, 1};

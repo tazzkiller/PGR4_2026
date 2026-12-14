@@ -40,14 +40,16 @@ FramePacer::~FramePacer() {
 void FramePacer::Attach(HANDLE waitable, ID3D12Fence* fence) {
   // The waitable starts with counts no present stands for (the swapchain's maximum frame
   // latency); no Present has run yet, so taking them all leaves one count per shown present.
-  while (WaitForSingleObjectEx(waitable, 0, FALSE) == WAIT_OBJECT_0) {}
+  if (waitable) while (WaitForSingleObjectEx(waitable, 0, FALSE) == WAIT_OBJECT_0) {}
   waitable_.reset(waitable);
   fence_ = fence;
+  attached_ = true;
   thread_ = std::thread([this] { Run(); });
 }
 
 void FramePacer::Detach() {
-  if (!waitable_) return;
+  if (!attached_) return;
+  attached_ = false;
   SetEvent(thread_stop_.get());
   thread_.join();
   {
@@ -85,14 +87,19 @@ void FramePacer::RetireUnshown() {
 void FramePacer::Run() {
   SetThreadDescription(GetCurrentThread(), L"PGR4 native pacer");
   // The fence first: when both are set, a frame is seen finished before it is seen shown.
-  const HANDLE handles[] = {fence_event_.get(), waitable_.get(), thread_stop_.get()};
+  // (branch xe: without a waitable, the fence and the stop only; frames shown on the fence.)
+  HANDLE handles[3];
+  DWORD count = 0;
+  handles[count++] = fence_event_.get();
+  if (waitable_) handles[count++] = waitable_.get();
+  handles[count++] = thread_stop_.get();
   for (;;) {
-    const DWORD r = WaitForMultipleObjectsEx(3, handles, FALSE, INFINITE, FALSE);
-    if (r != WAIT_OBJECT_0 && r != WAIT_OBJECT_0 + 1) break;
+    const DWORD r = WaitForMultipleObjectsEx(count, handles, FALSE, INFINITE, FALSE);
+    if (r >= WAIT_OBJECT_0 + count - 1) break;  // the stop, or a failed wait
     const uint64_t now = NowNs();
     std::unique_lock<std::mutex> lock(mutex_);
     OnFenceLocked(now);
-    if (shown_on_fence_) {
+    if (shown_on_fence_ || !waitable_) {
       // Local change (set_shown_on_fence): the finished frames are the shown ones.
       bool any = false;
       while (shown_ < ready_) {
@@ -254,7 +261,7 @@ uint64_t FramePacer::WaitToBegin() {
   // and D after that.
   const uint64_t queued = ++queued_;
   const uint64_t frame = queued + 1;
-  if (latency_ == 0) return 0;
+  if (latency_ == 0 || !gate_) return 0;  // (branch xe: set_gate)
   const uint64_t t0 = NowNs();
   std::unique_lock<std::mutex> lock(mutex_);
   lag_ns_[frame % kRing] = kNoLag;

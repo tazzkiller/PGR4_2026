@@ -29,6 +29,7 @@
 #include "textures.h"
 #include "upscaler.h"
 #include "streamline.h"
+#include "xess.h"  // local addition (11/12/2026, branch xe)
 
 #include <rex/graphics/registers.h>
 #include <rex/kernel/xam/module.h>
@@ -293,11 +294,35 @@ REXCVAR_DECLARE(int32_t, pgr4_d3d_stats_frames);
 REXCVAR_DECLARE(bool, pgr4_native_luma_probe);
 REXCVAR_DECLARE(bool, pgr4_native_dlss);
 REXCVAR_DECLARE(bool, pgr4_native_dlss_fg);
+REXCVAR_DECLARE(bool, pgr4_native_xess);  // xess.cpp
+// Local addition (12/12/2026, branch xe): AttachPacedSwapchain.
+// (13/12/2026, Tazz: off by default. None of these four fixed the 41 frames a second after
+// DLSS-G -> XeSS-FG, the relaunch does (pgr4_native_xess_fg_relaunch_after_dlss_g); unloaded at
+// once after DLSS-G generated frames, the game stayed at 79 frames a second, the GPU idle.)
+REXCVAR_DEFINE_BOOL(pgr4_native_xess_fg_no_frame_gate, false, "PGR4 native",
+                    "XeSS-FG: no gate of ours before each frame (an earlier frame shown first), as "
+                    "Intel's sample (xellSleep alone); off: the gate kept. Read at each swapchain");
+// Local addition (12/12/2026, branch xe), development (the capture dir set): the upscaler chosen as
+// the game's Graphics page does (0 none, 1 DLSS, 2 FSR, 3 XeSS; -1 nothing asked), through set.txt,
+// to reproduce a change of upscaler without the menu (XeSS-FG's half rate after DLSS). Applied at
+// the frame's start where the page's settings are (QueueSettings), by the same steps as its
+// upscaler block (src/pgr4_menu.cpp, QueueSettings' closure); pgr4.toml not saved. Set back to -1.
+REXCVAR_DEFINE_INT32(pgr4_native_dev_upscaler, -1, "PGR4 native",
+                     "Development: choose the upscaler as the Graphics page does (0 none, 1 DLSS, "
+                     "2 FSR, 3 XeSS), once; -1 nothing asked. Read at each frame");
 // Local change (pgr4 project), debug: DLSS-G without its HUD-less image (hudless.h), to test what
 // it changes (the cars' reflection cube's flicker with DLSS-G at a race's loading).
 REXCVAR_DEFINE_BOOL(pgr4_native_dlss_fg_hudless, true, "PGR4 native",
                     "Debug: give DLSS-G the HUD-less image (hudless.h)");
 REXCVAR_DECLARE(bool, pgr4_native_frame_generation);
+REXCVAR_DECLARE(std::string, pgr4_native_xess_mode);  // upscaler.cpp (branch xe)
+REXCVAR_DECLARE(bool, pgr4_native_xess_fg);           // xess.cpp
+REXCVAR_DECLARE(bool, pgr4_native_xess_fg_hudless);
+REXCVAR_DECLARE(bool, pgr4_native_xess_autoexposure);  // upscaler.cpp (branch xe)
+REXCVAR_DEFINE_BOOL(pgr4_native_xess_render_thread, true, "PGR4 native",
+                    "XeSS-SR made at the first frame on the render thread that runs it (its "
+                    "guide's thread rule); off: made at the renderer's start as FSR and DLSS. Read "
+                    "at the renderer's start");
 // Local change (18/11/2026): LimitFrameRate by the upscaler running (else by the settings, as before).
 REXCVAR_DEFINE_BOOL(pgr4_native_pace_by_upscaler, true, "PGR4 native",
                     "Frame generation's pacing by the upscaler running (DLSS or FSR), not by "
@@ -967,12 +992,27 @@ bool NativeRenderer::CreatePipeline() {
   mark[4] = NowNs();
   if (FrameGeneration::Requested() && !paced_)
     REXLOG_ERROR("PGR4 native: frame generation needs the frame pacer (--pgr4_native_primary)");
-  ApplyFsrFrameGeneration();
   // Local change: DLSS-G's HUD-less image, also beside FidelityFX's frame generation (the game's
   // Graphics page switches between them with the upscaler, pgr4_menu.cpp).
-  if (streamline::FrameGenerationRequested() && REXCVAR_GET(pgr4_native_dlss_fg_hudless))
+  // Local change (branch xe): for XeSS-FG too (its UI composed from it: xess.h).
+  if ((streamline::FrameGenerationRequested() && REXCVAR_GET(pgr4_native_dlss_fg_hudless)) ||
+      (xess::FgRequested() && REXCVAR_GET(pgr4_native_xess_fg_hudless)))
     hudless_capture_ = std::make_unique<HudlessCapture>(*device_, *resolver_);
-  SwitchUpscaler(Upscaler::Requested());
+  // Local change (11/12/2026, branch xe, pgr4_native_xess_render_thread): XeSS-SR made on the
+  // thread that runs it (xess_sr_developer_guide, "Thread safety": "all calls to the XeSS-SR API
+  // must be done from the same thread where XeSS-SR was initialized"): with XeSS asked, the
+  // upscaler made at the first frame's BeginFrameModules (the render thread, as the menu's switch
+  // and its recreations), not here (the thread starting the renderer: run.log 11/12/2026, XeSS-SR
+  // made on t17568, run on t30356).
+  if (Upscaler::Requested() && xess::SrRequested() && REXCVAR_GET(pgr4_native_xess_render_thread)) {
+    SwitchUpscaler(false);
+    RequestUpscaler(true);
+  } else {
+    SwitchUpscaler(Upscaler::Requested());
+  }
+  // (11/12/2026, branch xe: after the upscaler's request, which XessFgWanted reads: FidelityFX's frame
+  // generation not made at the start beside XeSS-FG's proxy.)
+  ApplyFsrFrameGeneration();
   mark[5] = NowNs();
   textures_ = std::make_unique<TextureCache>(device_->device(), rex::system::kernel_memory());
   textures_->SetResolvedLookup([this](uint32_t a) { return resolver_->Find(a); });
@@ -1098,11 +1138,46 @@ void NativeRenderer::SceneDepthHook(void* ctx, ID3D12GraphicsCommandList* list,
   r.draw_->InvalidateListState();
 }
 
+// (11/12/2026, branch xe: offered whichever frame generation runs now; made when chosen, XeSS-FG's
+// proxy left first: FollowXessFgSwapchain. Before, never in a session started with XeSS-FG.)
+bool NativeRenderer::CanFsrFrameGeneration() const { return paced_; }
+
+// The upscaler chosen: on, or switched on at the next frame's start (CreatePipeline's request with
+// XeSS, the menu's), or off for the split screen only (SplitScreenUpscaler: no swapchain change).
+// Local addition (12/12/2026, branch xe, Tazz: as Intel's Unreal plugin): XeSS-FG chosen after
+// DLSS-G generated frames in this session applies at the next launch. Intel's plugin (XeSS 3,
+// GameTechDev/XeSSUnrealPlugin): "For XeSS-FG, only one plugin can take effect due to swap chain
+// override being required", "Real-time switching between frame generation techniques is not
+// supported", "restart the game to make another plugin work" (its "If Relaunch is Required by
+// XeSS-FG"). Measured here (12/12): XeSS-FG's proxy made after DLSS-G held 41 drawn frames a second
+// at 165 Hz (82 shown) with the GPU clocked down, whatever DLSS-G's guide and sample switch-off was
+// followed. The menu asks for the restart (pgr4_menu.cpp PN_AskXefg); read at each frame.
+REXCVAR_DEFINE_BOOL(pgr4_native_xess_fg_relaunch_after_dlss_g, true, "PGR4 native",
+                    "XeSS-FG chosen after DLSS-G generated frames in this session: applied at the "
+                    "next launch (Intel's plugin: no real-time switching); off: at once");
+
+bool NativeRenderer::XessFgNeedsRelaunch() {
+  return REXCVAR_GET(pgr4_native_xess_fg_relaunch_after_dlss_g) &&
+         streamline::FrameGenerationRanThisSession() && !xess::Active();
+}
+
+bool NativeRenderer::XessFgWanted() const { return XessFgChosen() && !XessFgNeedsRelaunch(); }
+
+bool NativeRenderer::XessFgChosen() const {
+  const bool chosen =
+      upscaler_on_ != upscaler_switch_requested_.load(std::memory_order_relaxed) ||
+      upscaler_split_off_;
+  return chosen && xess::SrRequested() && xess::SrAvailable() &&
+         REXCVAR_GET(pgr4_native_xess_fg) && xess::FgAvailable();
+}
+
 // Local change (pgr4 project): FidelityFX's frame generation made or dropped to follow
 // --pgr4_native_frame_generation (the game's Graphics page: RequestFsrFrameGeneration), with
 // the frame pacer only. Between frames.
 void NativeRenderer::ApplyFsrFrameGeneration() {
-  const bool want = FrameGeneration::Requested() && paced_;
+  // Local change (branch xe): never with XeSS-FG's proxy swapchain (xess.h: no other frame
+  // generation with it). (11/12/2026: XeSS-FG chosen now, not asked at the start.)
+  const bool want = FrameGeneration::Requested() && paced_ && !XessFgWanted();
   if (want && !frame_generation_) {
     frame_generation_ = std::make_unique<FrameGeneration>(*device_, *resolver_);
     if (!frame_generation_->Initialize()) {
@@ -1197,14 +1272,28 @@ uint64_t NativeRenderer::frame_fence() const { return device_->frame_fence(); }
 // Local change (22/11/2026): the settings an upscaler is made with (Upscaler::Initialize): its own
 // quality mode, the render size settings, the output's size; a kept one is taken back only with
 // the same.
-std::string UpscalerSettingsKey(bool dlss) {
-  return fmt::format("{}|{}|{}x{}|{}|{}|{}x{}", dlss ? 1 : 0,
-                     dlss ? REXCVAR_GET(pgr4_native_dlss_mode) : REXCVAR_GET(pgr4_native_fsr_mode),
+// Local change (11/12/2026, branch xe): by the upscaler's kind (UpscalerKind), XeSS's the third.
+std::string UpscalerSettingsKey(int kind) {
+  // (branch xe: XeSS's exposure choice too, an init flag.)
+  return fmt::format("{}|{}|{}x{}|{}|{}|{}x{}", kind,
+                     kind == 2   ? REXCVAR_GET(pgr4_native_xess_mode) +
+                                     (REXCVAR_GET(pgr4_native_xess_autoexposure) ? "|auto" : "|1")
+                     : kind == 1 ? REXCVAR_GET(pgr4_native_dlss_mode)
+                                 : REXCVAR_GET(pgr4_native_fsr_mode),
                      REXCVAR_GET(pgr4_native_upscaler_width), REXCVAR_GET(pgr4_native_upscaler_height),
                      REXCVAR_GET(pgr4_native_upscaler_target_fps),
                      REXCVAR_GET(pgr4_native_upscaler_min_height), Upscaler::OutputWidth(),
                      Upscaler::OutputHeight());
 }
+
+// Local addition (11/12/2026, branch xe): an upscaler's kind, 0 FSR, 1 DLSS, 2 XeSS; and the kind
+// wanted (Upscaler::Initialize's choice: XeSS when asked, else DLSS when asked and Streamline is
+// up, else FSR).
+int UpscalerKind(const Upscaler& u) { return u.xess() ? 2 : u.dlss() ? 1 : 0; }
+int WantedUpscalerKind() {
+  return xess::SrRequested() ? 2 : streamline::DlssRequested() && streamline::Active() ? 1 : 0;
+}
+const char* UpscalerKindName(int kind) { return kind == 2 ? "XeSS" : kind == 1 ? "DLSS" : "FSR"; }
 
 void NativeRenderer::SwitchUpscaler(bool on) {
   if (on && !upscaler_) {
@@ -1215,7 +1304,7 @@ void NativeRenderer::SwitchUpscaler(bool on) {
     if (const uint64_t video_after = textures_ ? textures_->video_usage_now() : 0;
         made && video_before && video_after)
       REXLOG_INFO("PGR4 native upscaler: {} made, video memory {:+.0f} MB",
-                  upscaler_->dlss() ? "DLSS" : "FSR",
+                  UpscalerKindName(UpscalerKind(*upscaler_)),
                   (double(video_after) - double(video_before)) / (1024.0 * 1024.0));
     if (!made) {
       REXLOG_ERROR("PGR4 native: upscaler unavailable; the scene keeps its MSAA");
@@ -1257,15 +1346,44 @@ void NativeRenderer::SwitchUpscaler(bool on) {
   }
   resolver_->set_upscaler(upscaler());
   if (on)
-    REXLOG_INFO("PGR4 native: the scene upscaled by FidelityFX");
+    // Local change (branch xe): the upscaler made, not always FidelityFX (run.log 11/12/2026: "by
+    // FidelityFX" with XeSS).
+    REXLOG_INFO("PGR4 native: the scene upscaled by {}", UpscalerKindName(UpscalerKind(*upscaler_)));
   else
     REXLOG_INFO("PGR4 native: the scene with {}x MSAA", scene_msaa_);
 }
 
 void NativeRenderer::BeginFrameModules() {
   draw_->FlushEncode();  // local change (24/11/2026, branch cpu_thread): settings, rebuilds
+  // Local addition (11/12/2026, branch xe): XeSS-FG chosen or left in the menu (the settings applied
+  // at the frame before's start): the swapchain made again for it here, at the frame's start, before
+  // any of its draws (FidelityFX's frame generation dropped or made, as ApplyFsrFrameGeneration
+  // below) and before the frame's Reflex or XeLL sleep. A failure leaves no swapchain, made again at
+  // the Swap (OwnGameWindow), which fails the native path if that fails too.
+  if (primary_) FollowXessFgSwapchain();
+  // Local addition (12/12/2026, branch xe): DLSS-G chosen or left (the frame before's settings): the
+  // swapchain made again with DLSS-G loaded or unloaded, its guide's section 18.
+  if (primary_) FollowDlssgSwapchain();
+  // Local change (11/12/2026, branch xe): DLSS-G's HUD-less capture also when DLSS-G is chosen in a
+  // session started without DLSS. CreatePipeline makes it only with DLSS asked at the start, and the
+  // menu's switch to DLSS rebuilds nothing: DLSS-G got no HUD-less image until a restart (as in
+  // 1.81). Made at the frame's start, before its draws, as FollowXessFgSwapchain's for XeSS-FG; not
+  // before DLSS-G is chosen (its copy runs at each frame once made).
+  if (!hudless_capture_ && REXCVAR_GET(pgr4_native_dlss_fg_hudless) &&
+      streamline::FrameGenerationActive() && streamline::DlssRequested() &&
+      REXCVAR_GET(pgr4_native_dlss_fg)) {
+    hudless_capture_ = std::make_unique<HudlessCapture>(*device_, *resolver_);
+    REXLOG_INFO("PGR4 native: HUD-less capture made for DLSS-G (chosen in the menu)");
+  }
   // Local change: the frame's Streamline token, Reflex sleep and DLSS-G mode (streamline.h).
   streamline::BeginFrame(frame_index_);
+  // Local addition (11/12/2026, branch xe): XeLL's sleep and markers (xess.h; with XeSS-FG, in
+  // place of Reflex), a changed frame limit applied with the GPU idle first.
+  // Local change (11/12/2026, branch xe): with the render thread, the frame's id its index among
+  // the queued Swaps plus one (the Swaps it finished, plus one), as the game's thread names it
+  // (QueueSwap: xess::GameFrameBegin and GameFrameEnd).
+  xess::BeginFrame(queue_ ? queue_->frames_done + 1 : frame_index_,
+                   [this] { device_->WaitIdle(); });
   {
     // Local change: QueueSettings' (the game's Graphics page), before the requests they make.
     std::vector<std::function<void()>> settings;
@@ -1273,7 +1391,49 @@ void NativeRenderer::BeginFrameModules() {
       std::lock_guard<std::mutex> lock(settings_mutex_);
       settings.swap(queued_settings_);
     }
+    // Local addition (12/12/2026, branch xe): pgr4_native_dev_upscaler, after the page's settings
+    // of this frame, as one more of them (development only).
+    if (const int want = REXCVAR_GET(pgr4_native_dev_upscaler);
+        want >= 0 && g_pgr4_dev.load(std::memory_order_relaxed)) {
+      REXCVAR_SET(pgr4_native_dev_upscaler, -1);
+      const int opened = !upscaler_on_                      ? 0
+                         : REXCVAR_GET(pgr4_native_xess)    ? 3
+                         : REXCVAR_GET(pgr4_native_dlss)    ? 1
+                                                            : 2;
+      settings.push_back([this, want, opened] {
+        // The page's upscaler block, line for line (src/pgr4_menu.cpp).
+        bool recreate = false;
+        if (want != opened) {
+          if (want) {
+            const bool dlss = want == 1;
+            const bool xess = want == 3;
+            if (dlss != REXCVAR_GET(pgr4_native_dlss) || xess != REXCVAR_GET(pgr4_native_xess))
+              recreate = true;
+            REXCVAR_SET(pgr4_native_dlss, dlss);
+            REXCVAR_SET(pgr4_native_xess, xess);
+          }
+          RequestUpscaler(want != 0);
+        }
+        if (want && CanFsrFrameGeneration()) RequestFsrFrameGeneration();
+        REXLOG_INFO("PGR4 native dev: upscaler {} -> {} as the Graphics page (made again: {})",
+                    opened, want, recreate ? "yes" : "no");
+        if (recreate) RequestUpscalerRecreate();
+      });
+    }
     for (auto& fn : settings) fn();
+  }
+  // Local addition (11/12/2026, branch xe): --pgr4_native_xess_autoexposure changed live: XeSS
+  // made again (the flag is its initialization's), on this thread as its other recreations.
+  {
+    static int xess_autoexposure = -1;
+    const int now = REXCVAR_GET(pgr4_native_xess_autoexposure) ? 1 : 0;
+    if (xess_autoexposure >= 0 && now != xess_autoexposure && upscaler_ &&
+        UpscalerKind(*upscaler_) == 2) {
+      REXLOG_INFO("PGR4 native XeSS-SR: exposure {} asked; XeSS made again",
+                  now ? "computed by XeSS" : "1 (as DLSS)");
+      upscaler_recreate_requested_.store(true, std::memory_order_relaxed);
+    }
+    xess_autoexposure = now;
   }
   if (upscaler_switch_requested_.exchange(false, std::memory_order_relaxed))
     SwitchUpscaler(!upscaler_on_);
@@ -1314,11 +1474,13 @@ void NativeRenderer::BeginFrameModules() {
     // Local change (22/11/2026, pgr4_native_upscaler_keep_other): the upscaler wanted (DLSS when
     // asked and Streamline is up, as Upscaler::Initialize), the one kept taken back when it is that
     // one with the same settings: no wait, nothing made; the one left kept in turn.
+    // Local change (11/12/2026, branch xe): by kind (FSR, DLSS, XeSS), not DLSS or not.
     const bool keep = REXCVAR_GET(pgr4_native_upscaler_keep_other);
-    const bool want_dlss = streamline::DlssRequested() && streamline::Active();
-    const std::string current_key = UpscalerSettingsKey(upscaler_->dlss());
-    if (keep && upscaler_->dlss() != want_dlss && parked_upscaler_ &&
-        parked_upscaler_->dlss() == want_dlss && parked_key_ == UpscalerSettingsKey(want_dlss)) {
+    const int want = WantedUpscalerKind();
+    const int current = UpscalerKind(*upscaler_);
+    const std::string current_key = UpscalerSettingsKey(current);
+    if (keep && current != want && parked_upscaler_ && UpscalerKind(*parked_upscaler_) == want &&
+        parked_key_ == UpscalerSettingsKey(want)) {
       if (on) SwitchUpscaler(false);
       resolver_->set_upscaler(nullptr);
       std::swap(upscaler_, parked_upscaler_);
@@ -1327,15 +1489,15 @@ void NativeRenderer::BeginFrameModules() {
       upscaler_->set_camera(&camera_);
       upscaler_->set_scene_depth_hook(&NativeRenderer::SceneDepthHook, this);
       REXLOG_INFO("PGR4 native upscaler: {} taken back (kept since its last use), {} kept",
-                  want_dlss ? "DLSS" : "FSR", want_dlss ? "FSR" : "DLSS");
+                  UpscalerKindName(want), UpscalerKindName(current));
       if (on) SwitchUpscaler(true);
     } else {
       device_->WaitIdle();
       if (on) SwitchUpscaler(false);
       resolver_->set_upscaler(nullptr);
       // The one kept, if it is the one now wanted but made with other settings: made again.
-      if (parked_upscaler_ && parked_upscaler_->dlss() == want_dlss) parked_upscaler_.reset();
-      if (keep && upscaler_->dlss() != want_dlss) {
+      if (parked_upscaler_ && UpscalerKind(*parked_upscaler_) == want) parked_upscaler_.reset();
+      if (keep && current != want) {
         parked_upscaler_ = std::move(upscaler_);
         parked_key_ = current_key;
       } else {
@@ -1812,6 +1974,8 @@ void NativeRenderer::QueueSwap(uint8_t* base, const HookArgs& args) {
                     locks, on, written, wait / 1e6, confirmed, superseded);
     }
   }
+  // Local addition (11/12/2026, branch xe): XeLL's simulation end for this frame (xess.h).
+  xess::GameFrameEnd(q.frame + 1);
   Queue::Batch& b = *q.current;
   Queue::SwapCmd& s = b.swaps.emplace_back();
   s.guest_begin_ns = q.begin_ns;
@@ -1854,7 +2018,15 @@ void NativeRenderer::QueueSwap(uint8_t* base, const HookArgs& args) {
   const uint64_t capture_wait = sync ? q.WaitFrames(q.frame) : 0;
   // The render thread has run this Swap: the capture is taken, or waits for a shown frame.
   if (sync) q.capture_armed = present_->capture_holding_guest();
-  const uint64_t pace_wait = pacer_ ? pacer_->WaitToBegin() + LimitFrameRate() : 0;
+  uint64_t pace_wait = pacer_ ? pacer_->WaitToBegin() + LimitFrameRate() : 0;
+  // Local addition (11/12/2026, branch xe): XeLL's sleep for the frame beginning, after the
+  // renderer's own waits (the XeLL guide: an application's own limiter "should happen before
+  // xellSleep"), counted with them.
+  {
+    const uint64_t t_xell = NowNs();
+    xess::GameFrameBegin(q.frame + 1);
+    pace_wait += NowNs() - t_xell;
+  }
   const uint64_t t2 = NowNs();
   // The pacer's wait is the gap between two frames, not time in the hook.
   const uint64_t tail = t2 - t1 - pace_wait;
@@ -2145,7 +2317,14 @@ void NativeRenderer::ExecuteDraw(const DrawState& state, const DrawPrep* prep) {
     draw_->InvalidateListState();
     hudless_copied = true;
   }
-  if (hudless_capture_ && streamline::FrameGenerationActive() &&
+  // Local change (11/12/2026, branch xe): the HUD-less image for XeSS-FG too (xess.h), as at the
+  // swap (ExecuteSwap); before, DLSS-G's only, and XeSS-FG got none: every frame refused (-12).
+  // (11/12/2026: only with XeSS's upscaler running, the only one XeSS-FG generates from: under FSR
+  // or none, the proxy only passes the frames on, and the generation's layers ran for nothing.)
+  const bool hudless_fg =
+      hudless_capture_ && (streamline::FrameGenerationActive() ||
+                           (xess::Active() && upscaler_on_ && upscaler_ && upscaler_->xess()));
+  if (hudless_fg &&
       hudless_capture_->BeforeDraw(device_->recording_list(), frame_index_, state.regs,
                                    last_composite)) {
     draw_->InvalidateListState();
@@ -2163,8 +2342,7 @@ void NativeRenderer::ExecuteDraw(const DrawState& state, const DrawPrep* prep) {
   const bool front_draw =
       REXCVAR_GET(pgr4_native_fg_light_mask) &&
       ((frame_generation_ && frame_generation_->FrontDraw(frame_index_, state.regs)) ||
-       (hudless_capture_ && streamline::FrameGenerationActive() &&
-        hudless_capture_->FrontDraw(state.regs)));
+       (hudless_fg && hudless_capture_->FrontDraw(state.regs)));
   draw_->SetFlareLayer(front_draw && REXCVAR_GET(pgr4_native_fg_flare_mask));
   // Local change (28/11/2026, pgr4_native_fg_hud_mask): the HUD, the blended draws into the front
   // buffer after the frame's last opaque composite (as many composites as the last frame's: the
@@ -2192,8 +2370,7 @@ void NativeRenderer::ExecuteDraw(const DrawState& state, const DrawPrep* prep) {
   // mirror layer while a generation runs (FSR's, made; or DLSS-G's).
   draw_->SetMirrorLayer(REXCVAR_GET(pgr4_native_fg_light_mask) &&
                         REXCVAR_GET(pgr4_native_fg_mirror_mask) &&
-                        (frame_generation_ ||
-                         (hudless_capture_ && streamline::FrameGenerationActive())));
+                        (frame_generation_ || hudless_fg));
   draw_->OnDraw(state, prep);
   draw_->EndDrawSide();  // local change (24/11/2026, branch cpu_thread)
   SubmitEarly();
@@ -2440,6 +2617,91 @@ void NativeRenderer::ReleaseGameWindow() {
   }
 }
 
+// Local addition (11/12/2026, branch xe): XeSS-FG chosen or left in the menu (XessFgWanted, read at
+// each frame's start) while the window has a swapchain: made again for it, as the window's
+// own handover does (OwnGameWindow and its release), without a restart (Tazz, 11/12/2026). The
+// XeSS-FG guide ("Compatibility with Third-Party Frame Generation Software"): from XeSS-FG to another
+// frame generation, XeSS-FG fully shut down; to XeSS-FG, any other shut down and the full
+// initialization "starting from swap chain creation". So: entering, DLSS-G and Reflex off before
+// Streamline's swapchain goes (streamline::Suspend) and FidelityFX's frame generation dropped
+// (ApplyFsrFrameGeneration), then the proxy (D3D12Device::CreateSwapchain); leaving, the proxy
+// destroyed (DetachSwapchain) and XeLL after it (xess::Shutdown, as the guide orders), then
+// Streamline's swapchain with DLSS-G and Reflex back, FidelityFX's frame generation if chosen. The
+// HUD-less capture made for XeSS-FG if this session had none (none asked at the start).
+bool NativeRenderer::FollowXessFgSwapchain() {
+  D3D12Device& d = *device_;
+  const bool want = XessFgWanted();
+  // Local addition (12/12/2026, branch xe): XeSS-FG chosen but held for the next launch, logged once.
+  if (const bool held = XessFgChosen() && !want; held != xess_fg_held_logged_) {
+    xess_fg_held_logged_ = held;
+    if (held)
+      REXLOG_INFO("PGR4 native XeSS-FG: chosen after DLSS-G generated frames in this session; "
+                  "applied at the next launch (Intel's plugin: real-time switching between frame "
+                  "generation techniques is not supported), XeSS without it until then");
+  }
+  if (!d.has_swapchain() || want == xess::Active()) return true;
+  // Local addition (12/12/2026, branch xe): DLSS-G off in a presented frame first, the swapchain
+  // made again at the next frame's start (NVIDIA's Streamline sample; streamline::CloseFrameGeneration).
+  if (want && !streamline::CloseFrameGeneration()) return true;
+  const uint64_t t0 = NowNs();
+  if (want) {
+    streamline::Suspend(true);
+    if (!hudless_capture_ && REXCVAR_GET(pgr4_native_xess_fg_hudless)) {
+      hudless_capture_ = std::make_unique<HudlessCapture>(*device_, *resolver_);
+      REXLOG_INFO("PGR4 native: HUD-less capture made for XeSS-FG (chosen in the menu)");
+    }
+  }
+  paces_frames_.store(false, std::memory_order_relaxed);
+  d.DetachSwapchain();
+  if (pacer_) pacer_->Detach();
+  if (!want) xess::Shutdown();
+  ApplyFsrFrameGeneration();
+  const bool ok = AttachPacedSwapchain();
+  // XeSS-FG failed here (logged; not offered again): FidelityFX's back if it is chosen.
+  if (want && !xess::Active()) ApplyFsrFrameGeneration();
+  REXLOG_INFO("PGR4 native: swapchain made again for {} ({:.1f} ms; XeSS-FG {}, DLSS-G {}, "
+              "FidelityFX frame generation {})",
+              want ? "XeSS-FG" : "leaving XeSS-FG", (NowNs() - t0) / 1e6,
+              xess::Active() ? "on" : "off",
+              streamline::FrameGenerationActive() ? "available" : "off",
+              frame_generation_ ? "made" : "off");
+  // The probe's fault: the swapchain not the one chosen (XeSS-FG failed: logged above by XeSS-FG, and
+  // not offered again), or Streamline's frame generation left suspended without XeSS-FG's proxy.
+  if (want != xess::Active() || streamline::Suspended() != xess::Active())
+    REXLOG_WARN("PGR4 native: FAULT swapchain: XeSS-FG {} but its proxy {}, Streamline's frame "
+                "generation {}",
+                want ? "chosen" : "left", xess::Active() ? "presenting" : "absent",
+                streamline::Suspended() ? "suspended" : "not suspended");
+  return ok;
+}
+
+// Local addition (12/12/2026, branch xe, Tazz: the official implementation): DLSS-G's guide, section
+// 18, "the swap chain must be torn down and recreated every time DLSS-G is switched on or off":
+// switched off, DLSS-G shut down (6.4: eOff, then slFreeResources), the GPU idle, the back buffers
+// and the swapchain released (DetachSwapchain), DLSS-G unloaded and the swapchain made again
+// (CreateSwapchain: LoadFrameGeneration); switched on, the same with DLSS-G loaded before it. By the
+// player's choice (streamline::FrameGenerationShouldLoad), XeSS-FG's swapchain aside (its own).
+bool NativeRenderer::FollowDlssgSwapchain() {
+  D3D12Device& d = *device_;
+  if (!d.has_swapchain() || xess::Active() || XessFgWanted() ||
+      !streamline::FrameGenerationLoadChange())
+    return true;
+  const uint64_t t0 = NowNs();
+  const bool load = streamline::FrameGenerationShouldLoad(false);
+  // Local addition (12/12/2026): DLSS-G off in a presented frame first (CloseFrameGeneration).
+  if (!load && !streamline::CloseFrameGeneration()) return true;
+  if (!load) streamline::ShutDownFrameGeneration("(not chosen)");
+  paces_frames_.store(false, std::memory_order_relaxed);
+  d.DetachSwapchain();
+  if (pacer_) pacer_->Detach();
+  const bool ok = AttachPacedSwapchain();
+  REXLOG_INFO("PGR4 native: swapchain made again for DLSS-G {} ({:.1f} ms; DLSS-G's guide, section "
+              "18; DLSS-G {}){}",
+              load ? "chosen" : "not chosen", (NowNs() - t0) / 1e6,
+              streamline::FrameGenerationActive() ? "loaded" : "unloaded", ok ? "" : " - FAILED");
+  return ok;
+}
+
 bool NativeRenderer::OwnGameWindow(bool own) {
   D3D12Device& d = *device_;
   if (own == d.has_swapchain()) return true;
@@ -2449,13 +2711,35 @@ bool NativeRenderer::OwnGameWindow(bool own) {
   }
   ConnectSdkPresenter(false);
   window_taken_ = true;
+  return AttachPacedSwapchain();
+}
+
+bool NativeRenderer::AttachPacedSwapchain() {
+  D3D12Device& d = *device_;
+  d.set_xess_fg(XessFgWanted());  // local addition (11/12/2026, branch xe)
   if (!d.AttachSwapchain()) return false;
   if (pacer_) {
+    // Local change (12/12/2026, branch xe): XeSS-FG's swapchain made as Intel's sample has no
+    // waitable (pgr4_native_xess_fg_sample_swapchain): the frames then count as shown on the fence
+    // alone, as they already did through its proxy.
     HANDLE waitable =
-        d.TakeFrameLatencyWaitable(FramePacer::kMaxFrameLatency * (frame_generation_ ? 2 : 1));
-    if (!waitable) return false;
+        d.swapchain_waitable()
+            ? d.TakeFrameLatencyWaitable(FramePacer::kMaxFrameLatency * (frame_generation_ ? 2 : 1))
+            : nullptr;
+    if (!waitable && (d.swapchain_waitable() || !xess::Active())) return false;
     // Local change: through Streamline's swapchain the waitable is not one signal a present.
-    pacer_->set_shown_on_fence(streamline::Active());
+    // Local change (branch xe): nor through XeSS-FG's proxy, which presents its frames itself.
+    pacer_->set_shown_on_fence(streamline::Active() || xess::Active());
+    // Local addition (12/12/2026, branch xe, Tazz: the official implementation): with XeSS-FG, no
+    // gate of ours before a frame begins (WaitToBegin: an earlier frame shown first). Intel's
+    // sample paces its frames with xellSleep alone (basic_sample.cpp:277-280; its waitable off by
+    // default, DXSample.h:75). Our frame rate limits stay (the 2D screens', the videos', a fixed
+    // limit without XeLL's: LimitFrameRate). Read at each swapchain's creation.
+    const bool gate = !(xess::Active() && REXCVAR_GET(pgr4_native_xess_fg_no_frame_gate));
+    pacer_->set_gate(gate);
+    if (xess::Active())
+      REXLOG_INFO("PGR4 native XeSS-FG: our gate before each frame {} (Intel's sample: none)",
+                  gate ? "kept (pgr4_native_xess_fg_no_frame_gate off)" : "off");
     pacer_->Attach(waitable, d.fence());
     paces_frames_.store(pacer_->pacing(), std::memory_order_relaxed);
   }
@@ -2578,24 +2862,53 @@ uint64_t NativeRenderer::LimitFrameRate() {
   const bool by_running = REXCVAR_GET(pgr4_native_pace_by_upscaler);
   const bool dlss_running = by_running ? upscaler_on_ && upscaler_ && upscaler_->dlss()
                                        : upscaler_on_ && REXCVAR_GET(pgr4_native_dlss);
+  // Local addition (11/12/2026, branch xe): XeSS-FG with XeSS's upscaler, its proxy up.
+  const bool xess_running = upscaler_on_ && upscaler_ && upscaler_->xess() && xess::Active();
   const bool fsr_running = by_running
-                               ? upscaler_on_ && upscaler_ && !upscaler_->dlss()
+                               ? upscaler_on_ && upscaler_ && !upscaler_->dlss() && !upscaler_->xess()
                                : upscaler_on_ && !REXCVAR_GET(pgr4_native_dlss);
   const bool generating =
       rex::system::XFile::OpenMovies() == 0 &&
-      (dlss_running ? REXCVAR_GET(pgr4_native_dlss_fg) && streamline::FrameGenerationActive()
-                    : fsr_running && REXCVAR_GET(pgr4_native_frame_generation) &&
-                          CanFsrFrameGeneration());
+      (dlss_running   ? REXCVAR_GET(pgr4_native_dlss_fg) && streamline::FrameGenerationActive()
+       : xess_running ? REXCVAR_GET(pgr4_native_xess_fg)
+                      : fsr_running && REXCVAR_GET(pgr4_native_frame_generation) &&
+                            CanFsrFrameGeneration());
   device_->set_present_interval(generating ? 1 : refreshes);
   // Local change (pgr4 project): the display page's VSYNC row, read at each frame.
   device_->set_vsync(FlagOn("d3d12_present_vsync"));
   const double shown =
-      !generating ? 1.0
-                  : 1.0 + (dlss_running ? streamline::GeneratedFrames() : 1u);
+      !generating     ? 1.0
+      : xess_running  ? 1.0 + xess::GeneratedFrames()
+                      : 1.0 + (dlss_running ? streamline::GeneratedFrames() : 1u);
+  // Local addition (11/12/2026, branch xe): with XeSS-FG's proxy, XeLL limits the frame rate
+  // while frames are generated (the XeLL guide: "FPS Cap is controlled via xellSetSleepMode",
+  // "Having both, application frame limiter and XeLL active at the same time is discouraged"), in
+  // frames shown a second, generated ones included (its "XeSS-FG Support": 60 asked, 30 drawn, each
+  // presented twice): the fixed limit, and with vsync the display's rate over the refreshes per
+  // frame chosen (what the sync interval gave, which must be 1: "sync interval ... must always be
+  // 1 when Low Latency is active"). Without generated frames XeLL limits nothing on a non-Intel GPU
+  // (its "Cross-vendor support"): the renderer's own limiter then, at the same rate, and XeLL's off.
+  // The renderer keeps what is not a frame rate choice (the 2D screens', the videos', below), its
+  // wait before xellSleep as the guide asks (the game thread's, before the render thread's frame).
+  if (xess::Active()) {
+    const int32_t fixed = REXCVAR_GET(pgr4_native_fps_limit);
+    double limit_fps = fixed > 0 ? double(fixed) : 0.0;
+    if (refreshes > 1 && FlagOn("d3d12_present_vsync")) {
+      const double hz = double(DisplayHz(device_->window())) / refreshes;
+      limit_fps = limit_fps > 0.0 ? std::min(limit_fps, hz) : hz;
+    }
+    device_->set_present_interval(1);
+    const bool xell_limits = xess::Generating();
+    xess::SetFrameLimit(xell_limits ? limit_fps : 0.0);
+    xess::NoteFrame(DisplayHz(device_->window()), FlagOn("d3d12_present_vsync"),
+                    gpu_timer_ ? gpu_timer_->last_frame_ms() : -1.0,
+                    gpu_timer_ ? gpu_timer_->last_idle_ms() : -1.0);
+    if (!xell_limits && limit_fps > 0.0) interval = std::max(interval, uint64_t(1e9 / limit_fps));
+  }
   // At the screen's own rate (one refresh), DLSS-G keeps to the refresh rate by itself; FSR's
   // frame generation went past it (its presents are not held to the vsync), so its game frames
   // are paced too.
-  if (generating && (refreshes > 1 || !dlss_running)) {
+  if (generating && !xess::Active() && (refreshes > 1 || !dlss_running)) {
     interval =
         std::max(interval, uint64_t(shown * 1e9 * refreshes / DisplayHz(device_->window())));
   }
@@ -2605,7 +2918,7 @@ uint64_t NativeRenderer::LimitFrameRate() {
   // its two presents per frame each wait for a refresh (120 at 165 Hz: 2 refreshes each, about 82 frames a
   // second). The display page's VSYNC row is there for it.
   const int32_t limit = REXCVAR_GET(pgr4_native_fps_limit);
-  if (limit > 0) interval = std::max(interval, uint64_t(shown * 1e9 / limit));
+  if (limit > 0 && !xess::Active()) interval = std::max(interval, uint64_t(shown * 1e9 / limit));
   // Local change (pgr4 project): while the game plays a video (a Bink file open), its frames at
   // the videos' own rate: every Movies\*.bik is 29.97 (30000/1001) frames per second, and the game
   // steps the video once per frame (it ran at the 2D screens' 60).
@@ -2613,7 +2926,7 @@ uint64_t NativeRenderer::LimitFrameRate() {
     interval = std::max(interval, uint64_t(1e9 * 1001.0 / 30000.0));
   // FSR's generated frame and the drawn one, half the limit's interval apart (DLSS-G paces its
   // own); without a limit the game keeps to half the refresh rate and vsync spaces them.
-  device_->set_generated_spacing(generating && limit > 0 && !dlss_running
+  device_->set_generated_spacing(generating && limit > 0 && !dlss_running && !xess::Active()
                                      ? interval / 2
                                      : 0);
   // Development: a plain frame rate cap (frames per second, 0: none), for tests.
@@ -2653,7 +2966,8 @@ void NativeRenderer::ExecuteSwap(const SwapCall& swap) {
     d.SetFrameImage(fg->image(), fg->image_rtv());
     if (const ResolvedImage* source = fg->hudless_source(frame_index_))
       hudless = {source, fg->hudless(), fg->hudless_rtv()};
-  } else if (shown && hudless_capture_ && streamline::FrameGenerationActive()) {
+  } else if (shown && hudless_capture_ &&
+             (streamline::FrameGenerationActive() || xess::Active())) {  // branch xe: XeSS-FG's too
     if (const ResolvedImage* source = hudless_capture_->source(frame_index_);
         source && hudless_capture_->Ensure())
       hudless = {source, hudless_capture_->image(), hudless_capture_->rtv()};
@@ -2685,7 +2999,7 @@ void NativeRenderer::ExecuteSwap(const SwapCall& swap) {
       image = fg->image();
       front = fg->front();
     } else if ((mask || flares || hud || mirrors || match) && hudless_capture_ &&
-               streamline::FrameGenerationActive() &&
+               (streamline::FrameGenerationActive() || xess::Active()) &&
                hudless_capture_->shown()) {
       front = hudless_capture_->front();
       ID3D12Resource* const bb = d.back_buffer();
@@ -2784,10 +3098,42 @@ void NativeRenderer::ExecuteSwap(const SwapCall& swap) {
   }
   // Local change: DLSS-G maps the scene's depth and motion onto the image's part of the back
   // buffer (streamline.h).
+  ID3D12Resource* const dlss_hudless_tag = hudless.drawn && !generate ? hudless.target : nullptr;
   if (shown && streamline::FrameGenerationActive()) {
     const ImageRect& r = present_->image_rect();
-    streamline::TagBackbuffer(r.left, r.top, r.width, r.height,
-                              hudless.drawn && !generate ? hudless.target : nullptr);
+    streamline::TagBackbuffer(r.left, r.top, r.width, r.height, dlss_hudless_tag);
+  }
+  // Development probe (11/12/2026, branch xe): DLSS-G's frames given the HUD-less image or not,
+  // over 2 s of generation from its first frame. (12/12/2026: the window closed, and logged, at the
+  // first shown frame without generation: run.log 12/12 20:07:58, "over 48.21 s", had counted
+  // across 47 s of FSR and XeSS-FG.)
+  if (shown && g_pgr4_dev.load(std::memory_order_relaxed)) {
+    static uint32_t tags = 0, with_hudless = 0;
+    static uint64_t since = 0;
+    const bool on = streamline::FrameGenerationActive() && streamline::FrameGenerationOn();
+    const uint64_t now = NowNs();
+    if (on) {
+      if (tags == 0) since = now;
+      ++tags;
+      with_hudless += dlss_hudless_tag != nullptr;
+    }
+    if (tags > 0 && (!on || now - since >= 2'000'000'000ull)) {
+      REXLOG_INFO("PGR4 native DLSS-G over {:.2f} s: {} frames generated from, {} given the HUD-less "
+                  "image{}{}",
+                  (now - since) / 1e9, tags, with_hudless,
+                  with_hudless < tags ? fmt::format(" (FAULT: {} without it{})", tags - with_hudless,
+                                                    hudless_capture_ ? "" : ", no capture made")
+                                      : "",
+                  on ? "" : "; generation stopped");
+      tags = with_hudless = 0;
+    }
+  }
+  // Local addition (11/12/2026, branch xe): XeSS-FG likewise (xess.h), its interpolation area and
+  // HUD-less image for this frame's present.
+  if (shown && xess::Active()) {
+    const ImageRect& r = present_->image_rect();
+    xess::TagBackbuffer(r.left, r.top, r.width, r.height,
+                        hudless.drawn ? hudless.target : nullptr);
   }
   // Local diagnostic (frame_dump.h): the back buffers after a motion dump.
   if (shown && frame_dump::armed_swaps > 0) {

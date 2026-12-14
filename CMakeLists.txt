@@ -23,6 +23,9 @@ set(PGR4_FIDELITYFX_SDK "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/fidelityfx-sd
 # NVIDIA Streamline (DLSS; local addition, native/streamline.h): headers, and the signed production
 # DLLs staged beside the executable (sl.interposer.dll is loaded at run time, nothing links it).
 set(PGR4_STREAMLINE_SDK "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/streamline")
+# Intel XeSS 3 (XeSS-SR, XeSS-FG, XeLL; local addition 11/12/2026, branch xe, native/xess.h):
+# headers, and Intel's signed DLLs staged beside the executable (loaded at run time, nothing links them).
+set(PGR4_XESS_SDK "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/xess")
 
 include(generated/rexglue.cmake)
 
@@ -60,6 +63,7 @@ target_include_directories(pgr4 SYSTEM PRIVATE
     "${PGR4_FIDELITYFX_SDK}/Kits/FidelityFX/upscalers/include"
     "${PGR4_FIDELITYFX_SDK}/Kits/FidelityFX/framegeneration/include"
     "${PGR4_STREAMLINE_SDK}/include"
+    "${PGR4_XESS_SDK}/inc"
     "${PGR4_REXGLUE_SDK_SRC}/thirdparty/imgui/backends")
 
 # The Xenos plugin still runs fences and interrupts (and is the fallback, F9).
@@ -80,7 +84,10 @@ target_compile_definitions(pgr4 PRIVATE PGR4_XEGTAO_H="${PGR4_XEGTAO}/XeGTAO.h"
 add_custom_command(TARGET pgr4 POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:pgr4>/licenses"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PGR4_XEGTAO}/LICENSE"
-        "$<TARGET_FILE_DIR:pgr4>/licenses/XeGTAO-LICENSE.txt")
+        "$<TARGET_FILE_DIR:pgr4>/licenses/XeGTAO-LICENSE.txt"
+    # Intel XeSS's license (Intel Simplified Software License) with its DLLs (branch xe).
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PGR4_XESS_SDK}/LICENSE.txt"
+        "$<TARGET_FILE_DIR:pgr4>/licenses/XeSS-LICENSE.txt")
 include("${PGR4_NATIVE_SRC}/native/shader_xlate.cmake")
 target_link_libraries(pgr4 PRIVATE pgr4_shader_xlate)
 
@@ -128,6 +135,9 @@ add_custom_command(TARGET pgr4 POST_BUILD
         "${PGR4_STREAMLINE_SDK}/bin/x64/sl.dlss_g.dll"
         "${PGR4_STREAMLINE_SDK}/bin/x64/nvngx_dlssg.dll"
         "${PGR4_STREAMLINE_SDK}/bin/x64/sl.reflex.dll"
+        "${PGR4_XESS_SDK}/bin/libxess.dll"
+        "${PGR4_XESS_SDK}/bin/libxess_fg.dll"
+        "${PGR4_XESS_SDK}/bin/libxell.dll"
         "$<TARGET_FILE_DIR:pgr4>"
     VERBATIM)
 
@@ -167,8 +177,8 @@ target_compile_definitions(pgr4_launcher PRIVATE UNICODE _UNICODE
 target_compile_options(pgr4_launcher PRIVATE -Wno-c23-extensions)
 # Local change (05/12/2026): the release's version, the one its GitHub release is tagged with
 # (v<version>): the launcher compares it with the latest release's and offers that one when newer.
-# Raise it with each release (the title screen's "V1.81 (TAZZ)", src/pgr4_menu.cpp, is apart).
-set(PGR4_VERSION "1.81")
+# Raise it with each release (the title screen's "V1.83 (TAZZ)", src/pgr4_menu.cpp, is apart).
+set(PGR4_VERSION "1.83")
 target_compile_definitions(pgr4_launcher PRIVATE PGR4_VERSION="${PGR4_VERSION}")
 # The release's zip inflated with stb_image's zlib decoder (public domain, the SDK's copy).
 target_include_directories(pgr4_launcher PRIVATE "${PGR4_REXGLUE_SDK_SRC}/thirdparty/stb")

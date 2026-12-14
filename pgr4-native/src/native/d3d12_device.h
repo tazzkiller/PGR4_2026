@@ -51,6 +51,10 @@ class D3D12Device {
  public:
   static constexpr uint32_t kFramesInFlight = 2;
   static constexpr uint32_t kBackBuffers = 3;
+  // Local addition (12/12/2026, branch xe): XeSS-FG's swapchain as Intel's frame generation sample
+  // makes it (basic_sample.h: FrameCount = 4), pgr4_native_xess_fg_sample_swapchain.
+  static constexpr uint32_t kXessFgBackBuffers = 4;
+  static constexpr uint32_t kMaxBackBuffers = kXessFgBackBuffers;
   static constexpr DXGI_FORMAT kBackBufferFormat = DXGI_FORMAT_R8G8B8A8_UNORM;
   // With HDR output (--pgr4_native_hdr): HDR10, BT.2020 primaries and the PQ curve.
   static constexpr DXGI_FORMAT kHdrBackBufferFormat = DXGI_FORMAT_R10G10B10A2_UNORM;
@@ -76,6 +80,11 @@ class D3D12Device {
   void set_generated_spacing(uint64_t ns) { generated_spacing_ns_ = ns; }
   // Before Initialize: every swapchain gets a frame latency waitable object (frame_pacer.h).
   void set_frame_latency_waitable(bool on) { latency_waitable_ = on; }
+  // Local addition (12/12/2026, branch xe): the current swapchain made with the frame latency
+  // waitable (not XeSS-FG's made as Intel's sample: pgr4_native_xess_fg_sample_swapchain).
+  bool swapchain_waitable() const {
+    return (swapchain_flags_ & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0;
+  }
   // The current swapchain's frame latency waitable object, with room for `max_latency` presents
   // in flight; the caller owns it. Take it before the swapchain's first Present. nullptr without
   // set_frame_latency_waitable, or on failure (logged).
@@ -88,6 +97,10 @@ class D3D12Device {
   bool AttachSwapchain();
   void DetachSwapchain();
   bool has_swapchain() const { return swapchain_ != nullptr; }
+  // Local addition (11/12/2026, branch xe): the next swapchain made (AttachSwapchain) XeSS-FG's proxy
+  // (on the native factory and queue, Streamline's frame generation suspended) or not (Streamline's
+  // when it is up, as before). The renderer sets it from the menu's choice (FollowXessFgSwapchain).
+  void set_xess_fg(bool on) { xess_fg_ = on; }
 
   ID3D12Device* device() const { return device_.Get(); }
   // Local change (pgr4 project): the window presented into (the game's or the debug one).
@@ -217,6 +230,7 @@ class D3D12Device {
   // Local change (pgr4 project): Streamline's proxy of factory_ with --pgr4_native_dlss, which
   // creates the swapchain (streamline.h); null otherwise.
   IDXGIFactory6* sl_factory_ = nullptr;
+  bool xess_fg_ = false;  // set_xess_fg (local addition, branch xe)
   ComPtr<ID3D12Device> device_;
   ComPtr<ID3D12CommandQueue> queue_;
   ComPtr<ID3D12Fence> fence_;
@@ -237,7 +251,8 @@ class D3D12Device {
   EndFrameTimes end_frame_times_;
 
   ComPtr<IDXGISwapChain3> swapchain_;
-  ComPtr<ID3D12Resource> back_buffers_[kBackBuffers];
+  ComPtr<ID3D12Resource> back_buffers_[kMaxBackBuffers];
+  uint32_t back_buffer_count_ = kBackBuffers;  // the current swapchain's (CreateSwapchain)
   ComPtr<ID3D12DescriptorHeap> rtv_heap_;
   uint32_t rtv_stride_ = 0;
   uint32_t back_index_ = 0;
@@ -245,6 +260,8 @@ class D3D12Device {
   D3D12_CPU_DESCRIPTOR_HANDLE frame_image_rtv_ = {};
   ID3D12Resource* generated_frame_ = nullptr;  // SetGeneratedFrame's, until EndFrame
   UINT swapchain_flags_ = 0;  // DXGI_SWAP_CHAIN_FLAG_*: creation and every ResizeBuffers
+  UINT base_swapchain_flags_ = 0;  // GetBackBuffers' (local addition, branch xe): swapchain_flags_
+                                   // is the current swapchain's
   bool tearing_ = false;
   std::atomic<bool> vsync_{false};
   std::atomic<uint32_t> present_interval_{1};

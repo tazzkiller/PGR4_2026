@@ -339,6 +339,21 @@ std::string SaveRendererSettings(bool upscaler_on) {
       {"pgr4_native_gtao_full", REXCVAR_GET(pgr4_native_gtao_full) ? "true" : "false"},
       {"pgr4_native_sharpen_dlss", rex::cvar::GetFlagByName("pgr4_native_sharpen_dlss")},
       {"pgr4_native_sharpen_fsr", rex::cvar::GetFlagByName("pgr4_native_sharpen_fsr")},
+      // Local addition (11/12/2026, branch xe): the menu's INTEL XESS and its own rows (xess.h).
+      {"pgr4_native_xess",
+       [] {
+         const std::string v = rex::cvar::GetFlagByName("pgr4_native_xess");
+         return std::string(v == "true" || v == "1" ? "true" : "false");
+       }()},
+      {"pgr4_native_xess_mode", quoted(rex::cvar::GetFlagByName("pgr4_native_xess_mode"))},
+      {"pgr4_native_xess_fg",
+       [] {
+         const std::string v = rex::cvar::GetFlagByName("pgr4_native_xess_fg");
+         return std::string(v == "true" || v == "1" ? "true" : "false");
+       }()},
+      // Local addition (13/12/2026): the menu's XeSS-FG multipliers (Intel GPUs).
+      {"pgr4_native_xess_fg_frames", rex::cvar::GetFlagByName("pgr4_native_xess_fg_frames")},
+      {"pgr4_native_sharpen_xess", rex::cvar::GetFlagByName("pgr4_native_sharpen_xess")},
       {"pgr4_native_reactive_mask", REXCVAR_GET(pgr4_native_reactive_mask) ? "true" : "false"},
       {"pgr4_native_reactive_dlss", REXCVAR_GET(pgr4_native_reactive_dlss) ? "true" : "false"},
       {"pgr4_native_reactive_scale", rex::cvar::GetFlagByName("pgr4_native_reactive_scale")},

@@ -6,6 +6,7 @@
 #include "clock.h"
 #include "gpu_timer.h"
 #include "streamline.h"
+#include "xess.h"  // local addition (11/12/2026, branch xe)
 
 #include <fmt/format.h>
 #include <rex/cvar.h>
@@ -14,7 +15,6 @@
 #include <simde/x86/sse.h>
 
 #include <psapi.h>  // local change (02/12/2026): EnumProcessModulesEx
-#include <cwctype>
 #pragma comment(lib, "version.lib")
 
 #include <algorithm>
@@ -39,6 +39,15 @@ REXCVAR_DEFINE_BOOL(pgr4_native_dred, false, "PGR4 native",
 // while the GPU is saturated.
 // Local change (22/11/2026, Tazz: "normalement ça doit être false maintenant par défaut"): off by
 // default, as decided on 16/11 (branch perf-cpu, never carried over); settings version 7.
+// Local addition (12/12/2026, branch xe, Tazz: "aligne-la"): XeSS-FG's swapchain as Intel's frame
+// generation sample makes it: 4 back buffers (basic_sample.h, FrameCount) and no frame latency
+// waitable (DXSample.h: m_useWaitableSwapChain false by default; SetMaximumFrameLatency never
+// called). Ours had 3 and the waitable with SetMaximumFrameLatency(3), and XeSS-FG's Present held
+// the game 17 ms a frame (41 drawn a second instead of 68, run.log 12/12 20:52). Off: 3 buffers and
+// the waitable, as before. Read at each swapchain's creation (XeSS-FG chosen in the menu makes one).
+REXCVAR_DEFINE_BOOL(pgr4_native_xess_fg_sample_swapchain, true, "PGR4 native",
+                    "XeSS-FG's swapchain as Intel's sample makes it: 4 back buffers, no frame "
+                    "latency waitable (off: 3 and the waitable, as the other swapchains)");
 REXCVAR_DEFINE_BOOL(pgr4_native_gpu_serialize_fg, false, "PGR4 native",
                     "Wait for the GPU at the end of every frame while DLSS frame generation is on "
                     "(against a wrong sky on the cars' reflections when the GPU is saturated)");
@@ -346,6 +355,13 @@ D3D12Device::~D3D12Device() {
   WaitIdle();
   // Local change: Streamline goes before the swapchain, queue and device it hooked.
   streamline::Shutdown();
+  // Local addition (branch xe): XeSS-FG's proxy released (its back buffers too) before its context,
+  // then XeLL's (the XeSS-FG guide, "Shutdown": no reference left, XeLL destroyed after).
+  if (xess::Active()) {
+    for (auto& b : back_buffers_) b.Reset();
+    swapchain_.Reset();
+  }
+  xess::Shutdown();
   if (HWND h = hwnd_.load()) PostMessageW(h, WM_CLOSE, 1, 0);
   if (window_thread_.joinable()) window_thread_.join();
   if (spacing_timer_) CloseHandle(spacing_timer_);
@@ -488,6 +504,9 @@ bool D3D12Device::Initialize(uint32_t width, uint32_t height, const wchar_t* tit
   // Always tried (31/10/2026): loaded only with --pgr4_native_dlss, a start with FSR or MSAA
   // chosen left DLSS out of the Graphics page until it was set by hand. A GPU without DLSS drops
   // it at SetDevice.
+  // (Branch xe, 11/12/2026: also with XeSS-FG chosen. Its proxy swapchain is made on the native
+  // factory and queue, Streamline's frame generation and Reflex suspended while it is the window's:
+  // CreateSwapchain. Before, Streamline was not loaded then, and DLSS gone until a restart.)
   streamline::Init();
   if (Failed(CreateDXGIFactory2(0, IID_PPV_ARGS(factory_.ReleaseAndGetAddressOf())),
              "CreateDXGIFactory2"))
@@ -547,6 +566,10 @@ bool D3D12Device::Initialize(uint32_t width, uint32_t height, const wchar_t* tit
   // Streamline's present queue and swapchain come from proxies of the device and the factory;
   // every other call stays on the native interfaces (manual hooking).
   ID3D12Device* queue_device = device_.Get();
+  // Local addition (branch xe): XeLL's context on the new device, before any GPU work (its
+  // xellSetSleepMode wants the GPU idle), and the proxy's pipelines built while the game loads, when
+  // XeSS-FG is asked at the start; else at its first proxy (CreateSwapchain).
+  if (xess::FgRequested()) xess::Init(device_.Get());
   if (streamline::Active() && streamline::SetDevice(device_.Get())) {
     void* d = device_.Get();
     void* f = factory_.Get();
@@ -562,6 +585,8 @@ bool D3D12Device::Initialize(uint32_t width, uint32_t height, const wchar_t* tit
   char name[128] = {};
   WideCharToMultiByte(CP_UTF8, 0, ad.Description, -1, name, sizeof(name) - 1, nullptr, nullptr);
   g_gpu_vendor = ad.VendorId;
+  // Local addition (13/12/2026, branch xe): XeSS-FG's maximum for the menu's row (Intel GPUs only).
+  xess::QueryMaxGeneratedFrames(device_.Get(), ad.VendorId);
 
   // The Xenos plugin's priority (d3d12_provider.cpp): its queue still submits at every guest
   // swap, and vkd3d-proton submits a queue's lists one at a time, each after the last finished,
@@ -611,9 +636,10 @@ bool D3D12Device::Initialize(uint32_t width, uint32_t height, const wchar_t* tit
   tearing_ = tearing != FALSE;
   swapchain_flags_ = (tearing_ ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0) |
                      (latency_waitable_ ? DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT : 0);
+  base_swapchain_flags_ = swapchain_flags_;
   D3D12_DESCRIPTOR_HEAP_DESC hd = {};
   hd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
-  hd.NumDescriptors = kBackBuffers;
+  hd.NumDescriptors = kMaxBackBuffers;  // (branch xe: XeSS-FG's swapchain may have more)
   if (Failed(device_->CreateDescriptorHeap(&hd, IID_PPV_ARGS(rtv_heap_.GetAddressOf())),
              "CreateDescriptorHeap(RTV)"))
     return false;
@@ -638,6 +664,9 @@ void D3D12Device::DetachSwapchain() {
   WaitIdle();
   for (auto& b : back_buffers_) b.Reset();
   swapchain_.Reset();
+  // Local addition (branch xe): XeSS-FG's context with its proxy (no reference left to it); the next
+  // swapchain gets a new one. XeLL's stays.
+  xess::DestroySwapchain();
   REXLOG_INFO("PGR4 native: swapchain released");
 }
 
@@ -670,20 +699,70 @@ bool D3D12Device::CreateSwapchain(HWND hwnd) {
                   : kBackBufferFormat;
   sd.SampleDesc.Count = 1;
   sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
-  sd.BufferCount = kBackBuffers;
   sd.Scaling = DXGI_SCALING_STRETCH;
   sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
   sd.AlphaMode = DXGI_ALPHA_MODE_IGNORE;
-  sd.Flags = swapchain_flags_;
+  // Local change (11/12/2026, branch xe): XeSS-FG's proxy when chosen (set_xess_fg), XeLL made first
+  // if not yet (xellSetSleepMode wants the GPU idle: waited for). Its swapchain on the native factory
+  // and queue: "XeSS-FG does not support sharing of the swap chain with any other libraries" (the
+  // XeSS-FG guide), and "When using 3rd party libs use native interfaces NOT the SL proxies"
+  // (Streamline's manual hooking guide); Streamline's frame generation and Reflex suspended while it
+  // is the window's (streamline::Suspend), resumed with Streamline's swapchain.
+  bool xess_fg = xess_fg_ && (xess::FgReady() || (WaitIdle(), xess::Init(device_.Get())));
+  ID3D12CommandQueue* const native_queue =
+      static_cast<ID3D12CommandQueue*>(streamline::NativeInterface(queue_.Get()));
   ComPtr<IDXGISwapChain1> sc1;
-  IDXGIFactory6* const swapchain_factory = sl_factory_ ? sl_factory_ : factory_.Get();
-  if (Failed(swapchain_factory->CreateSwapChainForHwnd(queue_.Get(), hwnd, &sd, nullptr, nullptr,
-                                              sc1.GetAddressOf()),
-             "CreateSwapChainForHwnd"))
-    return false;
+  // Local addition (12/12/2026, branch xe): XeSS-FG's as Intel's sample makes it
+  // (pgr4_native_xess_fg_sample_swapchain); the others as before. Kept for its ResizeBuffers.
+  const bool sample = REXCVAR_GET(pgr4_native_xess_fg_sample_swapchain);
+  const auto make = [&](bool for_xess) {
+    const bool as_sample = for_xess && sample;
+    back_buffer_count_ = as_sample ? kXessFgBackBuffers : kBackBuffers;
+    swapchain_flags_ = as_sample
+                           ? base_swapchain_flags_ & ~UINT(DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)
+                           : base_swapchain_flags_;
+    sd.BufferCount = back_buffer_count_;
+    sd.Flags = swapchain_flags_;
+    IDXGIFactory6* const swapchain_factory =
+        sl_factory_ && !for_xess ? sl_factory_ : factory_.Get();
+    return !Failed(swapchain_factory->CreateSwapChainForHwnd(for_xess ? native_queue : queue_.Get(),
+                                                             hwnd, &sd, nullptr, nullptr,
+                                                             sc1.ReleaseAndGetAddressOf()),
+                   for_xess ? "CreateSwapChainForHwnd(XeSS-FG)" : "CreateSwapChainForHwnd");
+  };
+  streamline::Suspend(xess_fg);
+  // Local addition (12/12/2026, branch xe): DLSS-G unloaded before XeSS-FG's swapchain, loaded again
+  // before Streamline's (DLSS-G's guide, section 18; pgr4_native_xess_fg_unload_dlss_g).
+  // (12/12/2026: and for any swapchain, DLSS-G loaded only when chosen: FrameGenerationShouldLoad.)
+  streamline::LoadFrameGeneration(streamline::FrameGenerationShouldLoad(xess_fg),
+                                  [this] { WaitIdle(); });
+  if (!make(xess_fg)) return false;
   // Fullscreen is the window's own (SDL's in the game window).
   factory_->MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER);
-  if (Failed(sc1.As(&swapchain_), "IDXGISwapChain3") || !SetUpColorSpace()) return false;
+  // Local addition (11/12/2026, branch xe): XeSS-FG's proxy in its place (xess.h), made from it (the
+  // guide's xefgSwapChainD3D12InitFromSwapChain: its only reference handed over, released by
+  // XeSS-FG, the window's native swapchain made again by it). On failure a plain one again.
+  // (11/12/2026: on the native queue; on failure Streamline's swapchain again when it is up.)
+  if (xess_fg) {
+    IDXGISwapChain3* proxy = nullptr;
+    if (xess::WrapSwapchain(device_.Get(), native_queue, sc1.Detach(), &proxy)) {
+      swapchain_.Attach(proxy);
+      const bool waitable = (swapchain_flags_ & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT) != 0;
+      xess::NoteSwapchain(back_buffer_count_, waitable);
+      REXLOG_INFO("PGR4 native XeSS-FG: its swapchain {} back buffers, frame latency waitable {} "
+                  "({}; Intel's sample: 4, none)",
+                  back_buffer_count_, waitable ? "on" : "none",
+                  sample ? "as Intel's sample" : "as the other swapchains");
+    } else {
+      xess_fg = false;
+      streamline::Suspend(false);
+      streamline::LoadFrameGeneration(streamline::FrameGenerationShouldLoad(false),
+                                      [this] { WaitIdle(); });
+      if (!make(false)) return false;
+    }
+  }
+  if ((!swapchain_ && Failed(sc1.As(&swapchain_), "IDXGISwapChain3")) || !SetUpColorSpace())
+    return false;
   return GetBackBuffers();
 }
 
@@ -708,7 +787,7 @@ bool D3D12Device::SetUpColorSpace() {
     REXLOG_INFO("PGR4 native: SDR output{}", wanted ? " (the display is not in HDR mode)" : "");
     DXGI_SWAP_CHAIN_DESC1 current = {};
     if (FAILED(swapchain_->GetDesc1(&current)) || current.Format == kBackBufferFormat) return true;
-    return !wanted || !Failed(swapchain_->ResizeBuffers(kBackBuffers, width_, height_,
+    return !wanted || !Failed(swapchain_->ResizeBuffers(back_buffer_count_, width_, height_,
                                                         kBackBufferFormat, swapchain_flags_),
                               "ResizeBuffers(SDR)");
   }
@@ -733,7 +812,8 @@ bool D3D12Device::SetUpColorSpace() {
 }
 
 HANDLE D3D12Device::TakeFrameLatencyWaitable(uint32_t max_latency) {
-  if (!latency_waitable_) return nullptr;
+  // (branch xe: none on XeSS-FG's swapchain made as Intel's sample, its flag left out)
+  if (!(swapchain_flags_ & DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT)) return nullptr;
   // The count must hold every release the waiter has not taken yet (DXGI bounds it by this).
   if (Failed(swapchain_->SetMaximumFrameLatency(max_latency), "SetMaximumFrameLatency"))
     return nullptr;
@@ -741,7 +821,7 @@ HANDLE D3D12Device::TakeFrameLatencyWaitable(uint32_t max_latency) {
 }
 
 bool D3D12Device::GetBackBuffers() {
-  for (uint32_t i = 0; i < kBackBuffers; ++i) {
+  for (uint32_t i = 0; i < back_buffer_count_; ++i) {
     if (Failed(swapchain_->GetBuffer(i, IID_PPV_ARGS(back_buffers_[i].ReleaseAndGetAddressOf())),
                "GetBuffer"))
       return false;
@@ -763,7 +843,7 @@ bool D3D12Device::FollowWindowSize() {
   if (w < 64 || h < 64 || (w == width_ && h == height_)) return true;
   WaitIdle();
   for (auto& b : back_buffers_) b.Reset();
-  if (Failed(swapchain_->ResizeBuffers(kBackBuffers, w, h,
+  if (Failed(swapchain_->ResizeBuffers(back_buffer_count_, w, h,
                                        hdr_ ? kHdrBackBufferFormat : kBackBufferFormat,
                                        swapchain_flags_),
              "ResizeBuffers"))
@@ -933,8 +1013,14 @@ void D3D12Device::CopyToBackBuffer(ID3D12Resource* image) {
 bool D3D12Device::Present() {
   // Local change: Reflex/PCL present markers around it (DLSS-G presents its frames from here).
   streamline::Marker(sl::PCLMarker::ePresentStart);
+  // Local addition (branch xe): XeLL's markers and XeSS-FG's present id and state around it, as the
+  // XeSS-FG guide's frame (PRESENT_START, xefgSwapChainSetPresentId, Present, PRESENT_END).
+  xess::AddMarker(xess::Marker::kPresentStart);
+  xess::BeforePresent();
   const HRESULT hr = vsync_ ? swapchain_->Present(present_interval_, 0)
                             : swapchain_->Present(0, tearing_ ? DXGI_PRESENT_ALLOW_TEARING : 0);
+  xess::AddMarker(xess::Marker::kPresentEnd);
+  if (SUCCEEDED(hr)) xess::AfterPresent();
   streamline::Marker(sl::PCLMarker::ePresentEnd);
   if (!Failed(hr, "Present")) return true;
   if (hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET)
@@ -952,6 +1038,7 @@ bool D3D12Device::EndFrame(bool present, std::span<ID3D12CommandList* const> fir
   }
   const uint64_t t0 = NowNs();
   streamline::Marker(sl::PCLMarker::eRenderSubmitStart);  // local change
+  xess::AddMarker(xess::Marker::kRenderSubmitStart);      // local addition (branch xe)
   const bool shown = swapchain_ && present;
   ID3D12Resource* const image = std::exchange(frame_image_, nullptr);
   ID3D12Resource* const generated = std::exchange(generated_frame_, nullptr);
@@ -964,6 +1051,7 @@ bool D3D12Device::EndFrame(bool present, std::span<ID3D12CommandList* const> fir
                           uint64_t(slot_) * kBusySpans * 2 * 8);
   if (!CloseAndExecute(first)) return false;
   streamline::Marker(sl::PCLMarker::eRenderSubmitEnd);  // local change
+  xess::AddMarker(xess::Marker::kRenderSubmitEnd);      // local addition (branch xe)
   const uint64_t t1 = NowNs();
   bool ok = !shown || Present();
   if (ok && shown && generated) {
@@ -1011,7 +1099,8 @@ bool D3D12Device::EndFrame(bool present, std::span<ID3D12CommandList* const> fir
   // reflected on the rear glass, on and off with the load, 04/11/2026; which data, unknown). About 2-3 %
   // of the frame rate in heavy scenes.
   if (REXCVAR_GET(pgr4_native_gpu_serialize) ||
-      (REXCVAR_GET(pgr4_native_gpu_serialize_fg) && streamline::FrameGenerationOn()))
+      (REXCVAR_GET(pgr4_native_gpu_serialize_fg) &&
+       (streamline::FrameGenerationOn() || xess::Generating())))
     WaitFence(v);
   slot_ = (slot_ + 1) % kFramesInFlight;
   if (swapchain_) back_index_ = swapchain_->GetCurrentBackBufferIndex();

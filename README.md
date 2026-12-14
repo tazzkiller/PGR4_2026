@@ -11,8 +11,8 @@ on the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) and the D3D12 rende
   the console.
 - **Any resolution and aspect ratio** (16:9, 16:10, 21:9, 32:9), windowed, borderless or
   fullscreen; resolution scale, MSAA, anisotropic filtering, sharpness, brightness, motion blur.
-- **NVIDIA DLSS and AMD FSR**, with frame generation (DLSS multi frame generation also on
-  RTX 40 cards).
+- **NVIDIA DLSS, AMD FSR and Intel XeSS**, with frame generation (DLSS multi frame generation
+  also on RTX 40 cards).
 - **Ambient occlusion** (XeGTAO), **volumetric fog and lights**, **ENHANCED EFFECTS** and
   **ENHANCED DETAILS** (more detail and draw distance), optional **HD textures**.
 - **Vibration rebuilt from the game's own physics and sounds**: DualSense adaptive triggers and
@@ -45,6 +45,7 @@ The build expects these folders side by side:
   thirdparty\fidelityfx-sdk\   AMD FidelityFX SDK (FSR SDK 2.3.0)
   thirdparty\streamline\       NVIDIA Streamline SDK 2.14.16 (+ patch)
   thirdparty\XeGTAO\           Intel XeGTAO (XeGTAO.h, XeGTAO.hlsli, LICENSE)
+  thirdparty\xess\              Intel XeSS SDK 3.0.2
 ```
 
 ## Build
@@ -86,10 +87,14 @@ Run every command from a *x64 Native Tools Command Prompt for VS 2022* with LLVM
    `Source\Rendering\Shaders\XeGTAO.h`, `Source\Rendering\Shaders\XeGTAO.hlsli` and `LICENSE` into
    `thirdparty\XeGTAO`.
 
-5. **The game's executables**: copy the disc's `default.xex` and Title Update 2's
+5. **XeSS** (upscaler, frame generation, XeLL; signed DLLs and headers): download
+   `XeSS_SDK_3.0.2.zip` from [intel/xess](https://github.com/intel/xess/releases/tag/v3.0.2) and
+   unpack it into `thirdparty\xess` (`inc\`, `bin\`, `LICENSE.txt`).
+
+6. **The game's executables**: copy the disc's `default.xex` and Title Update 2's
    `default.xexp` into `pgr4\assets\`.
 
-6. **Code generation and build**:
+7. **Code generation and build**:
 
    ```
    cd pgr4
@@ -133,5 +138,7 @@ The optional HD texture pack (`textures_hd.pak`) is not part of this repository.
   Frame Generation on RTX 40 series GPUs (`pgr4-native/src/native/mfg_unlock*`).
 - [XeGTAO](https://github.com/GameTechDev/XeGTAO) by Intel (MIT): the ambient occlusion (with DLSS,
   FSR and MSAA).
+- [XeSS](https://github.com/intel/xess) by Intel (Intel Simplified Software License): the XeSS
+  upscaler, its frame generation and XeLL; its DLLs and license ship beside the game.
 - [PGR4-ReGPU](https://github.com/zer0ducksgiven/PGR4-ReGPU) (MIT): the cars' projected shadow fix
   and the method of recording the driver's calls on their own thread.
