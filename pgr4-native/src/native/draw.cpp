@@ -615,6 +615,50 @@ REXCVAR_DEFINE_BOOL(pgr4_native_volumetric_light_flare_height, true, "PGR4 nativ
 REXCVAR_DEFINE_BOOL(pgr4_native_volumetric_probes, true, "PGR4 native",
                     "Development: the volumetric fog's probes in the draws (log every 2 s); only with "
                     "pgr4_native_capture_dir set, never in the release");
+// Development (20/12/2026, Tazz: are there other faults like the flags' in our shaders?): what the
+// game's draw gives its pixel shader that our replacement's prelude (shader_replace.cpp) does not
+// take, in values, once per shaders and case: textures with signs or an exponent (read plain by
+// ours), interpolators with a hole in their mask (ours named by rank), alpha to mask (ours covers
+// every sample), centroid interpolators on a multisampled target (ours at the centre).
+static void ReplacedInputsProbe(uint64_t vs, uint64_t ps, uint64_t modification, uint32_t textures,
+                                const uint32_t* fetch, const uint8_t* signs, uint32_t alpha_to_mask,
+                                uint32_t samples) {
+  const auto pixel = rex::graphics::DxbcShaderTranslator::Modification(modification).pixel;
+  const uint32_t mask = pixel.interpolator_mask;
+  const bool hole = (mask & (mask + 1)) != 0;
+  const bool centroid = samples > 1 && pixel.interpolators_centroid != 0;
+  if (pixel.textures_unsigned && !hole && !alpha_to_mask && !centroid) return;
+  uint64_t key = ps * 0x9E3779B97F4A7C15ull ^ vs;
+  const auto mix = [&key](uint64_t v) { key = (key ^ v) * 0x100000001B3ull; };
+  bool special = false;
+  if (!pixel.textures_unsigned) {
+    for (uint32_t t = textures; t; t &= t - 1) {
+      const uint32_t i = uint32_t(std::countr_zero(t));
+      const uint32_t exponent = (fetch[i * 6 + 3] >> 13) & 0x3F;
+      if (!signs[i] && !exponent) continue;
+      special = true;
+      mix(uint64_t(i) << 32 | uint64_t(fetch[i * 6 + 1] & 63) << 16 | exponent << 8 | signs[i]);
+    }
+  }
+  if (!special && !hole && !alpha_to_mask && !centroid) return;
+  mix(uint64_t(mask) << 32 | uint32_t(pixel.interpolators_centroid) << 8 | alpha_to_mask);
+  mix(samples);
+  static std::unordered_set<uint64_t> seen;
+  if (seen.size() >= 4096 || !seen.insert(key).second) return;
+  std::string text;
+  for (uint32_t t = special ? textures : 0; t; t &= t - 1) {
+    const uint32_t i = uint32_t(std::countr_zero(t));
+    const int32_t exponent = int32_t(fetch[i * 6 + 3] << 13) >> 26;
+    if (signs[i] || exponent)
+      text += fmt::format(" tf{} (signs {:02X} format {} exponent {})", i, signs[i],
+                          fetch[i * 6 + 1] & 63, exponent);
+  }
+  REXLOG_INFO("PGR4 replaced shader inputs: ps {:016X} vs {:016X} samples {}:{}{}{}{}", ps, vs, samples,
+              special ? " TEXTURES" + text : "",
+              hole ? fmt::format(" HOLE in the interpolators {:04X}", mask) : "",
+              alpha_to_mask ? fmt::format(" ALPHA TO MASK {:03X}", alpha_to_mask) : "",
+              centroid ? fmt::format(" CENTROID {:04X}", uint32_t(pixel.interpolators_centroid)) : "");
+}
 static bool VolProbes() { return g_pgr4_dev && REXCVAR_GET(pgr4_native_volumetric_probes); }
 // Development (22/11/2026): the process's private memory in MB (the race probe, the prewarm's lines).
 static uint64_t ProcessPrivateMb() {
@@ -673,6 +717,15 @@ REXCVAR_DEFINE_BOOL(pgr4_native_library_delta, true, "PGR4 native",
 REXCVAR_DEFINE_BOOL(pgr4_native_library_bypass_unlocked, true, "PGR4 native",
                     "A pipeline already being created on another worker is compiled with the "
                     "library's lock released; off: the lock held through that compile, as before");
+// Local change (20/12/2026, Tazz: "pipelines.d3d12lib.tmp pourquoi j'ai ce fichier qui reste dans mon
+// cache"): PipelineLibrary::SetSaveWait.
+REXCVAR_DEFINE_BOOL(pgr4_native_library_save_wait, true, "PGR4 native",
+                    "A save of the pipeline library waits for the one in progress on another thread; "
+                    "off: the precompile may exit while its library is being written, as before");
+// Development (20/12/2026): the precompile's end held this long before its own save, so that its
+// worker's save (after 3 s without work) is in progress then. Dev build only.
+REXCVAR_DEFINE_INT32(pgr4_native_precompile_save_test_ms, 0, "PGR4 native",
+                     "Development: milliseconds the launcher's precompile waits before its last save");
 // Development (05/12/2026, the precompile's CPU idle; investigation over, Tazz: "On arrête là"):
 // the launcher's precompile's probe, its timeline every 10 s, the library's calls and the driver's
 // (PipelineLibrary::SetProbe). Dev build only.
@@ -3956,6 +4009,7 @@ bool DrawRenderer::Impl::Initialize() {
       // (before the workers open the library).
       library.SetDelta(REXCVAR_GET(pgr4_native_library_delta), REXCVAR_GET(pgr4_native_precompile));
       library.SetBypassUnlocked(REXCVAR_GET(pgr4_native_library_bypass_unlocked));
+      library.SetSaveWait(REXCVAR_GET(pgr4_native_library_save_wait));
       library.SetProbe(!REXCVAR_GET(pgr4_native_capture_dir).empty() &&
                        REXCVAR_GET(pgr4_native_precompile_probe));
     }
@@ -6272,6 +6326,9 @@ void DrawRenderer::Impl::PrecompileAndExit() {
   const auto pc_t_done = std::chrono::steady_clock::now();  // development: the precompile's probe
   pc_stop = true;
   if (pc_timeline.joinable()) pc_timeline.join();
+  if (const int ms = REXCVAR_GET(pgr4_native_precompile_save_test_ms);
+      ms > 0 && !REXCVAR_GET(pgr4_native_capture_dir).empty())
+    std::this_thread::sleep_for(std::chrono::milliseconds(ms));
   library.Save();
   // The compiled pipelines, read by the next precompile (pgr4_native_precompile_only_new): the GPU and
   // its driver's version (a new driver drops the library), the stamp, then per line a record's FNV-1a
@@ -6415,6 +6472,10 @@ void DrawRenderer::Impl::PrecompileAndExit() {
         h.max_wall_us / 1000.0, h.cpu_us / 1e6, jobs ? busy_us / 1000.0 / jobs : 0.0,
         jobs ? cpu_us / 1000.0 / jobs : 0.0, cpu_us / 1e6, g_pc_cpu_us[0] / 1e6, g_pc_cpu_us[1] / 1e6);
   }
+  // Local change (20/12/2026, pgr4_native_library_save_wait): the library on disk is whole here.
+  if (library.unfinished_file())
+    REXLOG_WARN("PGR4 native pipelines: FAULT: the precompile exits with the library's file "
+                "unfinished");
   std::_Exit(0);
 }
 
@@ -11067,6 +11128,9 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
   DxbcShaderTranslator::SystemConstants& sys = sys_sun.sys;
   FillSystemConstants(s, regs, prim, polygonal, index_endian, vp, used_textures, signs, targets,
                       sys);
+  if (g_pgr4_dev && ps && ReplacedOf(ps))
+    ReplacedInputsProbe(vs_generic->ucode_data_hash(), ps_generic->ucode_data_hash(), mods.pixel,
+                        mods_memo.ps_textures, s.fetch(0), signs, sys.alpha_to_mask, targets.samples);
   // Local change (pgr4 project, 16/11/2026): the crowd's motion is the camera's at each of its
   // pixels (FillMotion, from the pixel's depth). Each crowd draw is a batch of members whose
   // matrices the game puts in a palette (c[52 + a0]) built anew each frame from its stack, a member

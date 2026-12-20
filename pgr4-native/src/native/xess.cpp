@@ -12,6 +12,7 @@
 
 #include <windows.h>
 
+#include <rex/filesystem.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/system/xfile.h>
@@ -98,7 +99,7 @@ HMODULE LoadBeside(const wchar_t* name) {
   const std::filesystem::path dll = ExeDir() / name;
   HMODULE m = LoadLibraryW(dll.c_str());
   if (!m)
-    REXLOG_ERROR("PGR4 native XeSS: cannot load {} ({})", dll.string(), uint32_t(GetLastError()));
+    REXLOG_ERROR("PGR4 native XeSS: cannot load {} ({})", rex::path_text(dll), uint32_t(GetLastError()));
   return m;
 }
 

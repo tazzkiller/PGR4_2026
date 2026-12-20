@@ -861,6 +861,39 @@ index df00f06..97a8b3f 100644
      as->WriteRegister(addr, value);
    }
  
+diff --git a/include/rex/cvar.h b/include/rex/cvar.h
+index fe94186..6330565 100644
+--- a/include/rex/cvar.h
++++ b/include/rex/cvar.h
+@@ -120,7 +120,8 @@ namespace rex::cvar {
+ //=============================================================================
+ 
+ std::vector<std::string> Init(int argc, char** argv);
+-void LoadConfig(const std::filesystem::path& config_path);
++// Local change (pgr4 project, 14/12/2026): true when the file was read and applied.
++bool LoadConfig(const std::filesystem::path& config_path);
+ void ApplyEnvironment();
+ void FinalizeInit();
+ bool IsFinalized();
+diff --git a/include/rex/filesystem.h b/include/rex/filesystem.h
+index 2b9a384..125531f 100644
+--- a/include/rex/filesystem.h
++++ b/include/rex/filesystem.h
+@@ -28,6 +28,14 @@ std::u16string path_to_utf16(const std::filesystem::path& path);
+ std::filesystem::path to_path(const std::string_view source);
+ std::filesystem::path to_path(const std::u16string_view source);
+ 
++// Local change (pgr4 project, 14/12/2026): a host path as text, and a text as a host path. With
++// utf8_paths (on by default) both are UTF-8, as the cvars, pgr4.toml, toml++, SDL and the log are.
++// Off: the ANSI code page of before (path::string(), path(std::string)), which reads a UTF-8 text
++// wrongly ("T\xC3\xA9l\xC3\xA9" -> "T\u00C3\u00A9l...") and throws on a character outside it.
++bool utf8_paths();
++std::string path_text(const std::filesystem::path& path);
++std::filesystem::path text_path(std::string_view text);
++
+ namespace filesystem {
+ 
+ // Get executable path.
 diff --git a/include/rex/graphics/command_processor.h b/include/rex/graphics/command_processor.h
 index da8e432..ac55b09 100644
 --- a/include/rex/graphics/command_processor.h
@@ -1345,16 +1378,19 @@ index 4d85a2b..81f5a79 100644
                                  bool invalidated_by_gpu);
    typedef void* WatchHandle;
 diff --git a/include/rex/input/device.h b/include/rex/input/device.h
-index 22f7804..0516d28 100644
+index 22f7804..b29617d 100644
 --- a/include/rex/input/device.h
 +++ b/include/rex/input/device.h
-@@ -29,6 +29,9 @@ struct DeviceInfo {
+@@ -29,6 +29,12 @@ struct DeviceInfo {
    std::string guid;
    uint8_t subtype = 0x01;  // XINPUT_DEVSUBTYPE_*
    bool synthetic = false;  // keyboard/mouse emulation or the NOP stand-in
 +  // Local change (pgr4 project, 10/12/2026): a guest user of its own (the keyboard as player N,
 +  // mnk_player), the pads skipping it (SlotAssignment); -1: none.
 +  int32_t user = -1;
++  // Local change (pgr4 project, 20/12/2026): its guide button (Xbox, PS) pressed this many times
++  // since it connected, the title's window in front (GuidePressCount).
++  uint32_t guide_presses = 0;
  };
  
  }  // namespace rex::input
@@ -1374,10 +1410,10 @@ index a318f2c..69699f8 100644
   public:
    void OnDevicesChanged(const std::vector<DeviceInfo>& devices) override;
 diff --git a/include/rex/input/input.h b/include/rex/input/input.h
-index 96520b8..73c6a3b 100644
+index 96520b8..57a25c8 100644
 --- a/include/rex/input/input.h
 +++ b/include/rex/input/input.h
-@@ -15,6 +15,18 @@
+@@ -15,6 +15,26 @@
  
  namespace rex::input {
  
@@ -1387,11 +1423,19 @@ index 96520b8..73c6a3b 100644
 +// Local change (pgr4 project, 05/12/2026): whether a connected controller is a DualSense (SDL's
 +// gamepad type PS5, the DualSense Edge too), the one with adaptive triggers.
 +bool DualSenseConnected();
++// Local change (pgr4 project, 20/12/2026): how many times a DualSense has come over USB since start
++// (its cable plugged, or there already at start).
++uint32_t DualSenseUsbCount();
 +// Local change (pgr4 project, 08/12/2026): how many times a physical controller has left guest
 +// user `user` (the slot the title reads it as) since start. Synthetic devices (the keyboard, the
 +// idle NOP device) are not counted: they keep answering on user 0, so the title itself never sees
 +// player one's pad go.
 +uint32_t PadUnplugCount(uint32_t user);
++// Local change (pgr4 project, 20/12/2026): how many times the guide button (Xbox, PS) of the
++// physical controller on guest user `user` has been pressed since start, the title's window in
++// front. On the console the button opens the guide, the title told by XN_SYS_UI; it never reaches
++// the title's pad state, nor does it here (guide_button).
++uint32_t GuidePressCount(uint32_t user);
 +
  // XInput's published thresholds.
  constexpr int32_t X_INPUT_GAMEPAD_LEFT_THUMB_DEADZONE = 7849;
@@ -1516,7 +1560,7 @@ index 0c27eed..c9791b9 100644
  
  /// Create a default InputSystem with SDL + MnK + NOP drivers.
 diff --git a/include/rex/input/sdl/sdl_input_driver.h b/include/rex/input/sdl/sdl_input_driver.h
-index be1f9b8..acfa965 100644
+index be1f9b8..f7cf7bc 100644
 --- a/include/rex/input/sdl/sdl_input_driver.h
 +++ b/include/rex/input/sdl/sdl_input_driver.h
 @@ -11,12 +11,16 @@
@@ -1574,7 +1618,7 @@ index be1f9b8..acfa965 100644
      X_INPUT_CAPABILITIES caps;
      X_INPUT_STATE state;
      bool state_changed;
-@@ -67,6 +84,58 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
+@@ -67,6 +84,70 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
      DeviceId id;
      // Per pad rather than per guest user, so it survives reassignment.
      KeystrokeState keystroke;
@@ -1587,6 +1631,18 @@ index be1f9b8..acfa965 100644
 +    uint16_t trigger_right;
 +    bool trigger_pending;
 +    bool xinput;  // read through SDL's XInput driver (GUID byte 14 'x'): WGI may vibrate it
++    // Local change (pgr4 project, 20/12/2026, xinput_loss_at_once): its XInput user index (-1
++    // without), XInput's "not connected" answer, and when (SDL_GetTicks) it began and the pad's
++    // state last changed.
++    int xinput_user;
++    bool lost;
++    uint64_t lost_ms;
++    uint64_t change_ms;
++    // Local change (pgr4 project, 20/12/2026, GuidePressCount): the guide button held, its presses
++    // with the title's window in front, and the last press (SDL_GetTicks, 0: none).
++    bool guide_down;
++    uint32_t guide_presses;
++    uint64_t guide_ms;
 +    // Local change (pgr4 project): a DualSense's adaptive triggers (SDL_SendGamepadEffect's
 +    // bytes), sent by Poll when changed, again a second after a refusal; release at closing.
 +    bool ps5;  // SDL_GAMEPAD_TYPE_PS5
@@ -1633,7 +1689,7 @@ index be1f9b8..acfa965 100644
    };
  
    // WindowListener
-@@ -75,35 +144,51 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
+@@ -75,35 +156,51 @@ class SDLInputDriver final : public InputDriver, public rex::ui::WindowListener
    void OnGotFocus(rex::ui::UISetupEvent& e) override;
  
    void HandleEvent(const SDL_Event& event);
@@ -5825,6 +5881,147 @@ index 1ddafd0..eb4a875 100644
      target_link_libraries(rexcore PRIVATE pthread)
  elseif(UNIX)
      target_link_libraries(rexcore PRIVATE pthread rt dl)
+diff --git a/src/core/cvar.cpp b/src/core/cvar.cpp
+index 228728d..6bbe2ae 100644
+--- a/src/core/cvar.cpp
++++ b/src/core/cvar.cpp
+@@ -19,6 +19,7 @@
+ 
+ #include <CLI/CLI.hpp>
+ 
++#include <rex/filesystem.h>
+ #include <rex/cvar.h>
+ #include <rex/logging.h>
+ #include <rex/platform/env.h>
+@@ -636,19 +637,22 @@ std::vector<std::string> Init(int argc, char** argv) {
+   return positional;
+ }
+ 
+-void LoadConfig(const std::filesystem::path& config_path) {
++bool LoadConfig(const std::filesystem::path& config_path) {
+   if (!std::filesystem::exists(config_path)) {
+-    REXLOG_DEBUG("Config file not found: {}", config_path.string());
+-    return;
++    REXLOG_DEBUG("Config file not found: {}", rex::path_text(config_path));
++    return false;
+   }
+ 
+   try {
+-    auto config = toml::parse_file(config_path.string());
++    // toml++ reads a narrow file name as UTF-8 (it widens it on Windows).
++    auto config = toml::parse_file(rex::path_text(config_path));
+     ApplyTomlTable(config, "");
+-    REXLOG_DEBUG("Loaded config from {}", config_path.string());
++    REXLOG_DEBUG("Loaded config from {}", rex::path_text(config_path));
++    return true;
+   } catch (const toml::parse_error& err) {
+-    REXLOG_ERROR("Failed to parse config {}: {}", config_path.string(), err.what());
++    REXLOG_ERROR("Failed to parse config {}: {}", rex::path_text(config_path), err.what());
+   }
++  return false;
+ }
+ 
+ void ApplyEnvironment() {
+@@ -700,12 +704,12 @@ void SaveConfig(const std::filesystem::path& config_path) {
+   try {
+     std::ofstream file(config_path);
+     if (!file) {
+-      REXLOG_ERROR("SaveConfig: failed to open {}", config_path.string());
++      REXLOG_ERROR("SaveConfig: failed to open {}", rex::path_text(config_path));
+       return;
+     }
+     file << "# Auto-generated cvar configuration\n";
+     file << content;
+-    REXLOG_INFO("Saved config to {}", config_path.string());
++    REXLOG_INFO("Saved config to {}", rex::path_text(config_path));
+   } catch (const std::exception& e) {
+     REXLOG_ERROR("SaveConfig: {}", e.what());
+   }
+diff --git a/src/core/filesystem_posix.cpp b/src/core/filesystem_posix.cpp
+index ef5bdf4..c369ba1 100644
+--- a/src/core/filesystem_posix.cpp
++++ b/src/core/filesystem_posix.cpp
+@@ -67,6 +67,19 @@ std::filesystem::path to_path(const std::u16string_view source) {
+   return rex::string::to_utf8(source);
+ }
+ 
++// Local change (pgr4 project, 14/12/2026): a POSIX path is its UTF-8 bytes already.
++bool utf8_paths() {
++  return true;
++}
++
++std::string path_text(const std::filesystem::path& path) {
++  return path.string();
++}
++
++std::filesystem::path text_path(const std::string_view text) {
++  return std::filesystem::path(std::string(text));
++}
++
+ namespace filesystem {
+ 
+ std::filesystem::path GetExecutablePath() {
+diff --git a/src/core/filesystem_win.cpp b/src/core/filesystem_win.cpp
+index c5a2c5d..f2b3a47 100644
+--- a/src/core/filesystem_win.cpp
++++ b/src/core/filesystem_win.cpp
+@@ -18,10 +18,16 @@
+ 
+ #include "platform_win.h"
+ 
++#include <rex/cvar.h>
+ #include <rex/filesystem.h>
+ #include <rex/logging.h>
+ #include <rex/string.h>
+ 
++REXCVAR_DEFINE_BOOL(utf8_paths, true, "Runtime",
++                    "Host paths read from and written as UTF-8 text (pgr4.toml, the command line, "
++                    "toml++, the log); off: the ANSI code page, as before. Read at each use; give it "
++                    "on the command line to cover pgr4.toml's own reading");
++
+ namespace rex {
+ 
+ std::string path_to_utf8(const std::filesystem::path& path) {
+@@ -40,6 +46,18 @@ std::filesystem::path to_path(const std::u16string_view source) {
+   return source;
+ }
+ 
++bool utf8_paths() {
++  return REXCVAR_GET(utf8_paths);
++}
++
++std::string path_text(const std::filesystem::path& path) {
++  return utf8_paths() ? path_to_utf8(path) : path.string();
++}
++
++std::filesystem::path text_path(const std::string_view text) {
++  return utf8_paths() ? to_path(text) : std::filesystem::path(std::string(text));
++}
++
+ namespace filesystem {
+ 
+ std::filesystem::path GetExecutablePath() {
+diff --git a/src/core/logging.cpp b/src/core/logging.cpp
+index e8de147..6265014 100644
+--- a/src/core/logging.cpp
++++ b/src/core/logging.cpp
+@@ -25,6 +25,7 @@
+ 
+ #include <toml++/toml.hpp>
+ 
++#include <rex/filesystem.h>
+ #include <rex/cvar.h>
+ #include <rex/logging.h>
+ #include <rex/platform.h>
+@@ -594,7 +595,7 @@ std::map<std::string, std::string> ParseCategoryLevelsFromConfig(
+     return result;
+ 
+   try {
+-    auto config = toml::parse_file(config_path.string());
++    auto config = toml::parse_file(rex::path_text(config_path));
+     auto* log_table = config["log"].as_table();
+     if (!log_table)
+       return result;
 diff --git a/src/core/mutex.cpp b/src/core/mutex.cpp
 index d639924..31c6ac4 100644
 --- a/src/core/mutex.cpp
@@ -8702,7 +8899,7 @@ index 52e0073..e5e4c6a 100644
    }
  }
 diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
-index 40740ee..76406f0 100644
+index 40740ee..aa4bbf6 100644
 --- a/src/input/input_system.cpp
 +++ b/src/input/input_system.cpp
 @@ -10,7 +10,9 @@
@@ -8723,12 +8920,14 @@ index 40740ee..76406f0 100644
  #include <rex/system/kernel_state.h>
  
  REXCVAR_DEFINE_STRING(input_backend, "sdl", "Input", "Input backend: sdl, xinput")
-@@ -51,8 +54,15 @@ constexpr uint32_t kSyntheticOrdinal = UINT32_MAX;
+@@ -51,8 +54,21 @@ constexpr uint32_t kSyntheticOrdinal = UINT32_MAX;
  // XN_SYS_INPUTDEVICESCHANGED
  constexpr uint32_t kXNotificationSystemInputDevicesChanged = 0x00000012;
  
 +// Local change (pgr4 project, 08/12/2026): see PadUnplugCount.
 +std::atomic<uint32_t> g_pad_unplugs[kMaxGuestUsers]{};
++// Local change (pgr4 project, 20/12/2026): see GuidePressCount.
++std::atomic<uint32_t> g_guide_presses[kMaxGuestUsers]{};
 +
  }  // namespace
  
@@ -8736,13 +8935,22 @@ index 40740ee..76406f0 100644
 +  return user < kMaxGuestUsers ? g_pad_unplugs[user].load(std::memory_order_relaxed) : 0;
 +}
 +
++uint32_t GuidePressCount(uint32_t user) {
++  return user < kMaxGuestUsers ? g_guide_presses[user].load(std::memory_order_relaxed) : 0;
++}
++
  InputSystem::InputSystem(rex::ui::Window* window) : window_(window) {}
  
  InputSystem::~InputSystem() = default;
-@@ -114,6 +124,11 @@ void InputSystem::RefreshDevices() {
+@@ -114,6 +130,16 @@ void InputSystem::RefreshDevices() {
                                   [&](const DeviceInfo& d) { return d.id == seen[i].id; });
      if (existing != devices_.end()) {
        seen[i].ordinal = existing->ordinal;
++      // Local change (pgr4 project, 20/12/2026): GuidePressCount.
++      if (seen[i].guide_presses != existing->guide_presses && !seen[i].synthetic &&
++          seen[i].ordinal < kMaxGuestUsers) {
++        g_guide_presses[seen[i].ordinal].fetch_add(1, std::memory_order_relaxed);
++      }
 +      // Local change (pgr4 project, 10/12/2026): the keyboard moved to another player
 +      // (mnk_player): the users assigned again.
 +      if (existing->user != seen[i].user) {
@@ -8751,7 +8959,7 @@ index 40740ee..76406f0 100644
        continue;
      }
      fresh[i] = true;
-@@ -156,6 +171,11 @@ void InputSystem::RefreshDevices() {
+@@ -156,6 +182,11 @@ void InputSystem::RefreshDevices() {
                       [&](const DeviceInfo& d) { return d.id == old.id; })) {
        active_devices_.Forget(old.id);
        changed = true;
@@ -8763,7 +8971,7 @@ index 40740ee..76406f0 100644
      }
    }
  
-@@ -178,6 +198,106 @@ void InputSystem::RefreshDevices() {
+@@ -178,6 +209,106 @@ void InputSystem::RefreshDevices() {
    if (changed && assignment_) {
      assignment_->OnDevicesChanged(devices_);
    }
@@ -8870,7 +9078,7 @@ index 40740ee..76406f0 100644
  }
  
  InputDriver* InputSystem::DriverForDevice(DeviceId id) {
-@@ -290,9 +410,29 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+@@ -290,9 +421,29 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
      out_state->gamepad.buttons = static_cast<uint16_t>(buttons & ~consumed_buttons_[user_index]);
    }
  
@@ -8900,7 +9108,7 @@ index 40740ee..76406f0 100644
  X_RESULT InputSystem::GetStateForUI(uint32_t user_index, X_INPUT_STATE* out_state) {
    SCOPE_profile_cpu_f("hid");
    if (!assignment_) {
-@@ -365,6 +505,7 @@ void InputSystem::ToggleVibration() {
+@@ -365,6 +516,7 @@ void InputSystem::ToggleVibration() {
    X_INPUT_VIBRATION silence = {};
    for (uint32_t user_index = 0; user_index < kMaxGuestUsers; user_index++) {
      SetState(user_index, &silence);
@@ -8908,7 +9116,7 @@ index 40740ee..76406f0 100644
    }
  }
  
-@@ -426,6 +567,18 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
+@@ -426,6 +578,18 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
    assignment_->DevicesForUser(user_index, ids);
  
    const X_INPUT_VIBRATION modified = ModifyVibrationLevel(vibration);
@@ -8927,7 +9135,7 @@ index 40740ee..76406f0 100644
  
    // Every pad on this user belongs to the same player, so all of them buzz.
    // Only pads decide the result: synthetic devices accept any vibration and
-@@ -441,7 +594,8 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
+@@ -441,7 +605,8 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
        continue;
      }
      X_INPUT_VIBRATION per_device = modified;
@@ -8937,7 +9145,7 @@ index 40740ee..76406f0 100644
      if (info->synthetic) {
        any_synthetic = true;
        continue;
-@@ -459,6 +613,23 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
+@@ -459,6 +624,23 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
    return any_synthetic ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
  }
  
@@ -8961,7 +9169,7 @@ index 40740ee..76406f0 100644
  X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
                                     X_INPUT_KEYSTROKE* out_keystroke) {
    SCOPE_profile_cpu_f("hid");
-@@ -523,3 +694,58 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
+@@ -523,3 +705,58 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
  }
  
  }  // namespace rex::input
@@ -9052,10 +9260,10 @@ index 3d2c378..d1ecbaa 100644
  }
  
 diff --git a/src/input/sdl/sdl_input_driver.cpp b/src/input/sdl/sdl_input_driver.cpp
-index 57f65c4..077ffae 100644
+index 57f65c4..69c739a 100644
 --- a/src/input/sdl/sdl_input_driver.cpp
 +++ b/src/input/sdl/sdl_input_driver.cpp
-@@ -9,9 +9,12 @@
+@@ -9,30 +9,130 @@
   * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
   */
  
@@ -9068,7 +9276,10 @@ index 57f65c4..077ffae 100644
  #include <filesystem>
  #include <string_view>
  
-@@ -21,18 +24,97 @@
++#include <rex/filesystem.h>
+ #include <rex/assert.h>
+ #include <rex/chrono/clock.h>
+ #include <rex/cvar.h>
  #include <rex/input/flags.h>
  #include <rex/input/sdl/sdl_input_driver.h>
  #include <rex/logging.h>
@@ -9076,6 +9287,8 @@ index 57f65c4..077ffae 100644
  #include <rex/ui/virtual_key.h>
  
 +#ifdef _WIN32
++#include <windows.h>
++#include <xinput.h>
 +#include "wgi_vibration.h"
 +#else
 +namespace rex::input::sdl {
@@ -9090,6 +9303,18 @@ index 57f65c4..077ffae 100644
 +// UpdatePlayStationLayout), or PlayStation's whatever it is (for testing without one).
 +REXCVAR_DEFINE_BOOL(force_playstation_layout, false, "Input",
 +                    "Show the PlayStation button icons whatever the controller");
++
++// Local change (pgr4 project, 20/12/2026, Tazz: the pause menu comes much later for an Xbox
++// controller gone than for a DualSense). SDL reads a DualSense itself and lets it go at the first
++// failed read (SDL_hidapi_ps5.c). An XInput pad goes only when SDL lists the devices again: at
++// Windows' notice, then 300 ms and 2 s after it (SDL_windowsjoystick.c,
++// SDL_PrivateJoystickDetectProc), and XInputGetState's ERROR_DEVICE_NOT_CONNECTED in between is
++// ignored (SDL_xinputjoystick.c, SDL_XINPUT_JoystickUpdate). At that answer the pad is out of the
++// guest's devices at once, and back if XInput answers for it again before SDL closes it. Read at
++// each Poll.
++REXCVAR_DEFINE_BOOL(xinput_loss_at_once, true, "Input",
++                    "Xbox controllers: disconnected for the game as soon as XInput says so, not at "
++                    "SDL's next listing of the devices, up to 2 s later (Windows)");
 +
 +// Local change (pgr4 project, 04/12/2026, issue 43): the Xbox controllers SDL reads through
 +// XInput get their four motors, the impulse triggers' too, through Windows.Gaming.Input
@@ -9134,6 +9359,9 @@ index 57f65c4..077ffae 100644
 +// gamepad type PS5 (ControllerState::ps5), updated with the layout at each pad added or removed.
 +std::atomic<bool> g_dualsense_connected{false};
 +bool DualSenseConnected() { return g_dualsense_connected.load(std::memory_order_relaxed); }
++// Local change (pgr4 project, 20/12/2026): see input.h.
++std::atomic<uint32_t> g_dualsense_usb{0};
++uint32_t DualSenseUsbCount() { return g_dualsense_usb.load(std::memory_order_relaxed); }
 +
 +bool PlayStationLayout() {
 +  return REXCVAR_GET(force_playstation_layout) ||
@@ -9166,7 +9394,7 @@ index 57f65c4..077ffae 100644
  const char* JoystickTypeName(SDL_JoystickType t) {
    switch (t) {
      case SDL_JOYSTICK_TYPE_UNKNOWN:
-@@ -152,6 +234,52 @@ uint8_t GamepadSubType(SDL_Gamepad* gamepad) {
+@@ -152,6 +252,52 @@ uint8_t GamepadSubType(SDL_Gamepad* gamepad) {
    return SdlTypeToXInputSubType(SDL_GetJoystickType(SDL_GetGamepadJoystick(gamepad)),
                                  SDL_GetGamepadName(gamepad));
  }
@@ -9219,7 +9447,7 @@ index 57f65c4..077ffae 100644
  
  }  // namespace
  
-@@ -159,12 +287,12 @@ SDLInputDriver::SDLInputDriver(rex::ui::Window* window, size_t window_z_order)
+@@ -159,12 +305,12 @@ SDLInputDriver::SDLInputDriver(rex::ui::Window* window, size_t window_z_order)
      : InputDriver(window, window_z_order),
        sdl_events_initialized_(false),
        SDL_Gamepad_initialized_(false),
@@ -9235,7 +9463,7 @@ index 57f65c4..077ffae 100644
  
  X_STATUS SDLInputDriver::Setup() {
    if (!TestSDLVersion()) {
-@@ -187,36 +315,32 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
+@@ -187,40 +333,36 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
        sdl_events_initialized_ = true;
        pending_events_.reserve(64);
  
@@ -9284,7 +9512,12 @@ index 57f65c4..077ffae 100644
  
        // Load custom controller mappings if available
        if (!REXCVAR_GET(hid_mappings_file).empty()) {
-@@ -235,6 +359,11 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
+-        std::filesystem::path mappings_path(REXCVAR_GET(hid_mappings_file));
++        const std::filesystem::path mappings_path = rex::text_path(REXCVAR_GET(hid_mappings_file));
+         if (!std::filesystem::exists(mappings_path)) {
+           REXLOG_WARN("SDL GameControllerDB: file '{}' does not exist.",
+                       REXCVAR_GET(hid_mappings_file));
+@@ -235,6 +377,11 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
            }
          }
        }
@@ -9296,7 +9529,7 @@ index 57f65c4..077ffae 100644
        REXLOG_INFO("SDL input driver initialized successfully");
      });
    }
-@@ -243,19 +372,40 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
+@@ -243,19 +390,40 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
  void SDLInputDriver::OnClosing(rex::ui::UIEvent&) {
    if (attached_window_) {
      attached_window_->RemoveListener(this);
@@ -9344,7 +9577,7 @@ index 57f65c4..077ffae 100644
        SDL_QuitSubSystem(SDL_INIT_EVENTS);
        sdl_events_initialized_ = false;
      }
-@@ -273,18 +423,14 @@ void SDLInputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {
+@@ -273,19 +441,19 @@ void SDLInputDriver::EnumerateDevices(std::vector<DeviceInfo>& out) {
      return;
    }
  
@@ -9352,6 +9585,9 @@ index 57f65c4..077ffae 100644
 +  std::lock_guard<std::mutex> guard(controllers_mutex_);
  
    for (const auto& controller : controllers_) {
++    if (controller.lost) {
++      continue;
++    }
      DeviceInfo info;
      info.id = controller.id;
 -    const char* name = SDL_GetGamepadName(controller.sdl);
@@ -9365,9 +9601,11 @@ index 57f65c4..077ffae 100644
 +    info.guid = controller.guid;
 +    info.subtype = controller.subtype;
      info.synthetic = false;
++    info.guide_presses = controller.guide_presses;
      out.push_back(info);
    }
-@@ -297,19 +443,13 @@ X_RESULT SDLInputDriver::GetDeviceCapabilities(DeviceId id, uint32_t flags,
+ }
+@@ -297,19 +465,13 @@ X_RESULT SDLInputDriver::GetDeviceCapabilities(DeviceId id, uint32_t flags,
      return X_ERROR_BAD_ARGUMENTS;
    }
  
@@ -9388,7 +9626,7 @@ index 57f65c4..077ffae 100644
    std::memcpy(out_caps, &controller->caps, sizeof(*out_caps));
  
    return X_ERROR_SUCCESS;
-@@ -320,11 +460,7 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+@@ -320,11 +482,7 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
  
    auto is_active = this->is_active();
  
@@ -9401,7 +9639,7 @@ index 57f65c4..077ffae 100644
  
    auto controller = FindController(id);
    if (!controller) {
-@@ -351,22 +487,87 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
+@@ -351,22 +509,87 @@ X_RESULT SDLInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state) {
  X_RESULT SDLInputDriver::SetDeviceVibration(DeviceId id, X_INPUT_VIBRATION* vibration) {
    assert(sdl_events_initialized_ && SDL_Gamepad_initialized_);
  
@@ -9440,14 +9678,7 @@ index 57f65c4..077ffae 100644
 +  controller->title_raw = raw;
 +  controller->vibration_pending = true;
 +}
- 
--  // XInput vibration holds until the guest changes it, but SDL rumble expires,
--  // and a zero duration expires on the next SDL_UpdateJoysticks. Arm it for
--  // SDL's maximum instead; each call cancels the previous effect anyway.
--  return SDL_RumbleGamepad(controller->sdl, vibration->left_motor_speed,
--                           vibration->right_motor_speed, kRumbleDurationMs)
--             ? X_ERROR_SUCCESS
--             : X_ERROR_FUNCTION_FAILED;
++
 +// Local change (pgr4 project, 06/12/2026): see the driver's interface. Custom Shaders Patch 0.3.1
 +// (dwrite.dll 0x18144AB50) builds its DualSense report with byte 0 = 0xFD while its haptics audio
 +// stream runs (0x182698C3D set to 0 at 0x180E5EF83 once the stream starts) and 0xFF otherwise:
@@ -9475,7 +9706,14 @@ index 57f65c4..077ffae 100644
 +  controller->trigger_right = right;
 +  controller->trigger_pending = true;
 +}
-+
+ 
+-  // XInput vibration holds until the guest changes it, but SDL rumble expires,
+-  // and a zero duration expires on the next SDL_UpdateJoysticks. Arm it for
+-  // SDL's maximum instead; each call cancels the previous effect anyway.
+-  return SDL_RumbleGamepad(controller->sdl, vibration->left_motor_speed,
+-                           vibration->right_motor_speed, kRumbleDurationMs)
+-             ? X_ERROR_SUCCESS
+-             : X_ERROR_FUNCTION_FAILED;
 +// Local change (pgr4 project, 04/12/2026, issue 43): a trigger packet is sent only to a PS5
 +// pad and only when it changed.
 +void SDLInputDriver::SetDeviceTriggerEffect(DeviceId id, const uint8_t* effect,
@@ -9500,7 +9738,7 @@ index 57f65c4..077ffae 100644
  }
  
  X_RESULT SDLInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
-@@ -424,11 +625,7 @@ X_RESULT SDLInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
+@@ -424,11 +647,7 @@ X_RESULT SDLInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
  
    auto is_active = this->is_active();
  
@@ -9513,7 +9751,7 @@ index 57f65c4..077ffae 100644
  
    auto controller = FindController(id);
    if (!controller) {
-@@ -512,65 +709,321 @@ X_RESULT SDLInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
+@@ -512,65 +731,372 @@ X_RESULT SDLInputDriver::GetDeviceKeystroke(DeviceId id, uint32_t flags,
  }
  
  void SDLInputDriver::HandleEvent(const SDL_Event& event) {
@@ -9546,27 +9784,48 @@ index 57f65c4..077ffae 100644
 +    poll_stop_->Set();
 +    poll_thread_.join();
    }
--
++}
+ 
 -  // Buffer only - no controllers_mutex_ acquisition here.
 -  // This breaks the lock ordering inversion between controllers_mutex_ and
 -  // SDL's internal joystick lock that caused deadlocks.
 -  std::lock_guard<std::mutex> guard(event_queue_mutex_);
 -  pending_events_.push_back(event);
++#ifdef _WIN32
++namespace {
++// XInput's own word on a user index, from the library SDL loads (SDL_xinput.c, the same order).
++bool XInputSaysNotConnected(int user) {
++  using GetStateFn = DWORD(WINAPI*)(DWORD, XINPUT_STATE*);
++  static const GetStateFn get_state = [] {
++    for (const wchar_t* dll : {L"XInput1_4.dll", L"XInput1_3.dll", L"XInput9_1_0.dll"}) {
++      if (const HMODULE module = LoadLibraryW(dll)) {
++        return reinterpret_cast<GetStateFn>(GetProcAddress(module, "XInputGetState"));
++      }
++    }
++    return GetStateFn(nullptr);
++  }();
++  XINPUT_STATE state = {};
++  return get_state && get_state(static_cast<DWORD>(user), &state) == ERROR_DEVICE_NOT_CONNECTED;
  }
- 
--std::unique_lock<std::mutex> SDLInputDriver::DrainAndLock() {
--  std::vector<SDL_Event> events;
++}  // namespace
++#endif
++
 +void SDLInputDriver::Poll() {
 +  // Reading a pad can be slow device I/O (under Wine a HID read is several wineserver and
 +  // winedevice round trips, ~0.7 ms in all for the Deck's own controller), which the guest
 +  // thread must not wait on: its reads take the state this left, at most kPollInterval old.
 +  SDL_UpdateJoysticks();
-+
+ 
+-std::unique_lock<std::mutex> SDLInputDriver::DrainAndLock() {
+-  std::vector<SDL_Event> events;
    {
      std::lock_guard<std::mutex> guard(event_queue_mutex_);
 -    events.swap(pending_events_);
 +    device_events_.swap(pending_events_);
-+  }
+   }
+-  std::unique_lock<std::mutex> guard(controllers_mutex_);
+-  for (const auto& event : events) {
+-    ProcessEventLocked(event);
 +  for (const SDL_Event& event : device_events_) {
 +    if (event.type == SDL_EVENT_JOYSTICK_ADDED) {
 +      LogJoystickAdded(event.jdevice.which);
@@ -9576,9 +9835,7 @@ index 57f65c4..077ffae 100644
 +      RemoveController(event.gdevice.which);
 +    }
    }
--  std::unique_lock<std::mutex> guard(controllers_mutex_);
--  for (const auto& event : events) {
--    ProcessEventLocked(event);
+-  return guard;
 +  device_events_.clear();
 +
 +  {
@@ -9596,7 +9853,39 @@ index 57f65c4..077ffae 100644
 +      if (std::memcmp(&pad, &controller.state.gamepad, sizeof(pad)) != 0) {
 +        controller.state.gamepad = pad;
 +        controller.state_changed = true;
++        controller.change_ms = now_ms;
 +      }
++      // Local change (pgr4 project, 20/12/2026): GuidePressCount.
++      const bool guide = SDL_GetGamepadButton(controller.sdl, SDL_GAMEPAD_BUTTON_GUIDE);
++      if (guide && !controller.guide_down) {
++        controller.guide_ms = now_ms;
++        if (controller.is_active) ++controller.guide_presses;
++        REXLOG_INFO("SDL pad {} (\"{}\"): guide button pressed{}", controller.instance_id,
++                    controller.name, controller.is_active ? "" : " (the title's window not in front)");
++      } else if (!guide && controller.guide_down) {
++        REXLOG_INFO("SDL pad {} (\"{}\"): guide button released after {} ms", controller.instance_id,
++                    controller.name, now_ms - controller.guide_ms);
++      }
++      controller.guide_down = guide;
++#ifdef _WIN32
++      // xinput_loss_at_once. A state changed at this Poll is the pad's answer already.
++      const bool lost = controller.xinput_user >= 0 && controller.change_ms != now_ms &&
++                        REXCVAR_GET(xinput_loss_at_once) &&
++                        XInputSaysNotConnected(controller.xinput_user);
++      if (lost != controller.lost) {
++        controller.lost = lost;
++        if (lost) {
++          controller.lost_ms = now_ms;
++          REXLOG_INFO("SDL pad {} (\"{}\"): XInput says user {} is not connected, {} ms after its "
++                      "last change: out of the game at once",
++                      controller.instance_id, controller.name, controller.xinput_user,
++                      now_ms - controller.change_ms);
++        } else {
++          REXLOG_INFO("SDL pad {} (\"{}\"): XInput answers again after {} ms: back in the game",
++                      controller.instance_id, controller.name, now_ms - controller.lost_ms);
++        }
++      }
++#endif
 +      // Drivers report some of what the capabilities hold, such as the power state, only some
 +      // time after the pad connects.
 +      controller.caps = ReadCapabilities(controller.sdl, controller.subtype);
@@ -9609,8 +9898,7 @@ index 57f65c4..077ffae 100644
 +        controller.trigger_pending = false;
 +      }
 +    }
-   }
--  return guard;
++  }
 +#ifdef _WIN32
 +  // Local change (pgr4 project): the XInput pads' four motors through Windows.Gaming.Input.
 +  const bool wgi_on = REXCVAR_GET(vibration_wgi);
@@ -9878,7 +10166,7 @@ index 57f65c4..077ffae 100644
    const char* name = SDL_GetJoystickNameForID(id);
    char guid_text[33] = {};
    SDL_GUIDToString(SDL_GetJoystickGUIDForID(id), guid_text, static_cast<int>(sizeof(guid_text)));
-@@ -588,17 +1041,50 @@ void SDLInputDriver::OnJoystickDeviceAddedLocked(const SDL_Event& event) {
+@@ -588,17 +1114,61 @@ void SDLInputDriver::OnJoystickDeviceAddedLocked(const SDL_Event& event) {
    }
  }
  
@@ -9911,6 +10199,15 @@ index 57f65c4..077ffae 100644
 +  // Local change (pgr4 project): read through SDL's XInput driver, as SDL_IsJoystickXInput
 +  // tells it (SDL_joystick.c: the GUID's byte 14 is 'x').
 +  controller.xinput = SDL_GetJoystickGUID(joystick).data[14] == 'x';
++  // Its XInput user index, from the path SDL gives it (SDL_xinputjoystick.c, "XInput#%u").
++  controller.xinput_user = -1;
++  const char* path = SDL_GetGamepadPath(gamepad);
++  constexpr std::string_view kXInputPath = "XInput#";
++  if (controller.xinput && path && std::string_view(path).starts_with(kXInputPath)) {
++    const char user = path[kXInputPath.size()];
++    if (user >= '0' && user <= '3') controller.xinput_user = user - '0';
++  }
++  controller.change_ms = SDL_GetTicks();
 +  // Adaptive triggers for a PS5 pad alone.
 +  controller.ps5 = SDL_GetGamepadType(gamepad) == SDL_GAMEPAD_TYPE_PS5;
 +  controller.subtype = GamepadSubType(gamepad);
@@ -9922,6 +10219,8 @@ index 57f65c4..077ffae 100644
 +    const uint16_t product = SDL_GetGamepadProduct(gamepad);
 +    controller.enhanced_rumble = product == 0x0DF2 || firmware == 0 || firmware >= 0x0224;
 +    const SDL_JoystickConnectionState link = SDL_GetGamepadConnectionState(gamepad);
++    if (link == SDL_JOYSTICK_CONNECTION_WIRED)
++      g_dualsense_usb.fetch_add(1, std::memory_order_relaxed);
 +    REXLOG_INFO(
 +        "SDL OnControllerDeviceAdded: PS5 pad \"{}\": firmware 0x{:04X}{}, {}, SDL's motors {}",
 +        controller.name, firmware, firmware == 0 ? " (not read)" : "",
@@ -9938,7 +10237,7 @@ index 57f65c4..077ffae 100644
    REXLOG_INFO(
        "SDL OnControllerDeviceAdded: \"{}\", "
        "JoystickType({}), "
-@@ -607,165 +1093,104 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
+@@ -607,165 +1177,115 @@ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
        "VendorID(0x{:04X}), "
        "ProductID(0x{:04X}), "
        "GUID({})",
@@ -9952,6 +10251,8 @@ index 57f65c4..077ffae 100644
 +  controller.caps = ReadCapabilities(gamepad, controller.subtype);
 +  controller.state.gamepad = ReadGamepad(gamepad);
 +  controller.state_changed = true;  // XInput starts with packet_number = 1
++  // Held as it connects (the press that turned it on): not a press.
++  controller.guide_down = SDL_GetGamepadButton(gamepad, SDL_GAMEPAD_BUTTON_GUIDE);
 +  controller.id = static_cast<DeviceId>(next_device_id_++);
 +  const DeviceId id = controller.id;
 +  size_t ordinal;
@@ -10004,7 +10305,16 @@ index 57f65c4..077ffae 100644
 +                  instance_id);
 +      return;
 +    }
-+    REXLOG_INFO("SDL OnControllerDeviceRemoved: \"{}\", GUID({}).", it->name, it->guid);
++    const uint64_t now_ms = SDL_GetTicks();
++    REXLOG_INFO("SDL OnControllerDeviceRemoved: \"{}\", GUID({}), {} ms after its last change{}{}.",
++                it->name, it->guid, now_ms - it->change_ms,
++                it->guide_ms ? fmt::format(", {} ms after its guide button was pressed{}",
++                                           now_ms - it->guide_ms, it->guide_down ? " (held)" : "")
++                             : std::string(),
++                !it->xinput ? std::string()
++                : it->lost  ? fmt::format(", out of the game {} ms before (XInput user {})",
++                                          now_ms - it->lost_ms, it->xinput_user)
++                            : fmt::format(", XInput had not said so (user {})", it->xinput_user));
 +    gamepad = it->sdl;
 +    controllers_.erase(it);
    }
@@ -10180,7 +10490,7 @@ index 57f65c4..077ffae 100644
  }
  
  SDLInputDriver::ControllerState* SDLInputDriver::FindController(DeviceId id) {
-@@ -780,28 +1205,16 @@ SDLInputDriver::ControllerState* SDLInputDriver::FindController(DeviceId id) {
+@@ -780,28 +1300,16 @@ SDLInputDriver::ControllerState* SDLInputDriver::FindController(DeviceId id) {
    return nullptr;
  }
  
@@ -10211,7 +10521,7 @@ index 57f65c4..077ffae 100644
    if (SDL_GetJoystickConnectionState(joystick) == SDL_JOYSTICK_CONNECTION_WIRELESS) {
      cap_flags |= X_INPUT_CAPS_WIRELESS;
    } else {
-@@ -818,16 +1231,16 @@ void SDLInputDriver::UpdateXCapabilities(ControllerState& state) {
+@@ -818,16 +1326,16 @@ void SDLInputDriver::UpdateXCapabilities(ControllerState& state) {
        SDL_GAMEPAD_BUTTON_START,     SDL_GAMEPAD_BUTTON_BACK,      SDL_GAMEPAD_BUTTON_DPAD_UP,
        SDL_GAMEPAD_BUTTON_DPAD_DOWN, SDL_GAMEPAD_BUTTON_DPAD_LEFT, SDL_GAMEPAD_BUTTON_DPAD_RIGHT,
    };
@@ -10232,7 +10542,7 @@ index 57f65c4..077ffae 100644
    c.flags = cap_flags;
    c.gamepad.buttons = 0xF3FF | (REXCVAR_GET(guide_button) ? X_INPUT_GAMEPAD_GUIDE : 0x0);
    c.gamepad.left_trigger = 0xFF;
-@@ -838,18 +1251,7 @@ void SDLInputDriver::UpdateXCapabilities(ControllerState& state) {
+@@ -838,18 +1346,7 @@ void SDLInputDriver::UpdateXCapabilities(ControllerState& state) {
    c.gamepad.thumb_ry = static_cast<int16_t>(0xFFFFu);
    c.vibration.left_motor_speed = 0xFFFFu;
    c.vibration.right_motor_speed = 0xFFFFu;
@@ -13022,6 +13332,138 @@ index 05979a3..a836563 100644
  
      # XAM services
      xam/app_manager.cpp
+diff --git a/src/system/achievement_manager.cpp b/src/system/achievement_manager.cpp
+index f4e0efd..f604dda 100644
+--- a/src/system/achievement_manager.cpp
++++ b/src/system/achievement_manager.cpp
+@@ -9,6 +9,7 @@
+  *              See LICENSE file in the project root for full license text.
+  */
+ 
++#include <rex/filesystem.h>
+ #include <rex/system/achievement_manager.h>
+ 
+ #include <algorithm>
+@@ -77,10 +78,12 @@ void AchievementManager::ReplaceAchievements(std::vector<AchievementInfo> achiev
+ 
+ bool AchievementManager::LoadMetadataFile(const std::filesystem::path& path) {
+   try {
+-    auto table = toml::parse_file(path.string());
++    // toml++ reads a narrow file name as UTF-8 (it widens it on Windows).
++    auto table = toml::parse_file(rex::path_text(path));
+     const auto* entries = table["achievements"].as_array();
+     if (!entries) {
+-      REXSYS_WARN("Achievement metadata has no [[achievements]] entries: {}", path.string());
++      REXSYS_WARN("Achievement metadata has no [[achievements]] entries: {}",
++                  rex::path_text(path));
+       return false;
+     }
+ 
+@@ -104,10 +107,10 @@ bool AchievementManager::LoadMetadataFile(const std::filesystem::path& path) {
+         ++loaded;
+       }
+     }
+-    REXSYS_DEBUG("Loaded achievements.toml: {} entries from {}", loaded, path.string());
++    REXSYS_DEBUG("Loaded achievements.toml: {} entries from {}", loaded, rex::path_text(path));
+     return true;
+   } catch (const toml::parse_error& error) {
+-    REXSYS_WARN("Failed to parse {}: {}", path.string(), error.what());
++    REXSYS_WARN("Failed to parse {}: {}", rex::path_text(path), error.what());
+     return false;
+   }
+ }
+@@ -228,7 +231,7 @@ void AchievementManager::LoadUnlockState() {
+ 
+   bool migrated = false;
+   try {
+-    auto table = toml::parse_file(save_path.string());
++    auto table = toml::parse_file(rex::path_text(save_path));
+     std::lock_guard lock(mutex_);
+     if (const auto* unlocked = table["unlocked"].as_table()) {
+       for (const auto& [key, value] : *unlocked) {
+@@ -253,15 +256,15 @@ void AchievementManager::LoadUnlockState() {
+     }
+     if (!unlocked_achievements_.empty()) {
+       REXSYS_DEBUG("Loaded {} persisted unlocks from {}", unlocked_achievements_.size(),
+-                   save_path.string());
++                   rex::path_text(save_path));
+     }
+   } catch (const std::exception& error) {
+-    REXSYS_WARN("Failed to parse unlock save {}: {}", save_path.string(), error.what());
++    REXSYS_WARN("Failed to parse unlock save {}: {}", rex::path_text(save_path), error.what());
+     return;
+   }
+ 
+   if (migrated) {
+-    REXSYS_DEBUG("Migrating legacy achievement save format: {}", save_path.string());
++    REXSYS_DEBUG("Migrating legacy achievement save format: {}", rex::path_text(save_path));
+     SaveUnlockState();
+   }
+ }
+@@ -285,7 +288,7 @@ void AchievementManager::SaveUnlockState() const {
+     std::filesystem::create_directories(save_path.parent_path(), ec);
+   }
+   if (ec) {
+-    REXSYS_WARN("Achievement save: cannot create {}: {}", save_path.parent_path().string(),
++    REXSYS_WARN("Achievement save: cannot create {}: {}", rex::path_text(save_path.parent_path()),
+                 ec.message());
+     return;
+   }
+@@ -300,7 +303,7 @@ void AchievementManager::SaveUnlockState() const {
+   {
+     std::ofstream file(temporary_path, std::ios::binary);
+     if (!file) {
+-      REXSYS_WARN("Achievement save: cannot write {}", temporary_path.string());
++      REXSYS_WARN("Achievement save: cannot write {}", rex::path_text(temporary_path));
+       return;
+     }
+     file << content;
+diff --git a/src/system/gpu_plugin_loader.cpp b/src/system/gpu_plugin_loader.cpp
+index 754fa13..48b1296 100644
+--- a/src/system/gpu_plugin_loader.cpp
++++ b/src/system/gpu_plugin_loader.cpp
+@@ -60,13 +60,13 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
+     REXSYS_ERROR(
+         "GPU plugin '{}' not found at {}. Stage it next to the executable "
+         "(GPU_PLUGINS {} in rexglue_configure_target).",
+-        name, path.string(), name);
++        name, rex::path_text(path), name);
+     return nullptr;
+   }
+ 
+   platform::DynamicLibrary library;
+   if (!library.Load(path, platform::SymbolResolution::kImmediate)) {
+-    REXSYS_ERROR("GPU plugin '{}' failed to load: {}", name, path.string());
++    REXSYS_ERROR("GPU plugin '{}' failed to load: {}", name, rex::path_text(path));
+     return nullptr;
+   }
+ 
+@@ -74,14 +74,14 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
+   auto create_fn = library.GetSymbol<GpuCreateFn>(kGpuCreateSymbol);
+   if (!abi_version_fn || !create_fn) {
+     REXSYS_ERROR("GPU plugin '{}' is not a rexglue GPU plugin (missing {} / {} exports): {}", name,
+-                 kGpuAbiVersionSymbol, kGpuCreateSymbol, path.string());
++                 kGpuAbiVersionSymbol, kGpuCreateSymbol, rex::path_text(path));
+     return nullptr;
+   }
+ 
+   uint32_t plugin_abi = abi_version_fn();
+   if (plugin_abi != kGpuPluginAbiVersion) {
+     REXSYS_ERROR("GPU plugin '{}' has ABI version {}, host expects {}: {}", name, plugin_abi,
+-                 kGpuPluginAbiVersion, path.string());
++                 kGpuPluginAbiVersion, rex::path_text(path));
+     return nullptr;
+   }
+ 
+@@ -98,7 +98,7 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
+   }
+ 
+   LoadedPlugins().push_back(std::move(library));
+-  REXSYS_DEBUG("GPU plugin '{}' loaded ({})", name, path.filename().string());
++  REXSYS_DEBUG("GPU plugin '{}' loaded ({})", name, rex::path_text(path.filename()));
+   return std::unique_ptr<IGraphicsSystem>(graphics_system);
+ }
+ 
 diff --git a/src/system/kernel_state.cpp b/src/system/kernel_state.cpp
 index 697399c..3db5bca 100644
 --- a/src/system/kernel_state.cpp
@@ -13135,6 +13577,45 @@ index 2b93005..b6d7859 100644
 +                                        is_write);
      }
      return false;
+   }
+diff --git a/src/system/runtime.cpp b/src/system/runtime.cpp
+index c10694c..c867151 100644
+--- a/src/system/runtime.cpp
++++ b/src/system/runtime.cpp
+@@ -9,6 +9,7 @@
+  *              See LICENSE file in the project root for full license text.
+  */
+ 
++#include <rex/filesystem.h>
+ #include <rex/chrono/clock.h>
+ #include <rex/cvar.h>
+ #include <rex/filesystem/devices/host_path_device.h>
+@@ -299,7 +300,7 @@ bool Runtime::SetupVfs() {
+ 
+   auto abs_game_root = std::filesystem::absolute(game_data_root_);
+   if (!std::filesystem::exists(abs_game_root)) {
+-    REXSYS_ERROR("Runtime::SetupVfs: game_data_root does not exist: {}", abs_game_root.string());
++    REXSYS_ERROR("Runtime::SetupVfs: game_data_root does not exist: {}", rex::path_text(abs_game_root));
+     return false;
+   }
+ 
+@@ -315,7 +316,7 @@ bool Runtime::SetupVfs() {
+     REXSYS_ERROR("Runtime::SetupVfs: Failed to register host path device");
+     return false;
+   }
+-  REXSYS_DEBUG("  Mounted {} at {}", abs_game_root.string(), mount_path);
++  REXSYS_DEBUG("  Mounted {} at {}", rex::path_text(abs_game_root), mount_path);
+ 
+   // Register symbolic links for game: and D:
+   file_system_->RegisterSymbolicLink("game:", mount_path);
+@@ -331,7 +332,7 @@ bool Runtime::SetupVfs() {
+           std::make_unique<rex::filesystem::HostPathDevice>(update_mount, abs_update_root, true);
+       if (update_device->Initialize() && file_system_->RegisterDevice(std::move(update_device))) {
+         file_system_->RegisterSymbolicLink("update:", update_mount);
+-        REXSYS_DEBUG("  Mounted {} at update:", abs_update_root.string());
++        REXSYS_DEBUG("  Mounted {} at update:", rex::path_text(abs_update_root));
+       }
+     }
    }
 diff --git a/src/system/user_module.cpp b/src/system/user_module.cpp
 index 171546f..7173023 100644
@@ -14307,7 +14788,7 @@ index e886a88..13d9493 100644
        ImGui::TextColored(title_color, "%s", a.label.c_str());
  
 diff --git a/src/ui/presenter.cpp b/src/ui/presenter.cpp
-index 7360ed9..ad0b781 100644
+index 7360ed9..5d2ecef 100644
 --- a/src/ui/presenter.cpp
 +++ b/src/ui/presenter.cpp
 @@ -12,6 +12,7 @@
@@ -14380,8 +14861,17 @@ index 7360ed9..ad0b781 100644
        // Make outdated if previously optimal, now suboptimal, but don't cause
        // the connection to become outdated if it has been suboptimal from the
        // very beginning.
+@@ -1648,7 +1681,7 @@ void Presenter::DXGIUITickThread() {
+     {
+       Microsoft::WRL::ComPtr<IDXGIOutput> dxgi_output = dxgi_ui_tick_output_;
+       dxgi_ui_tick_lock.unlock();
+-      wait_succeeded = SUCCEEDED(dxgi_ui_tick_output_->WaitForVBlank());
++      wait_succeeded = SUCCEEDED(dxgi_output->WaitForVBlank());
+     }
+     dxgi_ui_tick_lock.lock();
+     if (wait_succeeded) {
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
-index 9ff54e8..099d2c1 100644
+index 9ff54e8..83c5a4f 100644
 --- a/src/ui/rex_app.cpp
 +++ b/src/ui/rex_app.cpp
 @@ -28,14 +28,20 @@
@@ -14405,7 +14895,7 @@ index 9ff54e8..099d2c1 100644
  #include <rex/system/xthread.h>
  #include <rex/ui/graphics_provider.h>
  #include <rex/ui/keybinds.h>
-@@ -53,8 +59,74 @@ REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
+@@ -53,8 +59,111 @@ REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
                        "GPU emulation")
      .lifecycle(rex::cvar::Lifecycle::kInitOnly);
  
@@ -14460,7 +14950,8 @@ index 9ff54e8..099d2c1 100644
 +      REXLOG_INFO("Installed content package {} ({})", file_name,
 +                  string::to_utf8(metadata.display_name(system::XLanguage::kEnglish)));
 +    } else {
-+      REXLOG_ERROR("Installing content package {} failed: {:08X}", entry.path().string(), result);
++      REXLOG_ERROR("Installing content package {} failed: {:08X}", rex::path_text(entry.path()),
++                   result);
 +    }
 +  }
 +}
@@ -14470,17 +14961,53 @@ index 9ff54e8..099d2c1 100644
 +                            const std::filesystem::path& game_data_root) {
 +  const std::string root_cvar = REXCVAR_GET(content_root);
 +  InstallContentPackagesIn(kernel_state, root_cvar.empty() ? game_data_root / "Content"
-+                                                           : std::filesystem::path(root_cvar));
++                                                           : rex::text_path(root_cvar));
 +  if (const std::string dlc = REXCVAR_GET(dlc_root); !dlc.empty())
-+    InstallContentPackagesIn(kernel_state, std::filesystem::path(dlc));
++    InstallContentPackagesIn(kernel_state, rex::text_path(dlc));
 +}
 +
 +}  // namespace
 +
++// Local change (pgr4 project, 14/12/2026): the folders a start uses, in the log when one of them
++// has a character outside ASCII or one was not found or read (utf8_paths): "FAULT" then. Its
++// paths as UTF-8, whatever utf8_paths, so the line itself cannot throw.
++static void LogPathCheck(const std::filesystem::path& exe_dir, const std::filesystem::path& config,
++                         bool config_found, bool config_read, const std::filesystem::path& game,
++                         const std::filesystem::path& update, const std::filesystem::path& user,
++                         const std::filesystem::path& cache) {
++  bool non_ascii = false;
++  std::vector<std::string> faults;
++  auto text = [&](const std::filesystem::path& p) {
++    for (const wchar_t c : p.native())
++      if (c > 0x7F) non_ascii = true;
++    return rex::path_to_utf8(p);
++  };
++  auto dir = [&](const char* name, const std::filesystem::path& p) {
++    if (p.empty()) return std::string(name) + " (none)";
++    std::error_code ec;
++    const bool found = std::filesystem::is_directory(p, ec);
++    if (!found) faults.push_back(std::string(name) + " not found");
++    return fmt::format("{} '{}'{}", name, text(p), found ? "" : " NOT FOUND");
++  };
++  if (config_found && !config_read) faults.push_back("config not read");
++  const std::string line = fmt::format(
++      "executable folder '{}', config '{}' {}, {}, {}, user '{}', cache '{}'", text(exe_dir),
++      text(config), !config_found ? "absent" : config_read ? "read" : "NOT READ",
++      dir("game", game), dir("update", update), text(user), text(cache));
++  if (!non_ascii && faults.empty()) return;
++  std::string fault;
++  for (const std::string& f : faults) fault += (fault.empty() ? "" : ", ") + f;
++  if (faults.empty())
++    REXLOG_INFO("Paths (non-ASCII, utf8_paths {}): {}", rex::utf8_paths() ? "on" : "off", line);
++  else
++    REXLOG_ERROR("Paths FAULT ({}; utf8_paths {}): {}", fault, rex::utf8_paths() ? "on" : "off",
++                 line);
++}
++
  // --- ReXApp ---
  
  ReXApp::~ReXApp() = default;
-@@ -107,26 +179,37 @@ bool ReXApp::OnInitialize() {
+@@ -107,33 +216,44 @@ bool ReXApp::OnInitialize() {
  bool ReXApp::SetupEnvironment() {
    auto exe_dir = rex::filesystem::GetExecutableFolder();
  
@@ -14490,7 +15017,8 @@ index 9ff54e8..099d2c1 100644
 +  bool self_contained = false;
    std::string game_data_cvar = REXCVAR_GET(game_data_root);
    if (!game_data_cvar.empty()) {
-     game_dir = game_data_cvar;
+-    game_dir = game_data_cvar;
++    game_dir = rex::text_path(game_data_cvar);
 +  } else if (std::error_code ec; std::filesystem::is_directory(exe_dir / "game", ec)) {
 +    game_dir = exe_dir / "game";
 +    self_contained = true;
@@ -14502,7 +15030,8 @@ index 9ff54e8..099d2c1 100644
    std::filesystem::path user_dir;
    std::string user_data_cvar = REXCVAR_GET(user_data_root);
    if (!user_data_cvar.empty()) {
-     user_dir = user_data_cvar;
+-    user_dir = user_data_cvar;
++    user_dir = rex::text_path(user_data_cvar);
 +  } else if (self_contained) {
 +    user_dir = exe_dir / "userdata";
    } else {
@@ -14514,37 +15043,90 @@ index 9ff54e8..099d2c1 100644
    std::filesystem::path update_dir;
    std::string update_data_cvar = REXCVAR_GET(update_data_root);
    if (!update_data_cvar.empty()) {
-     update_dir = update_data_cvar;
+-    update_dir = update_data_cvar;
++    update_dir = rex::text_path(update_data_cvar);
 +  } else if (std::error_code ec; std::filesystem::is_directory(exe_dir / "title-update", ec)) {
 +    update_dir = exe_dir / "title-update";
    }
  
    // Cache: cvar override, or user_dir/cache
-@@ -159,6 +242,23 @@ bool ReXApp::SetupEnvironment() {
-   if (std::filesystem::exists(config_path_))
-     rex::cvar::LoadConfig(config_path_);
+   std::filesystem::path cache_dir;
+   std::string cache_root_cvar = REXCVAR_GET(cache_root);
+   if (!cache_root_cvar.empty()) {
+-    cache_dir = cache_root_cvar;
++    cache_dir = rex::text_path(cache_root_cvar);
+   } else {
+     cache_dir = user_dir / "cache";
+   }
+@@ -141,7 +261,7 @@ bool ReXApp::SetupEnvironment() {
+   std::filesystem::path metadata_dir;
+   std::string metadata_root_cvar = REXCVAR_GET(metadata_root);
+   if (!metadata_root_cvar.empty()) {
+-    metadata_dir = metadata_root_cvar;
++    metadata_dir = rex::text_path(metadata_root_cvar);
+   }
  
+   PathConfig path_config{game_dir,  user_dir,     update_dir,
+@@ -156,8 +276,26 @@ bool ReXApp::SetupEnvironment() {
+   resolved_defaults_ = std::move(path_config);
+ 
+   // Load config FIRST so log cvars have final values
+-  if (std::filesystem::exists(config_path_))
+-    rex::cvar::LoadConfig(config_path_);
++  const bool config_found = std::filesystem::exists(config_path_);
++  const bool config_read = config_found && rex::cvar::LoadConfig(config_path_);
++
 +  // The game and title update folders the config sets (a launcher writes them there): the
 +  // command line's, when given, outrank them in the cvars. The user data folder stays as found.
 +  if (const std::string game = REXCVAR_GET(game_data_root); !game.empty()) {
-+    game_data_root_ = resolved_defaults_.game_data_root = game;
++    game_data_root_ = resolved_defaults_.game_data_root = rex::text_path(game);
 +  }
 +  if (const std::string update = REXCVAR_GET(update_data_root); !update.empty()) {
-+    update_data_root_ = resolved_defaults_.update_data_root = update;
++    update_data_root_ = resolved_defaults_.update_data_root = rex::text_path(update);
 +  }
 +  // Local change (pgr4 project, 14/11/2026): the user data folder the config sets too (a development build's own,
 +  // apart from a release's saves and caches), and the cache under it unless cache_root names one. Before, the
 +  // config's user_data_root was read after the paths were set: only the command line's applied.
-+  if (const std::string user = REXCVAR_GET(user_data_root); !user.empty() && user_data_root_ != user) {
-+    user_data_root_ = resolved_defaults_.user_data_root = user;
++  if (const std::string user = REXCVAR_GET(user_data_root);
++      !user.empty() && user_data_root_ != rex::text_path(user)) {
++    user_data_root_ = resolved_defaults_.user_data_root = rex::text_path(user);
 +    if (REXCVAR_GET(cache_root).empty())
 +      cache_root_ = resolved_defaults_.cache_root = user_data_root_ / "cache";
 +  }
-+
+ 
    std::string log_level_str = REXCVAR_GET(log_level);
    if (REXCVAR_GET(log_verbose) && log_level_str == "info")
-     log_level_str = "trace";
-@@ -200,7 +300,9 @@ bool ReXApp::SetupEnvironment() {
+@@ -178,35 +316,40 @@ bool ReXApp::SetupEnvironment() {
+   OnPostInitLogging();
+ 
+   if (std::filesystem::exists(config_path_))
+-    REXLOG_DEBUG("Loaded config: {}", config_path_.filename().string());
++    REXLOG_DEBUG("Loaded config: {}", rex::path_text(config_path_.filename()));
+ 
+   REXLOG_DEBUG("{} starting", GetName());
+   if (!game_data_root_.empty()) {
+-    REXLOG_DEBUG("  Game directory: {}", game_data_root_.string());
++    REXLOG_DEBUG("  Game directory: {}", rex::path_text(game_data_root_));
+   }
+   if (!user_data_root_.empty()) {
+-    REXLOG_DEBUG("  User data:      {}", user_data_root_.string());
++    REXLOG_DEBUG("  User data:      {}", rex::path_text(user_data_root_));
+   }
+   if (!update_data_root_.empty()) {
+-    REXLOG_DEBUG("  Update data:    {}", update_data_root_.string());
++    REXLOG_DEBUG("  Update data:    {}", rex::path_text(update_data_root_));
+   }
+-  REXLOG_DEBUG("  Cache root:     {}", cache_root_.string());
++  REXLOG_DEBUG("  Cache root:     {}", rex::path_text(cache_root_));
+   if (!metadata_root_.empty()) {
+-    REXLOG_DEBUG("  Metadata root:  {}", metadata_root_.string());
++    REXLOG_DEBUG("  Metadata root:  {}", rex::path_text(metadata_root_));
+   }
++  LogPathCheck(exe_dir, config_path_, config_found, config_read, game_data_root_, update_data_root_,
++               user_data_root_, cache_root_);
+ 
+   return true;
+ }
  
  bool ReXApp::ConstructRuntime(const PathConfig& paths) {
    if (paths.game_data_root.empty()) {
@@ -14555,7 +15137,23 @@ index 9ff54e8..099d2c1 100644
      REXLOG_ERROR("{}", msg);
      rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
      return false;
-@@ -281,6 +383,8 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+   }
+   if (!std::filesystem::is_directory(paths.game_data_root)) {
+-    auto msg = fmt::format("--game_data_root does not exist: {}", paths.game_data_root.string());
++    auto msg =
++        fmt::format("--game_data_root does not exist: {}", rex::path_text(paths.game_data_root));
+     REXLOG_ERROR("{}", msg);
+     rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
+     return false;
+@@ -274,13 +417,15 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+     std::replace(host_tail.begin(), host_tail.end(), '\\', '/');
+     auto xex_host = paths.game_data_root / host_tail;
+     if (!std::filesystem::is_regular_file(xex_host)) {
+-      auto msg = fmt::format("Entrypoint XEX not found: {}", xex_host.string());
++      auto msg = fmt::format("Entrypoint XEX not found: {}", rex::path_text(xex_host));
+       REXLOG_ERROR("{}", msg);
+       rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
+       return false;
      }
    }
  
@@ -14564,7 +15162,7 @@ index 9ff54e8..099d2c1 100644
    status = runtime_->LoadXexImage(xex_image);
    if (XFAILED(status)) {
      auto msg = fmt::format("Failed to load XEX ({}): {:08X}", xex_image, status);
-@@ -289,6 +393,22 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+@@ -289,6 +434,22 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
      return false;
    }
  
@@ -14578,7 +15176,7 @@ index 9ff54e8..099d2c1 100644
 +        "Is the title update it was generated with in place, as a package in the content folder "
 +        "or extracted in the update data folder ('{}')?",
 +        xex_image, module->xex_module()->image_size(), ppc_info_.image_size,
-+        update_data_root_.string());
++        rex::path_text(update_data_root_));
 +    REXLOG_ERROR("{}", msg);
 +    rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
 +    return false;
@@ -14587,7 +15185,7 @@ index 9ff54e8..099d2c1 100644
    OnPostLoadXexImage();
  
    if (ppc_info_.rexcrt_heap) {
-@@ -366,6 +486,8 @@ bool ReXApp::SetupPresentation() {
+@@ -366,6 +527,8 @@ bool ReXApp::SetupPresentation() {
    });
    on_window_cvar("fullscreen_exclusive",
                   [this](std::string_view) { window_->RefreshFullscreen(); });
@@ -14596,7 +15194,7 @@ index 9ff54e8..099d2c1 100644
    on_window_cvar("monitor", [this](std::string_view value) {
      window_->SetMonitor(rex::string::from_string<int32_t>(value, 0));
    });
-@@ -562,11 +684,13 @@ void ReXApp::OnDpiChanged(ui::UISetupEvent& e) {
+@@ -562,11 +725,13 @@ void ReXApp::OnDpiChanged(ui::UISetupEvent& e) {
  
  void ReXApp::OnGotFocus(ui::UISetupEvent& e) {
    (void)e;

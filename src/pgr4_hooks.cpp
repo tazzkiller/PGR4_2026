@@ -11,6 +11,8 @@
 #include <rex/hook.h>
 #include <rex/input/input.h>  // PadUnplugCount (the race pause on an unplug)
 #include "pgr4_haptics.h"  // the controllers' haptic simulation (haptics v2)
+#include "pgr4_pad_audio.h"  // Watch (a DualSense come over USB)
+#include "pgr4_sight.h"  // the scenery in sight down the streets (Ultra+)
 #include <rex/logging.h>
 #include <fmt/ranges.h>  // fmt::join (the DualSense probe's bytes)
 #include <rex/ppc/func.h>
@@ -26,12 +28,15 @@
 #include <filesystem>
 #include <chrono>
 #include <vector>
+#include <deque>
 #include <unordered_map>
 #include <string>
 #include <cstring>
 #include <map>
 #include <set>
 #include <mutex>
+#include <memory>
+#include <condition_variable>
 #include <thread>
 #include <array>
 #include <algorithm>
@@ -553,9 +558,11 @@ bool Pgr4Precompiling();       // src/pgr4_profile.cpp
 REX_EXTERN(sub_826A03A8);  // a UI sound (object, index): hooked below
 void Pgr4CadenceFrame(const uint8_t* base);  // below: the frame-rate audit's counts
 void Pgr4AudioProbeAttach(const uint8_t* base);  // src/pgr4_audio_probe.cpp
+void Pgr4HapticsStartProbe(const uint8_t* base);  // below
 REX_HOOK_RAW(sub_824C6FD8) {
   ++g_frame_no;
   Pgr4AudioProbeAttach(base);  // the development audio probe's game side (off: returns at once)
+  Pgr4HapticsStartProbe(base);  // the race start's haptics probe (development)
   {
     // A frame of 1/30 s, give or take 3 %, is one console frame (at a 30 FPS limit, every frame).
     const double seconds = REXCVAR_GET(pgr4_game_frame_time) ? double(Pgr4FrameStepSeconds())
@@ -674,21 +681,32 @@ REX_HOOK_RAW(sub_824C6FD8) {
 REXCVAR_DEFINE_BOOL(pgr4_pause_on_pad_unplug, true, "PGR4",
                     "Pause the race when a racing player's controller is unplugged (the game's "
                     "guide pause)");
+// Local change (20/12/2026, Tazz: « Oui, ajoute-la »): the guide button (Xbox, PS) pauses the race as
+// it did on the console, where it opened the guide: the same post at 0x824C21B8, made on each frame
+// the guide is open (byte 0x82A7E7B9) with the game's state at 2. There is no guide here: it is made
+// once for a press, the player's window in front (rex::input::GuidePressCount).
+REXCVAR_DEFINE_BOOL(pgr4_pause_on_guide_button, true, "PGR4",
+                    "Pause the race when a racing player presses the Xbox or PS button, as opening "
+                    "the guide did on the console");
 REX_EXTERN(__imp__sub_824C1F98);
 REX_EXTERN(sub_82882788);  // posts a screen event: f1..f4, r3 the queue, r4 the event's name
 REX_HOOK_RAW(sub_824C1F98) {
   const uint32_t game = ctx.r3.u32;
   __imp__sub_824C1F98(ctx, base);
-  static uint32_t seen[4] = {};
+  pgr4_pad_audio::Watch();
+  static uint32_t seen[4] = {}, guide_seen[4] = {};
   static bool started = false;
-  uint32_t lost_mask = 0;
+  uint32_t lost_mask = 0, guide_mask = 0;
   for (uint32_t i = 0; i < 4; ++i) {
     const uint32_t now = rex::input::PadUnplugCount(i);
     if (started && now != seen[i]) lost_mask |= 1u << i;
     seen[i] = now;
+    const uint32_t guide = rex::input::GuidePressCount(i);
+    if (started && guide != guide_seen[i]) guide_mask |= 1u << i;
+    guide_seen[i] = guide;
   }
   started = true;
-  if (!lost_mask) return;
+  if (!lost_mask && !guide_mask) return;
   const int32_t state = int32_t(GuestLoad32(game + 0x38));
   int32_t pads[2] = {-1, -1};
   const int32_t profiles[2] = {int32_t(GuestLoad32(0x82C88E50)), int32_t(GuestLoad32(0x82C88E54))};
@@ -698,14 +716,17 @@ REX_HOOK_RAW(sub_824C1F98) {
     pads[p] = base[0x82BFE300u + uint32_t(profiles[p]) * 0x22AA0u];
     if (pads[p] >= 0 && pads[p] < 4) player_mask |= 1u << pads[p];
   }
-  const bool on = REXCVAR_GET(pgr4_pause_on_pad_unplug);
-  const bool player = (lost_mask & player_mask) != 0;
+  const uint32_t mask = (REXCVAR_GET(pgr4_pause_on_pad_unplug) ? lost_mask : 0) |
+                        (REXCVAR_GET(pgr4_pause_on_guide_button) ? guide_mask : 0);
+  const bool on = mask != 0;
+  const bool player = (mask & player_mask) != 0;
   const bool send = on && player && state == 2;
-  REXLOG_INFO("PGR4 controller unplugged (slots mask {:X}): game state {}, players' profiles {} {} "
-              "pads {} {}, views {}; {}",
-              lost_mask, state, profiles[0], profiles[1], pads[0], pads[1], Pgr4NumViewports(),
+  REXLOG_INFO("PGR4 controller unplugged (slots mask {:X}), guide button pressed (slots mask {:X}): "
+              "game state {}, players' profiles {} {} pads {} {}, views {}; {}",
+              lost_mask, guide_mask, state, profiles[0], profiles[1], pads[0], pads[1],
+              Pgr4NumViewports(),
               send     ? "GUIDE_ENABLED posted (the race's pause)"
-              : !on    ? "pgr4_pause_on_pad_unplug off"
+              : !on    ? "its switch off"
               : !player ? "not a player's controller"
                         : "not in a race (state not 2)");
   if (!send) return;
@@ -1738,7 +1759,11 @@ namespace pgr4::native {
 void PrewarmAtRaceLoad();  // pgr4-native draw.cpp (pgr4_native_prewarm_relaxed)
 }
 extern std::atomic<bool> g_pgr4_dev;  // pgr4-native draw.cpp: development only
+namespace {
+std::atomic<uint32_t> g_sight_load{0};  // the race loads (pgr4_scenery_in_sight)
+}
 REX_HOOK_RAW(sub_8264A358) {
+  ++g_sight_load;  // another race's data: the scenery in sight worked out again
   Pgr4RaceWeather(base);
   Pgr4AutopilotRouteString(base, ctx.r4.u32);
   // Local change (22/11/2026): the loading waits for the prewarm's end (its fast mode), so the race
@@ -3169,6 +3194,9 @@ std::atomic<uint32_t> g_ui_sound_index{0};
 std::atomic<uint32_t> g_tick_xma{0};  // the XMA object of the last HUD_Kudos_Up's voice
 REXCVAR_DEFINE_DOUBLE(pgr4_audio_tick_boost, 0.0, "PGR4",
                       "Development: the kudos tick voice's output multiplied by this (0 off)");
+// The sound's stages probe (pgr4_audio_stages.cpp).
+bool Pgr4StageVoiceBefore(const uint8_t* base, uint32_t voice, uint32_t that);
+void Pgr4StageVoiceAfter(const uint8_t* base, uint32_t voice, uint32_t out, uint32_t that, uint32_t result);
 REX_HOOK_RAW(sub_82806450) {
   NoteMixer(base, ctx.r3.u32, 'v');
   // The tick's voice (its XMA object at +80 the one started right after HUD_Kudos_Up, g_tick_xma):
@@ -3192,7 +3220,9 @@ REX_HOOK_RAW(sub_82806450) {
           BeF(v + 0x64), BeF(v + 0x68), BeF(v + 0x6C), params ? BeF(base + params + 12) : -1.0f);
     }
   }
+  const bool stages = Pgr4StageVoiceBefore(base, voice, params);
   __imp__sub_82806450(ctx, base);
+  if (stages) Pgr4StageVoiceAfter(base, voice, out, params, ctx.r3.u32);
   // Development test (15/11/2026): the tick voice's rendered block multiplied, to tell a tick too
   // quiet from one thrown away after its voice.
   if (const double boost = REXCVAR_GET(pgr4_audio_tick_boost);
@@ -4035,8 +4065,10 @@ REX_EXTERN(__imp__sub_823CA868);
 REXCVAR_DEFINE_INT32(pgr4_draw_distance_mask, 1, "PGR4",
                      "Test: which of the view's 7 cull preset floats pgr4_draw_distance scales "
                      "(bit i: float i; 1: the instances' distance only)");
+thread_local int32_t t_preset_view = -1;  // the view whose preset was copied last (Ultra+, below)
 REX_HOOK_RAW(sub_823CA868) {
   const uint32_t mode = ctx.r3.u32, view = ctx.r4.u32;
+  t_preset_view = int32_t(view);
   __imp__sub_823CA868(ctx, base);
   {
     static std::mutex mutex;
@@ -4058,7 +4090,449 @@ REX_HOOK_RAW(sub_823CA868) {
       PutBeF(base + kViewCullScale + 4 * i,
              BeF(base + kViewCullScale + 4 * i) * float(std::clamp(scale, 0.25, 8.0)));
 }
+// --- Ultra+: nothing of the scenery fades in (local change, 20/12/2026, Tazz: « désactiver tout ce qui du
+// décor ou de la foule apparaît en fondu », « mettre ces modifs dans un ultra+ »). How the game does it
+// (read in full: sub_8238A378, sub_823B3648, sub_823B3020, sub_823B26C8, sub_823BF710): the second list
+// of the set seen from here (lamps and banners hung over the track, small props; 48 bytes an entry:
+// centre +0, half sizes +16, w +0x1C, record +32) keeps an object while depth / s <= w (v31 at
+// 0x8238AB84 and 0x8238AE74, s the view's scale, f30), then queues it (world +0x76C, count +0x774, 20
+// bytes: mesh, predication, a, b, record) with its fade, alpha = a x depth + b: from the record's
+// +0x48 x s x 0.85 to it (a < 0). sub_823B3020, the queue's only reader, gives a and b to the vertex
+// shader (c288). The first list (buildings, road) and the special objects have no fade.
+// Here, for the main view (the last preset copied is view 0: sub_824CE250, whose own pass it is), one
+// view (NumViewports) and Ultra+ only:
+// - the object is kept up to the view's far distance (the preset's [1], 0x82AA1CD4) or to the depth where
+//   its bounding sphere is one output pixel across if that is nearer, never less than its own limit:
+//   without its fade it would pop up in front of the car;
+// - once the queue is made (sub_823B3648), each fade out gets the values the game itself queues for no
+//   fade (its reflections: a -0.0001 from 0x82258A44, b 2 from 0x821B5D88: alpha 1 up to 10 000 m).
+// An object fading in with the distance (record +0x48 < 0, a > 0: two in New York's data, none in the
+// other cities) keeps its fade. A pass without a set (world +0xF110 = -1: the whole tree walked,
+// sub_823B26C8) is left to the game. Read at each pass; nothing per frame or per second.
+REXCVAR_DEFINE_BOOL(pgr4_scenery_no_fade, true, "PGR4",
+                    "Ultra+: the lamps, banners and small props whole from as far as the game knows them "
+                    "(false: Ultra's own distances and fades)");
+extern std::atomic<bool> g_pgr4_details_ultra_plus;  // pgr4-native tunables.cpp
+extern std::atomic<bool> g_pgr4_dev;                 // pgr4-native draw.cpp: development only
+namespace pgr4::native {
+uint32_t DrawResolutionScale();
+}
+namespace {
+// The probe (development): every 2 s, in values.
+struct HungCounts {
+  uint64_t main = 0, on = 0, no_set = 0, px_ok = 0, px_fault = 0;  // the main view's passes
+  uint64_t met = 0, own_kept = 0, to_pixel = 0, to_far = 0;        // entries, by limit
+  uint64_t added = 0, was_fading = 0;  // beyond their own limit; within it but in the game's fade
+  uint64_t queued = 0, made_whole = 0, fade_in = 0, left = 0;      // the queue's entries
+  float far_m = 0, own_min = 1e9f, own_max = 0, fov_x = 0, fov_y = 0, ratio = 0, aspect = 0;
+  uint32_t width = 0;
+};
+struct HungProbe {
+  std::mutex m;
+  HungCounts c;
+  uint64_t flag_passes = 0, flags = 0, flags_fading = 0;  // the crowd's flags
+  float flag_near = 0, flag_far = 0;
+  std::chrono::steady_clock::time_point last{};
+} g_hung;
+thread_local bool t_hung_on = false;
+thread_local float t_hung_far = 0.0f;     // the main view's far distance, this pass
+thread_local int t_hung_px_state = 0;     // this pass's pixel: 0 not read yet, 1 found, -1 unknown
+thread_local float t_hung_px_tan = 0.0f;  // one output pixel's width at depth 1
+thread_local HungCounts t_hung;           // this pass's counts
+thread_local bool t_sight_view = false;   // the view to keep for the scenery in sight (below)
+bool SightWanted();
+void SightKeepView(const PPCVRegister* const planes[6], float pixel_tan);
+void SightTables(const uint8_t* base, uint32_t world);
+float HungF(uint32_t a) {
+  const uint32_t u = GuestLoad32(a);
+  float f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+// One output pixel from the pass's six frustum planes: the near and far ones are the most opposite
+// normals, each side one's normal gives its half field of view; checked against the frame's aspect.
+// lvx128 reverses the 16 bytes: x is f32[3], y f32[2], z f32[1].
+void HungPixelOfPass(const PPCVRegister* const planes[6]) {
+  if (t_hung_px_state != 0) return;
+  t_hung_px_state = -1;
+  float n[6][3];
+  for (int i = 0; i < 6; ++i) {
+    const float x = planes[i]->f32[3], y = planes[i]->f32[2], z = planes[i]->f32[1];
+    const float len = std::sqrt(x * x + y * y + z * z);
+    if (!(len > 0.0f) || !std::isfinite(len)) return;
+    n[i][0] = x / len, n[i][1] = y / len, n[i][2] = z / len;
+  }
+  const auto dot = [&](int i, int j) {
+    return n[i][0] * n[j][0] + n[i][1] * n[j][1] + n[i][2] * n[j][2];
+  };
+  int na = 0, nb = 1;
+  for (int i = 0; i < 6; ++i)
+    for (int j = i + 1; j < 6; ++j)
+      if (dot(i, j) < dot(na, nb)) na = i, nb = j;
+  float half[4];
+  int k = 0;
+  for (int i = 0; i < 6; ++i)
+    if (i != na && i != nb) half[k++] = std::asin(std::min(1.0f, std::abs(dot(i, na))));
+  std::sort(half, half + 4);
+  const float half_y = 0.5f * (half[0] + half[1]), half_x = 0.5f * (half[2] + half[3]);
+  t_hung.width = 1280u * std::max(1u, pgr4::native::DrawResolutionScale());
+  t_hung.aspect = 1280.0f / float(std::max(1u, pgr4::native::FfxSceneHeight()));
+  t_hung.ratio = std::tan(half_x) / std::tan(half_y);
+  t_hung.fov_x = 2.0f * half_x * 57.29578f, t_hung.fov_y = 2.0f * half_y * 57.29578f;
+  if (!(half_y > 0.0f) || !(half_x < 1.5f) || !std::isfinite(t_hung.ratio) ||
+      std::abs(t_hung.ratio / t_hung.aspect - 1.0f) > 0.01f)
+    return;  // the far distance for all, then: nothing missing
+  t_hung_px_tan = 2.0f * std::tan(half_x) / float(t_hung.width);
+  t_hung_px_state = 1;
+}
+void HungLog(const HungCounts& p) {
+  std::lock_guard<std::mutex> lock(g_hung.m);
+  HungCounts& g = g_hung.c;
+  g.main += p.main, g.on += p.on, g.no_set += p.no_set;
+  g.px_ok += p.px_ok, g.px_fault += p.px_fault, g.met += p.met, g.own_kept += p.own_kept;
+  g.to_pixel += p.to_pixel, g.to_far += p.to_far, g.added += p.added, g.was_fading += p.was_fading;
+  g.queued += p.queued, g.made_whole += p.made_whole, g.fade_in += p.fade_in, g.left += p.left;
+  g.far_m = p.far_m;
+  g.own_min = std::min(g.own_min, p.own_min), g.own_max = std::max(g.own_max, p.own_max);
+  if (p.width)
+    g.fov_x = p.fov_x, g.fov_y = p.fov_y, g.ratio = p.ratio, g.aspect = p.aspect, g.width = p.width;
+  const auto now = std::chrono::steady_clock::now();
+  if (now - g_hung.last < std::chrono::seconds(2)) return;
+  g_hung.last = now;
+  const double n = double(std::max<uint64_t>(g.main, 1));
+  const double fn = double(std::max<uint64_t>(g_hung.flag_passes, 1));
+  const bool ultra_plus = g_pgr4_details_ultra_plus.load(std::memory_order_relaxed);
+  REXLOG_INFO(
+      "PGR4 scenery fades (ultra+ {}, pgr4_scenery_no_fade {}, views {}): main passes {}, whole in {}, "
+      "without a set {}; a pass: entries met {:.0f}, own limit kept {:.0f}, to one pixel {:.0f}, to the "
+      "far plane {:.0f} ({:.0f} m); drawn beyond their own limit {:.0f}, within it in the game's fade "
+      "{:.0f}; queued {:.0f}, made whole {:.0f}, fading in with the distance {:.1f}, the game's fade left "
+      "{:.0f}; own limits {:.1f} .. {:.1f} m; pixel found {}, not {}{}, field of view {:.1f} x {:.1f} "
+      "(ratio {:.3f}, frame {:.3f}), {} wide; crowd flags: passes {}, a pass {:.0f}, in the fading list "
+      "{:.1f}{}, near {:.1f} far {:.1f}",
+      ultra_plus, REXCVAR_GET(pgr4_scenery_no_fade), Pgr4NumViewports(), g.main, g.on, g.no_set, g.met / n,
+      g.own_kept / n, g.to_pixel / n, g.to_far / n, g.far_m, g.added / n, g.was_fading / n, g.queued / n,
+      g.made_whole / n, g.fade_in / n, g.left / n, g.met ? g.own_min : 0.0f, g.own_max, g.px_ok, g.px_fault,
+      g.px_fault ? " FAULT" : "", g.fov_x, g.fov_y, g.ratio, g.aspect, g.width, g_hung.flag_passes,
+      double(g_hung.flags) / fn, double(g_hung.flags_fading) / fn,
+      ultra_plus && Pgr4NumViewports() < 2 && g_hung.flags_fading ? " FAULT" : "", g_hung.flag_near,
+      g_hung.flag_far);
+  g = HungCounts{};
+  g_hung.flag_passes = g_hung.flags = g_hung.flags_fading = 0;
+}
+}  // namespace
+// 0x8238AB84 / 0x8238AE74, after vmsum4fp128 v31,v0,v123: v31 = depth / s of the entry at r30.
+void Pgr4HungEntryPlaneHook(PPCRegister& r30, PPCVRegister& v31, PPCRegister& f30, PPCVRegister& v113,
+                            PPCVRegister& v118, PPCVRegister& v119, PPCVRegister& v120,
+                            PPCVRegister& v121, PPCVRegister& v122) {
+  if (!t_hung_on && !t_sight_view) return;
+  const PPCVRegister* const planes[6] = {&v113, &v118, &v119, &v120, &v121, &v122};
+  HungPixelOfPass(planes);
+  if (t_sight_view) {
+    t_sight_view = false;
+    SightKeepView(planes, t_hung_px_state == 1 ? t_hung_px_tan : 0.0f);
+  }
+  if (!t_hung_on) return;
+  const uint32_t e = r30.u32;
+  const float s = float(f30.f64), own = HungF(e + 0x1C) * s;
+  if (!(own > 0.0f) || !std::isfinite(own)) return;
+  float limit = t_hung_far;
+  if (t_hung_px_state == 1) {
+    const float x = HungF(e + 16), y = HungF(e + 20), z = HungF(e + 24);
+    const float r = std::sqrt(x * x + y * y + z * z);
+    if (std::isfinite(r)) limit = std::min(limit, 2.0f * r / t_hung_px_tan + r);
+  }
+  if (g_pgr4_dev.load(std::memory_order_relaxed)) {
+    HungCounts& p = t_hung;
+    const float depth = v31.f32[0] * s, fade = HungF(GuestLoad32(e + 32) + 0x48) * s;
+    ++p.met;
+    ++(own >= limit ? p.own_kept : limit < t_hung_far ? p.to_pixel : p.to_far);
+    p.added += depth > own && depth <= limit;
+    p.was_fading += depth <= own && fade > 0.0f && depth > fade * HungF(0x82A994A8);
+    p.own_min = std::min(p.own_min, own), p.own_max = std::max(p.own_max, own);
+  }
+  if (own >= limit) return;
+  const float k = own / limit;  // v31 <= w  <=>  depth <= limit
+  for (float& f : v31.f32) f *= k;
+}
+REX_EXTERN(__imp__sub_823B3648);
+REX_HOOK_RAW(sub_823B3648) {
+  const uint32_t world = ctx.r3.u32;
+  const bool main = t_preset_view == 0;
+  const bool dev = g_pgr4_dev.load(std::memory_order_relaxed);
+  const bool set = main && int32_t(GuestLoad32(world + 0xF110)) != -1;
+  const float far_m = main ? HungF(kViewCullScale + 4) : 0.0f;
+  t_hung_on = set && g_pgr4_details_ultra_plus.load(std::memory_order_relaxed) &&
+              Pgr4NumViewports() < 2 && REXCVAR_GET(pgr4_scenery_no_fade) && far_m > 0.0f &&
+              std::isfinite(far_m);
+  t_hung_far = far_m;
+  t_hung_px_state = 0;
+  t_sight_view = set && (dev ? g_pgr4_details_ultra_plus.load(std::memory_order_relaxed) && Pgr4NumViewports() < 2
+                             : SightWanted());
+  __imp__sub_823B3648(ctx, base);
+  t_sight_view = false;
+  if (main && dev) SightTables(base, world);
+  const bool on = t_hung_on;
+  t_hung_on = false;
+  if (!main || (!on && !dev)) return;
+  HungCounts& p = t_hung;
+  const uint32_t queue = GuestLoad32(world + 0x76C);
+  const int32_t count = int32_t(GuestLoad32(world + 0x774));
+  for (int32_t i = 0; queue && i < count; ++i) {
+    uint8_t* const q = base + queue + 20u * uint32_t(i);
+    if (BeF(q + 8) > 0.0f) {
+      ++p.fade_in;
+    } else if (on) {
+      std::memcpy(q + 8, base + 0x82258A44u, 4);
+      std::memcpy(q + 12, base + 0x821B5D88u, 4);
+      ++p.made_whole;
+    } else {
+      ++p.left;
+    }
+  }
+  if (dev) {
+    p.queued = uint64_t(std::max(count, 0));
+    p.main = 1, p.on = on, p.no_set = !set;
+    p.far_m = far_m;
+    p.px_ok = on && t_hung_px_state == 1, p.px_fault = on && t_hung_px_state == -1;
+    HungLog(p);
+  }
+  p = HungCounts{};
+}
+// The crowd's flags of the frame (render r3, 0xC0 bytes each from +0x209D0, count +0x380D0: fading list
+// +0x50, near +0xA8, far +0xAC): the probe only (pgr4_crowd_flags_no_fade, pgr4-native tunables.cpp).
+REX_EXTERN(__imp__sub_823FEBF8);
+REX_HOOK_RAW(sub_823FEBF8) {
+  if (g_pgr4_dev.load(std::memory_order_relaxed)) {
+    const uint32_t render = ctx.r3.u32;
+    const uint32_t count = std::min<uint32_t>(GuestLoad32(render + 0x380D0), 500u);
+    std::lock_guard<std::mutex> lock(g_hung.m);
+    ++g_hung.flag_passes;
+    g_hung.flags += count;
+    for (uint32_t i = 0; i < count; ++i) {
+      const uint8_t* const r = base + render + 0x209D0u + 0xC0u * i;
+      g_hung.flags_fading += r[0x50] != 0;
+      g_hung.flag_near = BeF(r + 0xA8), g_hung.flag_far = BeF(r + 0xAC);
+    }
+  }
+  __imp__sub_823FEBF8(ctx, base);
+}
 
+
+// --- Ultra+: the crowd's flags as far as the crowd (local change, 20/12/2026, Tazz: « le public est bien
+// là mais les drapeaux apparaissent après, quand je m'approche »). How the game does it (read in full:
+// sub_82404ED8, sub_823E3880, sub_823E2390, sub_823E1A20, sub_823FD840): a block of spectators is drawn in
+// 3D when loaded and near, else as silhouettes up to the layout's +48 (120 over the view's scale). On
+// silhouettes its flags are added (sub_823E1A20) only when the block is loaded and nearer than
+// Crowds.Flags.FlagDrawDistance (50); and loaded means made 3D by sub_823E3880, 330 characters at most, the
+// nearest blocks first. Farther blocks have no flags at all: these show up when the block turns 3D.
+// Here the objects of every block are made once a track, by the game's own sub_823E2390, in pools of our own
+// of the same shape as its one (500 entries of 92 bytes from +0, the free list at +46000, what is shared
+// after it) and on copies of the blocks' records: the game's pool and its budgets see nothing. When it has
+// drawn its crowd, its own sub_823E1A20 adds the flags of each block it left as unloaded silhouettes, the
+// nearest first, while there is room (500 flags a pass): the game's own flags always come first.
+// One view and Ultra+ only.
+REXCVAR_DEFINE_BOOL(pgr4_crowd_flags_far, true, "PGR4",
+                    "Ultra+: the spectators' flags drawn as far as the spectators (false: they show up when "
+                    "the spectators turn 3D)");
+namespace {
+constexpr uint32_t kFlagPool = 500, kFlagEntry = 92, kFlagFree = 46000, kFlagManager = 49536, kFlagBlock = 64;
+constexpr uint32_t kFlagData = 49528;          // the manager's crowd data
+constexpr uint32_t kFlagCount = 0x380D0;       // the renderer's flags of the pass, 500 at most (sub_823FD840)
+constexpr uint32_t kFlagDistance = 0x82AA6068;  // Crowds.Flags.FlagDrawDistance
+struct FarFlags {
+  std::mutex m;
+  uint32_t layout = 0, blocks = 0, count = 0, manager = 0, data = 0, load = 0;  // what they were made from
+  std::vector<uint32_t> pools;    // our managers
+  uint32_t copies = 0;            // our blocks' records
+  std::vector<int32_t> pool_of;   // by block: its pool, -1 without objects
+  std::vector<uint32_t> memory;   // to free
+} g_far_flags;
+struct FarFlagProbe {
+  uint64_t passes = 0, on = 0, silhouettes = 0, holders = 0, loaded = 0, ours = 0, game = 0, added = 0;
+  uint64_t no_room = 0, no_copy = 0;
+  uint32_t most = 0, list = 0;
+  float farthest = 0.0f;
+  double ms = 0.0, ms_max = 0.0;
+  std::chrono::steady_clock::time_point last{};
+} g_far_probe;  // the crowd's draw thread
+thread_local bool t_far_flags = false;
+thread_local std::vector<uint32_t> t_far_blocks;  // the pass's blocks drawn as silhouettes
+void FlagPut32(uint8_t* base, uint32_t a, uint32_t v) {
+  for (int i = 0; i < 4; ++i) base[a + i] = uint8_t(v >> (24 - 8 * i));
+}
+bool FarFlagsWanted() {
+  return g_pgr4_details_ultra_plus.load(std::memory_order_relaxed) && Pgr4NumViewports() < 2 &&
+         REXCVAR_GET(pgr4_crowd_flags_far);
+}
+uint32_t FarFlagsData(const uint8_t* base, uint32_t manager) {  // 0: the crowd's data not there
+  const uint32_t d = manager ? Be32(base, manager + kFlagData) : 0, r = d ? Be32(base, d + 520) : 0;
+  return r ? Be32(base, r + 24) & ~3u : 0;  // sub_822B3488
+}
+}  // namespace
+REX_EXTERN(__imp__sub_823E3880);
+REX_EXTERN(sub_823E2390);
+REX_HOOK_RAW(sub_823E3880) {  // r3 the crowd, r4 the layout: which blocks are 3D
+  const uint32_t crowd = ctx.r3.u32, layout = ctx.r4.u32;
+  __imp__sub_823E3880(ctx, base);
+  if (!crowd || !layout || !FarFlagsWanted()) return;
+  const uint32_t manager = Be32(base, crowd + 0x208), data = FarFlagsData(base, manager);
+  const uint32_t blocks = Be32(base, layout + 32), count = Be32(base, layout + 28);
+  if (!data || !blocks || !count || count > 65536) return;
+  FarFlags& f = g_far_flags;
+  std::lock_guard lock(f.m);
+  const uint32_t load = g_sight_load.load(std::memory_order_relaxed);
+  if (f.layout == layout && f.blocks == blocks && f.count == count && f.manager == manager && f.data == data &&
+      f.load == load)
+    return;
+  const auto t0 = std::chrono::steady_clock::now();
+  auto* const memory = rex::system::kernel_memory();
+  for (const uint32_t a : f.memory) memory->SystemHeapFree(a);
+  f.memory.clear(), f.pools.clear();
+  f.copies = 0;
+  f.pool_of.assign(count, -1);
+  f.layout = layout, f.blocks = blocks, f.count = count, f.manager = manager, f.data = data, f.load = load;
+  const auto make = [&](uint32_t size) {
+    const uint32_t a = memory->SystemHeapAlloc(size + 16);
+    if (a) f.memory.push_back(a);
+    return a ? (a + 15) & ~15u : 0;
+  };
+  f.copies = make(count * kFlagBlock);
+  if (!f.copies) return;
+  std::memcpy(base + f.copies, base + blocks, size_t(count) * kFlagBlock);
+  const PPCContext after = ctx;
+  uint32_t left = 0, objects = 0, holders = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t copy = f.copies + i * kFlagBlock, word = Be32(base, copy + 52), n = word >> 23;
+    if (!n || n > kFlagPool) continue;
+    if (n > left) {
+      const uint32_t pool = make(kFlagManager);
+      if (!pool) break;
+      std::memset(base + pool, 0, kFlagFree);
+      for (uint32_t k = 0; k + 1 < kFlagPool; ++k)  // each free entry points at the next (sub_823E31B8)
+        FlagPut32(base, pool + k * kFlagEntry, pool + (k + 1) * kFlagEntry);
+      std::memcpy(base + pool + kFlagFree, base + manager + kFlagFree, kFlagManager - kFlagFree);
+      FlagPut32(base, pool + kFlagFree, pool);
+      f.pools.push_back(pool);
+      left = kFlagPool;
+    }
+    FlagPut32(base, copy + 52, (word & 0xFFFFC00Fu) | 8u);  // loaded, its objects not made yet
+    ctx = after;
+    ctx.r3.u64 = f.pools.back();
+    ctx.r4.u64 = copy;
+    ctx.r5.u64 = Be32(base, layout + 44);  // as sub_823E3880 gives it
+    sub_823E2390(ctx, base);
+    f.pool_of[i] = int32_t(f.pools.size()) - 1;
+    left -= n, objects += n, ++holders;
+  }
+  ctx = after;
+  REXLOG_INFO("PGR4 crowd flags: layout {:08X}, {} blocks, {} with objects, {} objects made in {} pools, {:.2f} ms",
+              layout, count, holders, objects, f.pools.size(),
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+}
+REX_EXTERN(__imp__sub_823FC1B0);
+REX_HOOK_RAW(sub_823FC1B0) {  // r4 a block drawn as silhouettes
+  if (t_far_flags && uint32_t(ctx.lr) == 0x82405128) t_far_blocks.push_back(ctx.r4.u32);
+  __imp__sub_823FC1B0(ctx, base);
+}
+REX_EXTERN(__imp__sub_82404ED8);
+REX_EXTERN(sub_823E1A20);
+REX_HOOK_RAW(sub_82404ED8) {  // r3 the layout, r4 the camera (+96 its eye, its scale), r5 the drawing
+  const uint32_t layout = ctx.r3.u32, camera = ctx.r4.u32, drawing = ctx.r5.u32;
+  const bool on = FarFlagsWanted(), dev = g_pgr4_dev.load(std::memory_order_relaxed);
+  if (!on && !dev) {
+    __imp__sub_82404ED8(ctx, base);
+    return;
+  }
+  const uint32_t renderer = Be32(base, drawing), manager = Be32(base, drawing + 12);
+  const uint32_t before = Be32(base, renderer + kFlagCount);
+  // A loaded block drawn as silhouettes: its flags as far as the silhouettes, for this call.
+  const uint32_t distance = Be32(base, kFlagDistance);
+  if (on) std::memcpy(base + kFlagDistance, base + layout + 48, 4);
+  t_far_flags = true;
+  t_far_blocks.clear();
+  __imp__sub_82404ED8(ctx, base);
+  t_far_flags = false;
+  if (on) FlagPut32(base, kFlagDistance, distance);
+  const auto t0 = std::chrono::steady_clock::now();
+  FarFlagProbe& p = g_far_probe;
+  ++p.passes, p.on += on;
+  p.silhouettes += t_far_blocks.size();
+  const uint32_t game = Be32(base, renderer + kFlagCount);
+  p.game += game - before;
+  FarFlags& f = g_far_flags;
+  std::lock_guard lock(f.m);
+  const bool made = f.layout == layout && f.blocks == Be32(base, layout + 32) && f.count == Be32(base, layout + 28) &&
+                    f.manager == manager && f.data && f.data == FarFlagsData(base, manager);
+  const float eye[3] = {BeF(base + camera + 96), BeF(base + camera + 100), BeF(base + camera + 104)};
+  struct Far {
+    float d2;
+    uint32_t index;
+  };
+  static thread_local std::vector<Far> distant;
+  distant.clear();
+  for (const uint32_t b : t_far_blocks) {
+    const uint32_t word = Be32(base, b + 52);
+    if (!(word >> 23)) continue;
+    ++p.holders;
+    if (word >> 3 & 1) {
+      ++p.loaded;
+      continue;
+    }
+    const uint32_t i = (b - Be32(base, layout + 32)) / kFlagBlock;
+    if (!on) continue;
+    if (!made || i >= f.count || f.pool_of[i] < 0) {
+      ++p.no_copy;
+      continue;
+    }
+    float d2 = 0.0f;
+    for (uint32_t k = 0; k < 3; ++k) {
+      const float lo = BeF(base + b + 24 + 4 * k), hi = BeF(base + b + 36 + 4 * k);
+      const float x = std::max({lo - eye[k], eye[k] - hi, 0.0f});
+      d2 += x * x;
+    }
+    distant.push_back({d2, i});
+  }
+  if (!distant.empty()) {
+    std::sort(distant.begin(), distant.end(), [](const Far& a, const Far& b) { return a.d2 < b.d2; });
+    // What the pools share with the game's: its animations of the moment, its cloths.
+    for (const uint32_t pool : f.pools)
+      std::memcpy(base + pool + kFlagFree + 4, base + manager + kFlagFree + 4, kFlagManager - kFlagFree - 4);
+    const PPCContext after = ctx;
+    for (const Far& b : distant) {
+      if (Be32(base, renderer + kFlagCount) >= 500) {
+        ++p.no_room;
+        continue;
+      }
+      ctx = after;
+      ctx.r3.u64 = f.pools[size_t(f.pool_of[b.index])];
+      ctx.r4.u64 = f.copies + b.index * kFlagBlock;
+      ctx.r5.u64 = drawing;
+      sub_823E1A20(ctx, base);
+      ++p.ours;
+      p.farthest = std::max(p.farthest, std::sqrt(b.d2));
+    }
+    ctx = after;
+  }
+  const uint32_t all = Be32(base, renderer + kFlagCount);
+  p.added += all - game;
+  p.most = std::max(p.most, all), p.list = std::max(p.list, Be32(base, renderer + 0x22A4));
+  const auto now = std::chrono::steady_clock::now();
+  const double ms = std::chrono::duration<double, std::milli>(now - t0).count();
+  p.ms += ms, p.ms_max = std::max(p.ms_max, ms);
+  if (!dev || now - p.last < std::chrono::seconds(2)) return;
+  const double n = double(p.passes);
+  REXLOG_INFO(
+      "PGR4 crowd flags: {} (pgr4_crowd_flags_far {}), passes {}; a pass: blocks as silhouettes {:.0f}, with objects "
+      "{:.1f} (loaded {:.1f}), drawn by us {:.1f}, up to {:.0f} m; flags: the game's {:.1f}, ours {:.1f}, most in the "
+      "pass {} of 500; blocks without room {}{}, without their copy {}{}; the crowd's list up to {} of 880{}; {:.3f} ms "
+      "a pass, {:.3f} at most",
+      on ? "on" : "off", REXCVAR_GET(pgr4_crowd_flags_far), p.passes, p.silhouettes / n, p.holders / n, p.loaded / n,
+      p.ours / n, p.farthest, p.game / n, p.added / n, p.most, p.no_room, p.no_room ? " FAULT" : "", p.no_copy,
+      p.no_copy ? " FAULT" : "", p.list, p.list > 880 ? " FAULT" : "", p.ms / n, p.ms_max);
+  p = FarFlagProbe{};
+  p.last = now;
+}
 
 // --- Precomputed visibility widened (local addition): the track is cut into PVS cells (813 in
 // St Petersburg, numbered in no order along the track), each with the scenery tree's nodes seen
@@ -4193,6 +4667,661 @@ REX_HOOK_RAW(sub_823CD238) {
   }
 }
 
+// --- Ultra+: the scenery in sight down the streets is in the set (local change, 20/12/2026, Tazz: « la
+// banderole blanche et celle noire derrière pop toujours », « la même chose pour les bâtiments »). How
+// the game does it (read in full: sub_823D5D68, sub_823B3F90, sub_8238BD38, sub_823D55C0, sub_823D5150,
+// sub_823D4F50, sub_823C6740, sub_8238A378): it draws the objects listed by the PVS cell the camera is
+// in, two lists made beforehand for each cell (+0x00 the buildings and the road, +0x20 the lamps, the
+// banners and the props; one bit an object). The two banners of St Petersburg's avenue are in the first
+// one, listed from 319 m and 370 m on, while the avenue shows them from 388 m and 581 m: they pop when
+// the camera enters the first cell listing them.
+// Here the cells' boxes give the streets' plan and each cell the objects in plain sight of it along the
+// streets (pgr4_sight.h), worked out once a city on a thread of its own, the cells nearest to the camera
+// first. When the game makes a set, the ones its cell does not list are joined to the two streams it
+// decodes; an object the last set held is kept while it is in the view; one smaller than an output pixel
+// is not joined. The game's own loop without cells (sub_823D5150) then loads what they need, called after
+// its walk on a copy of the zone holding these objects only, for the camera's cell and the one ahead.
+// One view and Ultra+ only; nothing per frame: a set is made when the cell changes.
+REXCVAR_DEFINE_BOOL(pgr4_scenery_in_sight, true, "PGR4",
+                    "Ultra+: the buildings, banners, lamps and props in plain sight down the streets drawn even "
+                    "where the game's lists leave them out (false: they show up when the car gets nearer)");
+namespace {
+void SightPut32(uint8_t* base, uint32_t a, uint32_t v) {
+  for (int i = 0; i < 4; ++i) base[a + i] = uint8_t(v >> (24 - 8 * i));
+}
+// sub_823B3F90's walk of a stream, done the same way: each group's mask (false: not readable).
+bool SightDecode(const uint8_t* base, uint32_t hdr, std::vector<uint8_t>& m) {
+  const uint32_t ptr = Be32(base, hdr), n = Be32(base, hdr + 12);
+  if (n > (1u << 20)) return false;
+  m.assign(n, 0);
+  if (n == 0) return true;
+  if (!ptr) return false;
+  const uint64_t limit = 4ull * n + 16;
+  uint64_t steps = 0;
+  uint32_t off = 0;
+  int64_t rem = n;
+  const auto next = [&](uint8_t& b) {  // the next mask, after the skips before it
+    b = base[ptr + off++];
+    while (b == 0) {
+      rem -= base[ptr + off++];
+      b = base[ptr + off++];
+      if (++steps > limit) return false;
+    }
+    --rem;
+    return true;
+  };
+  uint8_t b = 0;
+  if (!next(b)) return false;
+  while (rem != -1) {
+    const int64_t g = int64_t(n) - rem - 1;
+    if (g < 0 || g >= int64_t(n) || ++steps > limit) return false;
+    m[size_t(g)] = b;
+    if (!next(b)) return false;
+  }
+  return true;
+}
+// The masks written in the same form (a trailing 1 ends it: read, never used).
+std::vector<uint8_t> SightEncode(const std::vector<uint8_t>& m) {
+  std::vector<uint8_t> out;
+  int64_t prev = -1;
+  const auto skip = [&](int64_t gap) {
+    for (; gap > 0; gap -= 255) out.push_back(0), out.push_back(uint8_t(std::min<int64_t>(gap, 255)));
+  };
+  for (size_t g = 0; g < m.size(); ++g) {
+    if (!m[g]) continue;
+    skip(int64_t(g) - prev - 1);
+    out.push_back(m[g]);
+    prev = int64_t(g);
+  }
+  skip(int64_t(m.size()) - prev - 1);
+  out.push_back(1);
+  return out;
+}
+uint32_t SightBits(const std::vector<uint8_t>& m) {
+  uint32_t n = 0;
+  for (const uint8_t b : m) n += uint32_t(std::popcount(b));
+  return n;
+}
+// A list's fields: the cell's stream, the zone's boxes, records and count, a record's size.
+struct SightList {
+  uint32_t stream, boxes, records, count, record;
+};
+constexpr SightList kSightList[2] = {{0x00, 0x08, 0x14, 0x1C, 60}, {0x20, 0x20, 0x2C, 0x34, 112}};
+
+// A city: its data copied once on the game's thread, then each cell's objects in sight (the thread's).
+struct SightKey {
+  uint32_t world = 0, pvs = 0, node = 0, table = 0, cells = 0, ncell = 0, load = 0;
+  uint32_t boxes[2] = {}, count[2] = {};
+  uint64_t sample = 0;
+  bool operator==(const SightKey&) const = default;
+};
+struct SightCity {
+  SightKey key;
+  pgr4::sight::Scene scene;
+  std::vector<pgr4::sight::Cell> cells;
+  std::vector<pgr4::sight::Masks> own, see;  // by cell: the game's lists, the objects in sight
+  std::unique_ptr<std::atomic<uint8_t>[]> ready;
+  std::atomic<int32_t> near_cell{0};  // where the camera is: its neighbourhood first
+  std::atomic<uint32_t> done{0}, us{0}, us_max{0};
+  bool Ready(int32_t c) const {
+    return c >= 0 && size_t(c) < cells.size() && ready[size_t(c)].load(std::memory_order_acquire) != 0;
+  }
+};
+struct SightShared {
+  std::mutex m;
+  std::condition_variable cv;
+  std::shared_ptr<SightCity> city;
+  bool thread = false;
+  pgr4::sight::Masks drawn;  // what the last set holds (the walk loads the ones kept in the view too)
+  uint32_t drawn_world = 0;
+  // The last main pass's view.
+  float plane[6][4] = {};
+  float pixel_tan = 0.0f;
+  bool has_view = false;
+};
+SightShared& Sight() {
+  static SightShared* const s = new SightShared;  // never freed: its thread outlives the statics
+  return *s;
+}
+bool SightWanted() {
+  return g_pgr4_details_ultra_plus.load(std::memory_order_relaxed) && Pgr4NumViewports() < 2 &&
+         REXCVAR_GET(pgr4_scenery_in_sight);
+}
+void SightThread() {
+  SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+  SightShared& g = Sight();
+  for (;;) {
+    std::shared_ptr<SightCity> city;
+    {
+      std::unique_lock lock(g.m);
+      g.cv.wait(lock, [&] { return g.city && g.city->done.load() < g.city->cells.size(); });
+      city = g.city;
+    }
+    const size_t n = city->cells.size();
+    const int32_t at = city->near_cell.load(std::memory_order_relaxed);
+    const pgr4::sight::Cell& o = city->cells[at >= 0 && size_t(at) < n ? size_t(at) : 0];
+    size_t best = n;
+    float best_d = 0.0f;
+    for (size_t c = 0; c < n; ++c) {
+      if (city->ready[c].load(std::memory_order_relaxed)) continue;
+      float d = 0.0f;
+      for (int k = 0; k < 3; ++k) {
+        const pgr4::sight::Cell& e = city->cells[c];
+        const float x = 0.5f * (e.lo[k] + e.hi[k] - o.lo[k] - o.hi[k]);
+        d += x * x;
+      }
+      if (best == n || d < best_d) best = c, best_d = d;
+    }
+    if (best == n) continue;
+    const auto t0 = std::chrono::steady_clock::now();
+    pgr4::sight::LookFromCell(city->scene, city->cells[best], city->see[best]);
+    const uint32_t us = uint32_t(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count());
+    city->ready[best].store(1, std::memory_order_release);
+    city->us += us;
+    if (us > city->us_max.load(std::memory_order_relaxed)) city->us_max = us;
+    ++city->done;
+  }
+}
+SightKey SightKeyOf(const uint8_t* base, uint32_t world, uint32_t node) {
+  SightKey k;
+  k.world = world, k.node = node, k.pvs = Be32(base, world + 0xF114);
+  if (!k.pvs || !node) return k;
+  k.table = Be32(base, Be32(base, k.pvs) + 12 * Be32(base, node + 4));
+  k.cells = Be32(base, world + 0xEFDC), k.ncell = Be32(base, world + 0xEFE4);
+  k.load = g_sight_load.load(std::memory_order_relaxed);
+  for (int l = 0; l < 2; ++l) {
+    k.boxes[l] = Be32(base, node + kSightList[l].boxes), k.count[l] = Be32(base, node + kSightList[l].count);
+    if (k.boxes[l])
+      for (uint32_t i = 0; i < 32 && k.count[l]; ++i)
+        k.sample = (k.sample ^ Be32(base, k.boxes[l] + 32 * (k.count[l] / 2) + 4 * (i & 7))) * 1099511628211ull + i;
+  }
+  return k;
+}
+// The city of the set being made (game's thread): copied when it is another one; null: not readable.
+std::shared_ptr<SightCity> SightCityOf(const uint8_t* base, const SightKey& key) {
+  SightShared& g = Sight();
+  {
+    std::lock_guard lock(g.m);
+    if (g.city && g.city->key == key) return g.city->cells.empty() ? nullptr : g.city;
+  }
+  const auto t0 = std::chrono::steady_clock::now();
+  auto city = std::make_shared<SightCity>();
+  city->key = key;
+  bool ok = key.table && key.cells && key.ncell && key.ncell < 65536;
+  std::vector<pgr4::sight::Cell> cells(ok ? key.ncell : 0);
+  std::vector<pgr4::sight::Masks> own(cells.size());
+  pgr4::sight::Scene& s = city->scene;
+  for (size_t l = 0; l < 2 && ok; ++l) {
+    ok = key.boxes[l] && key.count[l] && key.count[l] < (1u << 20);
+    if (!ok) break;
+    s.box[l].resize(key.count[l]);
+    for (uint32_t i = 0; i < key.count[l]; ++i) {
+      const uint8_t* const p = base + key.boxes[l] + 32 * i;
+      pgr4::sight::Box& b = s.box[l][i];
+      b = {BeF(p), BeF(p + 4), BeF(p + 8), BeF(p + 16), BeF(p + 20), BeF(p + 24), 0.0f};
+      b.r = std::sqrt(b.hx * b.hx + b.hy * b.hy + b.hz * b.hz);
+    }
+  }
+  for (uint32_t c = 0; c < cells.size() && ok; ++c) {
+    for (uint32_t k = 0; k < 3; ++k) {
+      cells[c].lo[k] = BeF(base + key.cells + 40 * c + 4 * k);
+      cells[c].hi[k] = BeF(base + key.cells + 40 * c + 12 + 4 * k);
+    }
+    for (size_t l = 0; l < 2 && ok; ++l) {
+      ok = SightDecode(base, key.table + c * 0x3C + kSightList[l].stream, own[c][l]);
+      if (!ok || own[c][l].empty()) continue;  // a cell without a list: nothing of its own
+      std::vector<uint8_t>& all = s.listed[l];
+      if (all.empty()) all.assign(own[c][l].size(), 0);
+      ok = all.size() == own[c][l].size() && all.size() * 8 < size_t(key.count[l]) + 8;
+      for (size_t i = 0; i < all.size() && ok; ++i) all[i] |= own[c][l][i];
+    }
+  }
+  ok = ok && pgr4::sight::MakePlan(s, cells);
+  if (ok) {
+    city->ready = std::make_unique<std::atomic<uint8_t>[]>(cells.size());
+    city->see.resize(cells.size());
+    city->cells = std::move(cells), city->own = std::move(own);
+  }
+  REXLOG_INFO("PGR4 in sight: city read{}: {} cells, {} / {} objects (listed by a cell {} / {}), the streets' plan "
+              "{} x {} m, {:.1f} ms",
+              ok ? "" : " FAULT (the game's lists kept)", key.ncell, key.count[0], key.count[1],
+              SightBits(s.listed[0]), SightBits(s.listed[1]), s.w, s.h,
+              std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+  std::lock_guard lock(g.m);
+  g.city = city;  // kept when not readable too: not tried again at each set
+  for (auto& d : g.drawn) d.clear();
+  if (ok && !g.thread) {
+    g.thread = true;
+    std::thread(SightThread).detach();
+  }
+  g.cv.notify_one();
+  return ok ? city : nullptr;
+}
+// The objects in sight of a cell that it does not list, the ones smaller than a pixel from all of it out.
+uint32_t SightAdd(const SightCity& city, int32_t cell, size_t l, const std::vector<uint8_t>& own, float tan,
+                  std::vector<uint8_t>& to) {
+  if (!city.Ready(cell)) return 0;
+  const std::vector<uint8_t>& see = city.see[size_t(cell)][l];
+  const pgr4::sight::Cell& e = city.cells[size_t(cell)];
+  uint32_t small = 0;
+  for (size_t g = 0; g < see.size() && g < to.size(); ++g)
+    for (uint32_t v = uint32_t(see[g]) & ~uint32_t(g < own.size() ? own[g] : 0); v; v &= v - 1) {
+      const int k = std::countr_zero(v);
+      const pgr4::sight::Box& b = city.scene.box[l][g * 8 + size_t(k)];
+      const float dx = std::max({e.lo[0] - b.cx, b.cx - e.hi[0], 0.0f});
+      const float dy = std::max({e.lo[1] - b.cy, b.cy - e.hi[1], 0.0f});
+      const float dz = std::max({e.lo[2] - b.cz, b.cz - e.hi[2], 0.0f});
+      if (tan > 0.0f && 2.0f * b.r < tan * (std::sqrt(dx * dx + dy * dy + dz * dz) - b.r)) {
+        ++small;
+        continue;
+      }
+      to[g] |= uint8_t(1u << k);
+    }
+  return small;
+}
+
+// The view of the main pass (its thread): the planes as sub_8238A378 tests them, x f32[3] .. d f32[0].
+void SightKeepView(const PPCVRegister* const planes[6], float pixel_tan) {
+  SightShared& g = Sight();
+  std::lock_guard lock(g.m);
+  for (int i = 0; i < 6; ++i)
+    for (int k = 0; k < 4; ++k) g.plane[i][k] = planes[i]->f32[3 - k];
+  g.pixel_tan = pixel_tan, g.has_view = true;
+}
+
+// The probe (development), every 2 s, in values. The game's thread, but for the walks' counts.
+struct SightProbe {
+  uint32_t sets = 0, applied = 0, waited = 0, unread = 0, raised = 0, faults = 0, jumps = 0;
+  uint64_t own[2] = {}, joined[2] = {}, kept[2] = {}, small[2] = {}, own_in[2] = {}, joined_in[2] = {};
+  uint32_t sudden[2] = {}, hidden[2] = {}, vanished[2] = {}, most[2] = {}, array[2] = {};
+  double ms = 0, ms_max = 0;
+  std::string examples;
+  int shown = 0;
+  std::chrono::steady_clock::time_point last{};
+} g_sight_probe;
+std::atomic<uint32_t> g_sight_transparent{0}, g_sight_kind14c{0};  // the tables the passes fill (most)
+std::atomic<uint32_t> g_sight_walks{0}, g_sight_asked[2] = {}, g_sight_forced{0};
+pgr4::sight::Masks g_sight_prev, g_sight_prev_own;  // the last set and its cell's part (game's thread)
+float g_sight_prev_eye[3] = {};
+uint32_t g_sight_prev_world = 0;
+
+// The set being made (game's thread).
+thread_local uint32_t t_sight_world = 0;  // 0: the game's own
+thread_local bool t_sight_apply = false;
+thread_local int t_sight_made = -1;        // 1 the cell's objects in sight not known yet, 2 known
+thread_local uint32_t t_sight_stream[2] = {};
+int g_sight_sig[2] = {};                   // how each of the two sets was made: 0 the game's, 1, 2
+uint32_t g_sight_buf[2] = {}, g_sight_buf_size[2] = {};
+
+bool SightWrite(uint8_t* base, size_t l, uint32_t hdr, const std::vector<uint8_t>& m) {
+  const std::vector<uint8_t> bytes = SightEncode(m);
+  const uint32_t need = 32 + uint32_t(bytes.size());
+  if (g_sight_buf_size[l] < need) {
+    auto* const memory = rex::system::kernel_memory();
+    const uint32_t size = need * 2, block = memory->SystemHeapAlloc(size);
+    if (!block) return false;
+    if (g_sight_buf[l]) memory->SystemHeapFree(g_sight_buf[l]);
+    g_sight_buf[l] = block, g_sight_buf_size[l] = size;
+  }
+  const uint32_t h = g_sight_buf[l];
+  std::memcpy(base + h, base + hdr, 16);  // the header as the game's, the bytes ours
+  SightPut32(base, h, h + 16);
+  std::memcpy(base + h + 16, bytes.data(), bytes.size());
+  std::vector<uint8_t> back;
+  if (!SightDecode(base, h, back) || back != m) return false;  // read back as the game will
+  t_sight_stream[l] = h;
+  return true;
+}
+std::string SightName(uint8_t* base, uint32_t node, size_t l, size_t n, const pgr4::sight::Box& b, const float eye[3],
+                      float tan) {
+  const float x = b.cx - eye[0], y = b.cy - eye[1], z = b.cz - eye[2], d = std::sqrt(x * x + y * y + z * z);
+  return fmt::format(" [{} {} 0x{:08X} at {:.0f} {:.0f} {:.0f}, {:.0f} m, {:.0f} px]", l ? "small" : "building", n,
+                     Be32(base, node + kSightList[l].records) + uint32_t(n) * kSightList[l].record, b.cx, b.cy, b.cz,
+                     d, tan > 0.0f ? 2.0f * b.r / (tan * std::max(d, 1.0f)) : 0.0f);
+}
+// The set of the camera's cell: what the game's lists hold, then ours.
+void SightCompose(uint8_t* base, uint32_t world, uint32_t node, const float eye[3], int32_t cell, uint32_t sizes[2]) {
+  const auto t0 = std::chrono::steady_clock::now();
+  const bool dev = g_pgr4_dev.load(std::memory_order_relaxed);
+  SightProbe& p = g_sight_probe;
+  const SightKey key = SightKeyOf(base, world, node);
+  if (!key.pvs || cell < 0 || uint32_t(cell) >= key.ncell) return;
+  const std::shared_ptr<SightCity> city = SightCityOf(base, key);
+  if (!city) return;
+  city->near_cell.store(cell, std::memory_order_relaxed);
+  SightShared& g = Sight();
+  float plane[6][4], tan;
+  bool has_view;
+  {
+    std::lock_guard lock(g.m);
+    std::memcpy(plane, g.plane, sizeof plane);
+    tan = g.pixel_tan, has_view = g.has_view;
+  }
+  const bool ready = city->Ready(cell);
+  t_sight_made = ready ? 2 : 1;
+  ++p.sets;
+  p.waited += t_sight_apply && !ready;
+  const bool follow = g_sight_prev_world == world && g_sight_prev[0].size() == city->scene.listed[0].size() &&
+                      g_sight_prev[1].size() == city->scene.listed[1].size();
+  pgr4::sight::Masks now, own;
+  for (size_t l = 0; l < 2; ++l) {
+    const uint32_t hdr = key.table + uint32_t(cell) * 0x3C + kSightList[l].stream;
+    const size_t groups = city->scene.listed[l].size();
+    if (!SightDecode(base, hdr, own[l]) || own[l].size() != groups) {
+      ++p.unread;
+      own[l].assign(groups, 0);
+      now[l] = own[l];
+      continue;
+    }
+    now[l] = own[l];
+    if (!t_sight_apply) continue;
+    p.small[l] += SightAdd(*city, cell, l, own[l], tan, now[l]);
+    uint32_t kept = 0;
+    if (follow && has_view)
+      for (size_t i = 0; i < groups; ++i)
+        for (uint32_t v = uint32_t(g_sight_prev[l][i]) & ~uint32_t(now[l][i]); v; v &= v - 1) {
+          const int k = std::countr_zero(v);
+          if (!pgr4::sight::InView(plane, city->scene.box[l][i * 8 + size_t(k)])) continue;
+          now[l][i] |= uint8_t(1u << k);
+          ++kept;
+        }
+    p.kept[l] += kept;
+    if (now[l] == own[l]) continue;
+    if (!SightWrite(base, l, hdr, now[l])) {
+      ++p.unread;
+      now[l] = own[l];
+      continue;
+    }
+    sizes[l] = SightBits(now[l]);
+  }
+  p.applied += t_sight_apply;
+  const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  p.ms += ms, p.ms_max = std::max(p.ms_max, ms);
+  if (dev) {
+    float move = 0.0f;
+    for (int k = 0; k < 3; ++k) move += (eye[k] - g_sight_prev_eye[k]) * (eye[k] - g_sight_prev_eye[k]);
+    const bool jump = !follow || move > 100.0f * 100.0f;  // another place: everything is new there
+    p.jumps += jump;
+    pgr4::sight::Masks clear;
+    if (!jump) {
+      for (size_t l = 0; l < 2; ++l) clear[l].assign(now[l].size(), 0);
+      pgr4::sight::Look(city->scene, eye[0], eye[2], clear);
+    }
+    for (size_t l = 0; l < 2; ++l) {
+      p.own[l] += SightBits(own[l]), p.joined[l] += SightBits(now[l]) - SightBits(own[l]);
+      if (!has_view) continue;
+      for (size_t i = 0; i < now[l].size(); ++i) {
+        const uint32_t was = jump ? now[l][i] : g_sight_prev[l][i];
+        for (uint32_t v = uint32_t(now[l][i]) | was; v; v &= v - 1) {
+          const int k = std::countr_zero(v);
+          const size_t n = i * 8 + size_t(k);
+          const pgr4::sight::Box& b = city->scene.box[l][n];
+          if (!pgr4::sight::InView(plane, b)) continue;
+          const bool in = now[l][i] >> k & 1, before = was >> k & 1;
+          if (in) ++(own[l][i] >> k & 1 ? p.own_in[l] : p.joined_in[l]);
+          if (in == before) continue;
+          const float x = b.cx - eye[0], y = b.cy - eye[1], z = b.cz - eye[2];
+          if (2.0f * b.r < tan * (std::sqrt(x * x + y * y + z * z) - b.r)) continue;
+          const bool seen = clear[l][i] >> k & 1;
+          ++(!in ? p.vanished[l] : seen ? p.sudden[l] : p.hidden[l]);
+          if ((seen || !in) && p.shown < 4)
+            ++p.shown, p.examples += (in ? "" : " gone") + SightName(base, node, l, n, b, eye, tan);
+        }
+      }
+    }
+  }
+  g_sight_prev = now, g_sight_prev_own = own;
+  g_sight_prev_world = world;
+  std::memcpy(g_sight_prev_eye, eye, sizeof g_sight_prev_eye);
+  std::lock_guard lock(g.m);
+  g.drawn = std::move(now);
+  g.drawn_world = t_sight_apply ? world : 0;
+}
+// Its blocks not loaded yet among the last set's objects in the view (the game draws nothing of them).
+void SightBlocks(uint8_t* base, const SightCity& city, const float plane[6][4], float tan, uint32_t missing[2][2],
+                 std::string& names) {
+  const uint32_t world = city.key.world, state = Be32(base, world + 0x28), models = Be32(base, world + 0x40);
+  int shown = 0;
+  const auto absent = [&](uint32_t block) { return (base[state + 64 * (block & 0xFFFFu)] & 0x80) != 0; };
+  for (size_t l = 0; l < 2; ++l) {
+    const uint32_t records = Be32(base, city.key.node + kSightList[l].records);
+    if (g_sight_prev[l].size() != city.scene.listed[l].size()) continue;
+    for (size_t i = 0; i < g_sight_prev[l].size(); ++i)
+      for (uint32_t v = g_sight_prev[l][i]; v; v &= v - 1) {
+        const int k = std::countr_zero(v);
+        const size_t n = i * 8 + size_t(k);
+        const pgr4::sight::Box& b = city.scene.box[l][n];
+        if (!pgr4::sight::InView(plane, b)) continue;
+        const uint32_t rec = records + uint32_t(n) * kSightList[l].record;
+        bool out = false;
+        if (l == 0) {
+          if (int16_t(Be32(base, rec + 24)) < 0) continue;  // +0x1A: the game leaves it out
+          const uint32_t list = Be32(base, rec + 48);
+          for (uint32_t j = 0, c = std::min(Be32(base, rec + 56), 64u); j < c && !out; ++j)
+            out = absent(uint32_t(base[list + 2 * j]) << 8 | base[list + 2 * j + 1]);
+        } else {
+          const uint32_t mesh = uint32_t(base[rec + 76]) << 8 | base[rec + 77];
+          const uint32_t model = Be32(base, models + 4 * mesh);
+          if (model && int32_t(Be32(base, model + 24)) > 0) out = absent(Be32(base, Be32(base, model + 16) + 12));
+        }
+        if (!out) continue;
+        const bool ours = !(g_sight_prev_own[l][i] >> k & 1);
+        ++missing[l][ours];
+        if (ours && shown < 3) ++shown, names += SightName(base, city.key.node, l, n, b, g_sight_prev_eye, tan);
+      }
+  }
+}
+void SightLog(uint8_t* base, uint32_t world) {
+  SightProbe& p = g_sight_probe;
+  const auto now = std::chrono::steady_clock::now();
+  if (now - p.last < std::chrono::seconds(2)) return;
+  p.last = now;
+  SightShared& g = Sight();
+  std::shared_ptr<SightCity> city;
+  float plane[6][4], tan;
+  bool has_view;
+  {
+    std::lock_guard lock(g.m);
+    city = g.city;
+    std::memcpy(plane, g.plane, sizeof plane);
+    tan = g.pixel_tan, has_view = g.has_view;
+  }
+  if (!city || city->cells.empty() || city->key.world != world || city->key.pvs != Be32(base, world + 0xF114)) return;
+  uint32_t missing[2][2] = {};
+  std::string names;
+  if (has_view && g_sight_prev_world == world) SightBlocks(base, *city, plane, tan, missing, names);
+  const uint32_t done = city->done.load(), n = std::max(p.sets, 1u);
+  const uint32_t transparent = g_sight_transparent.exchange(0), kind14c = g_sight_kind14c.exchange(0);
+  REXLOG_INFO(
+      "PGR4 in sight: {} (pgr4_scenery_in_sight {}); cells known {} of {} ({:.1f} ms each, {:.1f} at most); sets {} "
+      "({} with ours, {} before the cell was known, {} at another place), {:.2f} ms each, {:.2f} at most; a set, "
+      "buildings / small: the cell's {} / {}, joined {} / {} (kept in the view {} / {}, under a pixel left out {} / "
+      "{}); in the view: the cell's {} / {}, joined {} / {}",
+      SightWanted() ? "on" : "off", REXCVAR_GET(pgr4_scenery_in_sight), done, city->cells.size(),
+      city->us.load() / 1000.0 / std::max(done, 1u), city->us_max.load() / 1000.0, p.sets, p.applied, p.waited, p.jumps,
+      p.ms / n, p.ms_max, p.own[0] / n, p.own[1] / n, p.joined[0] / n, p.joined[1] / n, p.kept[0] / n, p.kept[1] / n,
+      p.small[0] / n, p.small[1] / n, p.own_in[0] / n, p.own_in[1] / n, p.joined_in[0] / n, p.joined_in[1] / n);
+  REXLOG_INFO(
+      "PGR4 in sight, faults: shown at once in plain sight {} / {}{}, round a corner {} / {}, gone from the view {} / "
+      "{}{};{} now in the view without their data: the cell's {} / {}, joined {} / {}{}; streams not read {}{}; lists "
+      "up to {} / {} objects of {} / {} places, counts raised {}, over {}{}; loading: walks {}, asked {} / {}, forced "
+      "{}; transparent table up to {} of 1024, kind 0x14C up to {} of 1024{}",
+      p.sudden[0], p.sudden[1], p.applied && p.sudden[0] + p.sudden[1] ? " FAULT" : "", p.hidden[0], p.hidden[1],
+      p.vanished[0], p.vanished[1], p.applied && p.vanished[0] + p.vanished[1] ? " FAULT" : "", p.examples,
+      missing[0][0], missing[1][0], missing[0][1], missing[1][1], names, p.unread, p.unread ? " FAULT" : "", p.most[0],
+      p.most[1], p.array[0], p.array[1], p.raised, p.faults, p.faults ? " FAULT" : "", g_sight_walks.exchange(0),
+      g_sight_asked[0].exchange(0), g_sight_asked[1].exchange(0), g_sight_forced.exchange(0), transparent, kind14c,
+      transparent >= 1024 || kind14c > 1024 ? " FAULT" : "");
+  p = SightProbe{};
+  p.last = now;
+}
+// The fixed tables the main pass filled (sub_823B0EB0): the transparent objects' (count world +0xEF98, the
+// ones past 0x400 dropped by the game) and kind 0x14C's (*(world +0x7F94), count +0x5000, 1024 places).
+void SightTables(const uint8_t* base, uint32_t world) {
+  const uint32_t t = Be32(base, world + 0xEF98), table = Be32(base, world + 0x7F94);
+  const uint32_t k = table ? Be32(base, table + 0x5000) : 0;
+  if (t > g_sight_transparent.load(std::memory_order_relaxed)) g_sight_transparent = t;
+  if (k > g_sight_kind14c.load(std::memory_order_relaxed)) g_sight_kind14c = k;
+}
+// How the set of a cell should be made now (g_sight_sig).
+int SightSignature(const uint8_t* base, uint32_t world, int32_t cell, bool on) {
+  if (!on) return 0;
+  SightShared& g = Sight();
+  std::lock_guard lock(g.m);
+  return g.city && g.city->key.world == world && g.city->key.pvs == Be32(base, world + 0xF114) && g.city->Ready(cell)
+             ? 2
+             : 1;
+}
+}  // namespace
+// The three streams of the set being made: the first two ours when they hold more.
+REX_EXTERN(__imp__sub_823B3F90);
+REX_HOOK_RAW(sub_823B3F90) {
+  if (t_sight_world) {
+    const uint32_t lr = uint32_t(ctx.lr);
+    const uint32_t ours = lr == 0x823D5F4C ? t_sight_stream[0] : lr == 0x823D6188 ? t_sight_stream[1] : 0;
+    if (ours) ctx.r4.u64 = ours;
+  }
+  __imp__sub_823B3F90(ctx, base);
+}
+REX_EXTERN(__imp__sub_823D5D68);
+REX_HOOK_RAW(sub_823D5D68) {
+  const uint32_t world = t_sight_world, node = ctx.r4.u32;
+  const uint32_t slot = world ? Be32(base, world + 0xF110) : 0;
+  if (!world || world != ctx.r3.u32 || slot > 1) {
+    __imp__sub_823D5D68(ctx, base);
+    return;
+  }
+  const uint32_t set = world + 0x60 * slot, pvs = Be32(base, world + 0xF114);
+  const float eye[3] = {BeF(base + set + 0xF080), BeF(base + set + 0xF084), BeF(base + set + 0xF088)};
+  uint32_t sizes[2] = {}, file[2] = {};
+  t_sight_stream[0] = t_sight_stream[1] = 0;
+  SightCompose(base, world, node, eye, int32_t(Be32(base, set + 0xF078)), sizes);
+  // The lists are sized from the file's most objects a cell (PVS +0x18, +0x1C), written without a check:
+  // raised for this call when ours hold more.
+  for (uint32_t l = 0; l < 2; ++l) {
+    if (!t_sight_stream[l]) continue;
+    file[l] = Be32(base, pvs + 0x18 + 4 * l);
+    if (sizes[l] > file[l]) SightPut32(base, pvs + 0x18 + 4 * l, sizes[l]), ++g_sight_probe.raised;
+  }
+  __imp__sub_823D5D68(ctx, base);
+  for (uint32_t l = 0; l < 2; ++l) {
+    if (file[l]) SightPut32(base, pvs + 0x18 + 4 * l, file[l]);
+    t_sight_stream[l] = 0;
+    const uint32_t held = Be32(base, set + 0xF090 + 8 * l) + Be32(base, set + 0xF094 + 8 * l);
+    const uint32_t places = std::min(Be32(base, set + 0xF054 + 12 * l), Be32(base, set + 0xF058 + 12 * l));
+    SightProbe& p = g_sight_probe;
+    p.most[l] = std::max(p.most[l], held);
+    p.array[l] = p.array[l] ? std::min(p.array[l], places) : places;
+    p.faults += held > places;
+  }
+}
+// The streaming's walk of a zone: after the game's, its own loop without cells on our objects.
+REX_EXTERN(__imp__sub_823D55C0);
+REX_EXTERN(sub_823D5150);
+REX_HOOK_RAW(sub_823D55C0) {
+  const uint32_t world = ctx.r3.u32, node = ctx.r4.u32;
+  const PPCContext saved = ctx;
+  __imp__sub_823D55C0(ctx, base);
+  if (!world || !node || !SightWanted()) return;
+  SightShared& g = Sight();
+  std::shared_ptr<SightCity> city;
+  pgr4::sight::Masks drawn;
+  float tan;
+  {
+    std::lock_guard lock(g.m);
+    city = g.city;
+    if (g.drawn_world == world) drawn = g.drawn;
+    tan = g.pixel_tan;
+  }
+  if (!city || city->cells.empty() || city->key.world != world || city->key.node != node ||
+      city->key.pvs != Be32(base, world + 0xF114))
+    return;
+  const uint32_t view = world + Be32(base, world + 0x72C) * 0xE0;
+  const int32_t cam = int32_t(Be32(base, view + 0x170)), ahead = int32_t(Be32(base, view + 0x1E0));
+  if (cam < 0) return;  // the game's walk was that loop, over everything
+  static std::mutex walk_m;  // the zone's copy below
+  std::lock_guard walk(walk_m);
+  static uint32_t zone = 0, zone_size = 0;
+  std::vector<uint32_t> ids[2];
+  for (size_t l = 0; l < 2; ++l) {
+    std::vector<uint8_t> want(city->scene.listed[l].size(), 0);
+    for (const int32_t c : {cam, ahead})
+      if (c >= 0 && size_t(c) < city->cells.size()) SightAdd(*city, c, l, city->own[size_t(c)][l], tan, want);
+    if (drawn[l].size() == want.size()) {  // the ones the last set holds: maybe kept in the view
+      const std::vector<uint8_t>& own = city->own[size_t(cam)][l];
+      for (size_t i = 0; i < want.size(); ++i) want[i] |= drawn[l][i] & ~(i < own.size() ? own[i] : 0);
+    }
+    const uint32_t records = Be32(base, node + kSightList[l].records);
+    for (size_t i = 0; i < want.size(); ++i)
+      for (uint32_t v = want[i]; v; v &= v - 1) {
+        const uint32_t n = uint32_t(i * 8) + uint32_t(std::countr_zero(v));
+        if (l == 0 && int16_t(Be32(base, records + n * 60 + 24)) < 0) continue;  // +0x1A: left out by the game
+        ids[l].push_back(n);
+      }
+  }
+  if (ids[0].empty() && ids[1].empty()) return;
+  constexpr uint32_t kNode = 0x50;
+  uint32_t need = kNode;
+  for (size_t l = 0; l < 2; ++l) need += uint32_t(ids[l].size()) * (32 + kSightList[l].record) + 32;
+  if (zone_size < need) {
+    auto* const memory = rex::system::kernel_memory();
+    const uint32_t size = need + need / 2, block = memory->SystemHeapAlloc(size);
+    if (!block) return;
+    if (zone) memory->SystemHeapFree(zone);
+    zone = block, zone_size = size;
+  }
+  std::memcpy(base + zone, base + node, kNode);
+  uint32_t at = (zone + kNode + 15) & ~15u;
+  for (size_t l = 0; l < 2; ++l) {
+    const SightList& f = kSightList[l];
+    const uint32_t boxes = Be32(base, node + f.boxes), records = Be32(base, node + f.records);
+    const uint32_t count = uint32_t(ids[l].size()), to_boxes = at, to_records = at + 32 * count;
+    for (uint32_t i = 0; i < count; ++i) {
+      std::memcpy(base + to_boxes + 32 * i, base + boxes + 32 * ids[l][i], 32);
+      std::memcpy(base + to_records + f.record * i, base + records + f.record * ids[l][i], f.record);
+    }
+    SightPut32(base, zone + f.boxes, to_boxes);
+    SightPut32(base, zone + f.records, to_records);
+    SightPut32(base, zone + f.count, count);
+    at = (to_records + f.record * count + 15) & ~15u;
+    g_sight_asked[l] += count;
+  }
+  const PPCContext after = ctx;
+  ctx = saved;
+  ctx.r4.u64 = zone;
+  sub_823D5150(ctx, base);
+  ctx = after;
+  ++g_sight_walks;
+}
+// The walk's check: one more when what is known of the camera's cell or of the one ahead changed (the
+// game's own come with the camera's moves, its turns and the cells' changes), with its ForceRequest. A
+// walk starts by putting both cells to -1 (sub_823D6F68): nothing is concluded until they are back.
+REX_EXTERN(__imp__sub_8238C8D0);
+REX_HOOK_RAW(sub_8238C8D0) {
+  constexpr uint32_t kForceRequest = 0x82AA2690;  // World.Streaming.ForceRequest (bool, sub_823D6F68)
+  static std::atomic<int> last{0};
+  int known = 0;  // -1: not now
+  if (SightWanted()) {
+    known = -1;
+    SightShared& g = Sight();
+    std::lock_guard lock(g.m);
+    if (g.city && !g.city->cells.empty()) {
+      const uint32_t world = g.city->key.world;
+      if (world == Be32(base, 0x82A985E8) && g.city->key.pvs == Be32(base, world + 0xF114)) {
+        const uint32_t view = world + Be32(base, world + 0x72C) * 0xE0;
+        const int32_t cam = int32_t(Be32(base, view + 0x170)), ahead = int32_t(Be32(base, view + 0x1E0));
+        if (cam >= 0 && ahead >= 0) known = 1 + g.city->Ready(cam) + 2 * g.city->Ready(ahead);
+      }
+    }
+  }
+  const bool force = known >= 0 && last.exchange(known) != known;
+  const uint8_t was = base[kForceRequest];
+  if (force) base[kForceRequest] = 1, ++g_sight_forced;
+  __imp__sub_8238C8D0(ctx, base);
+  if (force) base[kForceRequest] = was;
+}
+
 // Test: the per-cell visible set (sub_8238BD38, after the PVS update: two cached entries of 96
 // bytes from world+61560, each its cell, the camera then and a frame stamp, the set made by
 // sub_8238C398 walking the scenery tree) computed again every frame from the camera now: both
@@ -4203,7 +5332,30 @@ REXCVAR_DEFINE_BOOL(pgr4_pvs_refresh, false, "PGR4",
 REX_EXTERN(__imp__sub_8238BD38);
 REX_HOOK_RAW(sub_8238BD38) {
   const uint32_t world = ctx.r3.u32;
+  // pgr4_scenery_in_sight: the sets made again when they should hold something else; the one not in use
+  // always (it may lack what the other kept in the view).
+  const bool sight = world && SightWanted();
+  const bool follow = sight || (world && g_pgr4_dev.load(std::memory_order_relaxed) && Pgr4NumViewports() < 2 &&
+                                g_pgr4_details_ultra_plus.load(std::memory_order_relaxed));
+  int32_t cells[2] = {-1, -1};
+  for (uint32_t i = 0; world && i < 2; ++i) {
+    const uint32_t at = world + 0xF078 + 0x60 * i;
+    cells[i] = int32_t(Be32(base, at));
+    if (cells[i] < 0) continue;
+    if (g_sight_sig[i] == SightSignature(base, world, cells[i], sight) && (!sight || i == Be32(base, world + 0xF110)))
+      continue;
+    SightPut32(base, at, 0xFFFFFFFEu);  // a cell none has: made again
+    cells[i] = -2;
+  }
+  t_sight_world = follow ? world : 0, t_sight_apply = sight, t_sight_made = -1;
   __imp__sub_8238BD38(ctx, base);
+  t_sight_world = 0;
+  for (uint32_t i = 0; world && i < 2; ++i) {
+    const int32_t cell = int32_t(Be32(base, world + 0xF078 + 0x60 * i));
+    if (cell != cells[i])
+      g_sight_sig[i] = !sight ? 0 : t_sight_made >= 0 ? t_sight_made : SightSignature(base, world, cell, true);
+  }
+  if (follow && g_pgr4_dev.load(std::memory_order_relaxed)) SightLog(base, world);
   // The world's highest scenery LOD (sub_823D67A0), read and forced: tunables.h.
   if (world) {
     if (const int32_t forced = g_pgr4_force_world_max_lod.load(std::memory_order_relaxed); forced >= 0) {
@@ -5438,6 +6590,10 @@ void Pgr4VibrationOptionHook(PPCRegister& r11, PPCRegister& f1) {
               "{:g}, the game's own store {}",
               kept, kept == 0 ? "off" : kept == 2 ? "original" : "enhanced", asked, game);
 }
+// Local change (20/12/2026): a switch of the game's own menus (pgr4_menu.cpp), kept in pgr4.toml.
+void Pgr4SaveMenuSwitch(const char* key, bool value) {
+  WriteTomlSetting(key, value ? "true" : "false");
+}
 // Local change (04/12/2026, Tazz: « une option sous vibration qui s'appelle gachette adaptative
 // avec le chois activé / desactivé (activé par defaut) »; 08/12/2026 15:57: « sur off il coupe tout
 // les effets lié a l'adapattif »): the menus' DUALSENSE EFFECTS saved as OFF (pgr4_menu.cpp,
@@ -5486,6 +6642,71 @@ namespace {
 // The Vibration option of a pad (mgr + pad x 0x760 + 0x430): the haptics only with ENHANCED (1);
 // 0 off, 2 ORIGINAL (Pgr4VibrationOptionHook).
 bool VibrationEnhanced(uint8_t option) { return option != 0 && option != 2; }
+}  // namespace
+// Local change (20/12/2026, Tazz: « elles ne s'activent pas tout de suite après le chargement d'une
+// course ; par exemple les gâchettes de la DualSense ne sont adaptatives que dès que l'on passe la
+// ligne en mode départ lancé, ou pareil pendant la petite présentation de début de course »): the
+// haptics from the end of the load in a rolling start. The game then drives the player's vehicle to
+// the line itself: a race mode's start (sub_82533C48) sets its driver state +0x14 from 0 (the
+// player) to 1 (the game) when the race has a rolling start (byte 0x82B5E391, what
+// Profile.IsRollingStart answers), and the first crossing of the line (race event 1, sub_82533EC8
+// and the modes' own) sets it back to 0. In state 1 the car's update (sub_822E2880) does not call
+// the mixer and sends 0 to the motors, the bike's (sub_822F9D70) calls its mixer inactive: the pad
+// had no vehicle until the line (run.log 20/12/2026 11:08:54 to 11:09:08). Here, for a pad in
+// ENHANCED only, the mixer runs as in state 0 and its motors are sent as sub_822DC7B0 sends them;
+// the effects follow what the car does on its way. Never after the line (the vehicle's race record
+// says started: 0x82A3E504 + i x 0x3F0 + 0x3E8, GothamSystem.GetRaceStarted), so not after the
+// finish (state 1 too) nor in a replay (state 2).
+REXCVAR_DEFINE_BOOL(pgr4_haptics_before_start, true, "PGR4",
+                    "VIBRATION ENHANCED: the pads' effects and the DualSense's triggers from the end of "
+                    "the load in a rolling start, while the game drives to the line (false: from the line)");
+extern std::atomic<bool> g_pgr4_dev;  // pgr4-native draw.cpp: development only
+extern bool g_pgr4_race_screen;       // pgr4-native draw.cpp
+namespace {
+constexpr uint32_t kPadsManager = 0x82A90680, kRollingStart = 0x82B5E391;
+float BeFloatAt(const uint8_t* base, uint32_t a) {
+  const uint32_t u = WheelBeU32(GuestBytes(base, a));
+  float f;
+  std::memcpy(&f, &u, 4);
+  return f;
+}
+// The vehicle's place in the race's list (0x82A84478, 8 bytes each, the vehicle at +4; its count at
+// 0x82A84480), the index of its race record (sub_82533EC8 reads both with the same one); -1: none.
+int RaceIndexOf(const uint8_t* base, uint32_t vehicle) {
+  const uint32_t list = WheelBeU32(GuestBytes(base, 0x82A84478));
+  const int32_t count = int32_t(WheelBeU32(GuestBytes(base, 0x82A84480)));
+  if (!list) return -1;
+  for (int32_t i = 0; i < count && i < 8; ++i)
+    if (WheelBeU32(GuestBytes(base, list + 8 * i + 4)) == vehicle) return i;
+  return -1;
+}
+bool RaceStartedOf(const uint8_t* base, int index) {
+  return GuestBytes(base, 0x82A3E504 + uint32_t(index) * 0x3F0 + 0x3E8)[0] != 0;
+}
+int PadOfVehicle(const uint8_t* base, uint32_t vehicle, bool bike) {
+  return bike ? int32_t(WheelBeU32(GuestBytes(base, vehicle + 0xF40)))
+              : int(int8_t(GuestBytes(base, vehicle + 0x24)[0]));
+}
+bool PadEnhanced(const uint8_t* base, int pad) {
+  return VibrationEnhanced(GuestBytes(base, kPadsManager + uint32_t(pad) * 0x760)[0x430]);
+}
+// The game drives this pad's vehicle to the line of a rolling start.
+bool DrivenToTheLine(const uint8_t* base, uint32_t vehicle, bool bike) {
+  if (!GuestBytes(base, kRollingStart)[0]) return false;
+  if (WheelBeU32(GuestBytes(base, vehicle + 0x14)) != 1) return false;
+  if (!GuestBytes(base, vehicle + 0x19)[0]) return false;  // stopped (sub_82303770)
+  const int pad = PadOfVehicle(base, vehicle, bike);
+  if (pad < 0 || pad > 3 || !PadEnhanced(base, pad)) return false;
+  if (!REXCVAR_GET(pgr4_haptics) || !REXCVAR_GET(pgr4_haptics_before_start)) return false;
+  const int index = RaceIndexOf(base, vehicle);
+  return index >= 0 && !RaceStartedOf(base, index);
+}
+// The probe's part of the mixers: their calls before the line by pad, the motors' largest.
+struct BeforeStart {
+  uint32_t calls = 0;
+  float heavy = 0.0f, light = 0.0f;
+};
+std::array<BeforeStart, 4> g_before_start{};
 // The console's rate: each mixer's step at its last run, by its state.
 std::mutex g_console_rate_mutex;
 std::unordered_map<uint32_t, int32_t> g_console_rate;
@@ -5493,7 +6714,10 @@ std::unordered_map<uint32_t, int32_t> g_console_rate;
 void MixerHook(PPCContext& ctx, uint8_t* base, bool bike,
                void (*mix)(PPCContext& __restrict, uint8_t*)) {
   const uint32_t state = ctx.r3.u32;
-  const uint64_t r4 = ctx.r4.u64;
+  uint64_t r4 = ctx.r4.u64;
+  const uint32_t vehicle = state - (bike ? 0xDC0 : 0x32C);
+  const bool before_start = (r4 & 0xFF) == 0 && DrivenToTheLine(base, vehicle, bike);
+  if (before_start) r4 = 1;  // pgr4_haptics_before_start
   const bool active = (r4 & 0xFF) != 0;
   const int32_t n = StepCount(base);
   int runs = 1;
@@ -5532,9 +6756,116 @@ void MixerHook(PPCContext& ctx, uint8_t* base, bool bike,
     if (mix_probe) pgr4_haptics::OnCarMixerRun(base, state, knock, gear);
   }
   if (bike) pgr4_haptics::OnBikeMixer(base, state, active);
-  else pgr4_haptics::OnCarMixer(base, state, active);
+  else pgr4_haptics::OnCarMixer(base, state, active, before_start);
+  if (before_start) {
+    BeforeStart& b = g_before_start[PadOfVehicle(base, vehicle, bike)];
+    ++b.calls;
+    b.heavy = std::max(b.heavy, BeFloatAt(base, state));
+    b.light = std::max(b.light, BeFloatAt(base, state + 4));
+  }
 }
+
+// The race start's probe (development, each game frame while a race's screen shows and the player
+// has not crossed the line, any kind of start): each pad's vehicle and all that can keep the haptics
+// off it, a line at each change with the time since the race's screen came, a FAULT when a pad in
+// ENHANCED stays half a second without its vehicle (or linked and not driven); at the line, the
+// share of the time the haptics had it.
+struct StartProbe {
+  bool on = false;  // following a start
+  double t0 = 0.0, t_last = 0.0, off_since = -1.0, had = 0.0, total = 0.0;
+  uint32_t vehicle = 0;
+  uint64_t seen = ~0ull;  // the last line's state
+  int lines = 0;
+  bool fault = false;
+};
+std::array<StartProbe, 4> g_start_probe{};
 }  // namespace
+void Pgr4HapticsStartProbe(const uint8_t* base) {
+  if (!g_pgr4_dev.load(std::memory_order_relaxed)) return;
+  if (!g_pgr4_race_screen) {
+    for (StartProbe& p : g_start_probe) p = {};
+    return;
+  }
+  const uint32_t list = WheelBeU32(GuestBytes(base, 0x82A84478));
+  const int32_t count = int32_t(WheelBeU32(GuestBytes(base, 0x82A84480)));
+  if (!list) return;
+  const double now =
+      std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  for (int pad = 0; pad < 4; ++pad) {
+    StartProbe& p = g_start_probe[pad];
+    uint32_t vehicle = 0;
+    bool bike = false;
+    int index = -1;
+    for (int32_t i = 0; i < count && i < 8 && !vehicle; ++i) {
+      const uint32_t v = WheelBeU32(GuestBytes(base, list + 8 * i + 4));
+      if (!v) continue;
+      const bool b = WheelBeU32(GuestBytes(base, v + 0x10)) == 1;
+      if (PadOfVehicle(base, v, b) == pad) vehicle = v, bike = b, index = i;
+    }
+    if (!vehicle) continue;
+    const bool started = RaceStartedOf(base, index);
+    if (started && !p.on) continue;  // the race under way
+    if (!p.on || p.vehicle != vehicle) {
+      p = {};
+      p.on = true;
+      p.t0 = p.t_last = now;
+      p.vehicle = vehicle;
+      g_before_start[pad] = {};
+    }
+    const pgr4_haptics::PadState s = pgr4_haptics::StateOf(uint32_t(pad));
+    const bool enhanced = PadEnhanced(base, pad);
+    const double dt = now - p.t_last;
+    p.t_last = now;
+    p.total += dt;
+    p.had += s.owned ? dt : 0.0;
+    const BeforeStart& b = g_before_start[pad];
+    if (started) {
+      REXLOG_INFO("PGR4 haptics start: pad {} {} {:08X} over the line {:.2f} s after the race's "
+                  "screen: driven by the haptics {:.0f} % of the time; before the line {} mixer calls "
+                  "while the game drove, motors up to {:.3f} heavy {:.3f} light{}",
+                  pad, bike ? "bike" : "car", vehicle, now - p.t0,
+                  p.total > 0.0 ? 100.0 * p.had / p.total : 0.0, b.calls, b.heavy, b.light,
+                  p.fault ? " (FAULT above)" : "");
+      p = {};
+      continue;
+    }
+    const uint32_t driver = WheelBeU32(GuestBytes(base, vehicle + 0x14));
+    const uint8_t act = GuestBytes(base, vehicle + 0x18)[0], upd = GuestBytes(base, vehicle + 0x19)[0];
+    const uint32_t cmd = bike ? 0 : WheelBeU32(GuestBytes(base, vehicle + 0x328));
+    const uint8_t input = bike  ? GuestBytes(base, vehicle + 0xC9C)[0]
+                          : cmd ? GuestBytes(base, cmd + 0x16)[0]
+                                : uint8_t(0);
+    const uint8_t rolling = GuestBytes(base, kRollingStart)[0];
+    const uint8_t flags = GuestBytes(base, kPadsManager + 0x1D95)[0];
+    const uint64_t seen = uint64_t(driver & 0xFF) | uint64_t(act) << 8 | uint64_t(upd) << 16 |
+                          uint64_t(input) << 24 | uint64_t(rolling) << 32 | uint64_t(flags & 0xC0) << 40 |
+                          uint64_t(enhanced) << 48 | uint64_t(s.linked) << 49 | uint64_t(s.owned) << 50 |
+                          uint64_t(s.kind & 3) << 51;
+    const auto line = [&](const char* what) {
+      REXLOG_INFO("PGR4 haptics start: pad {} {} {:08X} at {:.2f} s{}: driver state {}, active {}, "
+                  "updated {}, controls {}, rolling start {}, the game's vibration gate {}, {}; haptics "
+                  "linked {}, driving the pad {} (kind {}); {} mixer calls while the game drove",
+                  pad, bike ? "bike" : "car", vehicle, now - p.t0, what, int32_t(driver), act, upd, input,
+                  rolling, (flags & 0x40) && !(flags & 0x80) ? "open" : "closed",
+                  enhanced ? "ENHANCED" : "not ENHANCED", s.linked, s.owned, s.kind, b.calls);
+    };
+    if (seen != p.seen && p.lines < 40) {
+      p.seen = seen;
+      ++p.lines;
+      line("");
+    }
+    const bool off =
+        enhanced && REXCVAR_GET(pgr4_haptics) && (!s.linked || (s.kind > 0 && !s.owned));
+    if (!off) {
+      p.off_since = -1.0;
+    } else if (p.off_since < 0.0) {
+      p.off_since = now;
+    } else if (!p.fault && now - p.off_since > 0.5) {
+      p.fault = true;
+      line(" FAULT NO HAPTICS BEFORE THE START");
+    }
+  }
+}
 // The tyres' tracks (pgr4_haptics_slide, 06/12/2026 21:50): the game's calls run as they are, their
 // values read after.
 // A curve's value (r3 the curve, f1 its input; f1 its value, no side effect), noted while a wheel's
@@ -5561,6 +6892,29 @@ REX_HOOK_RAW(sub_8243FC38) {
 }
 REX_EXTERN(__imp__sub_822DEF08);
 REX_HOOK_RAW(sub_822DEF08) { MixerHook(ctx, base, false, __imp__sub_822DEF08); }
+// A car's update, once a frame (r3 the car): while the game drives it to the line, the mixer the
+// game does not call in that state, then its motors sent as sub_822DC7B0 does (each x 65535, the
+// light one in r5), over the zeros the game has just stored.
+REX_EXTERN(sub_822DCA98);
+REX_EXTERN(__imp__sub_822E2880);
+REX_HOOK_RAW(sub_822E2880) {
+  const uint32_t car = ctx.r3.u32;
+  __imp__sub_822E2880(ctx, base);
+  if (!car || !DrivenToTheLine(base, car, false)) return;
+  const uint32_t state = car + 0x32C;
+  ctx.r3.u64 = state;
+  ctx.r4.u64 = 0;  // made 1 by MixerHook, as for a bike
+  MixerHook(ctx, base, false, __imp__sub_822DEF08);
+  const auto level = [&](uint32_t at) {
+    const float v = BeFloatAt(base, at);
+    return std::isfinite(v) ? uint64_t(int64_t(double(v) * 65535.0)) & 0xFFFF : uint64_t(0);
+  };
+  ctx.r5.u64 = level(state + 4);
+  ctx.r6.u64 = level(state);
+  ctx.r4.u64 = uint64_t(PadOfVehicle(base, car, false));
+  ctx.r3.u64 = kPadsManager;
+  sub_822DCA98(ctx, base);
+}
 REX_EXTERN(__imp__sub_822F79D8);
 REX_HOOK_RAW(sub_822F79D8) {
   Pgr4CadenceCount(41);  // the cadence probe's count (pgr4_cadence_probe): the game's calls
@@ -5852,4 +7206,651 @@ REX_HOOK_RAW(sub_823D2D30) {
   for (uint32_t k = 0; k < 12; ++k) out[k] = GuestF(base, result + 4 * k);
   CarLightNote("light (in: mode, lighting +240..+248, block +0..+0x3C)", caller, block, in, 20, out,
                12);
+}
+
+// --- The headlights' fade on the road (local change, 18/12/2026, Tazz: "Bug du fondu des phares").
+// sub_8233BBC0 (called only by sub_8233C468: from the view, sub_824CE250, and from sub_8233CAE0
+// only with GfxEffects.Headlights.ForceCalculate, 0x82A95CB0, 0 by default) sorts the cars by
+// distance; past the view table's car count (+0xC of sub_823CA5E8's entry, 4 in mode 0) or past
+// SuppressionDistance (0x82A95C48, 250 m) a car's light on the road fades out, otherwise it fades
+// in. Each call moves each car's fade (r3 + view x 0x60 + 0x2B0, 12 bytes a car: fade, lit,
+// suppressed; the view at *(0x82A8104C) + 0x20) by GfxEffects.Headlights.SuppressionSpeed
+// (0x82A95C7C, 0.05, this function its only reader) towards 1.0 (0x82258A24) or 0.0 (0x82258A0C;
+// there the car leaves the list, *r4 = 0): 20 calls, 0.67 s at the console's 30 FPS but 0.14 s at
+// 144. Here the call sees the speed times the frame's real time step x 30 (Pgr4FrameStepSeconds,
+// as the exposure: unsmoothed, the pause too, at most 0.1 s), put back right after the call: at
+// 30 frames a second, the console's own value. Read at each call.
+REXCVAR_DEFINE_BOOL(pgr4_headlight_fade_real_time, true, "PGR4",
+                    "The cars' headlights on the road fade in and out over the console's time at "
+                    "any frame rate (false: the game's fixed step each frame)");
+REX_EXTERN(__imp__sub_8233BBC0);
+REX_HOOK_RAW(sub_8233BBC0) {
+  const float game = BeF(base + 0x82A95C7Cu);
+  float given = game;
+  if (REXCVAR_GET(pgr4_headlight_fade_real_time) && std::isfinite(game)) {
+    given = game * Pgr4FrameStepSeconds() * 30.0f;
+    PutBeF(base + 0x82A95C7Cu, given);
+  }
+  __imp__sub_8233BBC0(ctx, base);
+  if (given != game) PutBeF(base + 0x82A95C7Cu, game);
+}
+
+// --- Local change (18/12/2026, Tazz: "Agrandir le cache"): the scenery streaming cache (SCB), the
+// memory the scenery's packs are read into. How the game does it (read in full: sub_822B4D88's lines
+// for it, sub_8238DC18, sub_82315400, sub_82315120, sub_823155C0, sub_82314290, sub_82314570,
+// sub_823145F8, sub_8230BED0, sub_8230BEE8, sub_826A89A8, sub_826A8940, sub_826B33C8, sub_823C6600):
+// the reader (sub_823C6600) asks for one pack at a time, the missing one of highest priority, as soon
+// as the last read is done; a request (sub_82315400) evicts packs with at most one user
+// (sub_82315120, ForceEviction) until the pack fits, then the load (sub_823155C0) allocates it. Each
+// pack is its own NtAllocateVirtualMemory (sub_8230BED0 at 0x82315820: 0x801000 = MEM_COMMIT |
+// MEM_NOZERO, PAGE_READWRITE; a refusal only sets the last error, sub_826B33C8, and the load retries)
+// and is freed by address (sub_8230BEE8: NtQueryVirtualMemory, then NtFreeVirtualMemory MEM_RELEASE).
+// Its size is only a count: 0x82A80A6C the free bytes (checked by each request and load, lowered by
+// each load, raised by each eviction), 0x82A80A70 the total (read only by the status line,
+// sub_823145F8), 0x82A80A74 the size, 0x5A00000 (90 MB) at boot, copied to both by sub_8238DC18 at each
+// area load (10 MB less for the cities 0x3ED and 0x7D4). 90 MB is less than a city's packs (the
+// reader's table, world +0xC4 / +0x12C: Quebec 608 MB, St Petersburg 572, Shanghai 571, Macau 550,
+// New York 350, Las Vegas 203, Nurburgring 108): the game evicted packs it still needed and read them
+// again at once (Shanghai, 18/12/2026: 8 231 loads, 10.7 GB in 4 minutes, 16 packs refused).
+//
+// The packs' heap. The runtime serves 0x801000 from the guest's 4 KB-page heap, which its Alloc
+// searches only from 0x00000000 to 0x2FFFFFFF (rexglue xmemory.cpp BaseHeap::Alloc; the top 256 MB
+// are the system heap's) and the rest of the game shares: about 208 MB free at Shanghai with the
+// game's 90 MB SCB, so that a 512 MB SCB stopped at about 288 MB (every load refused, the game
+// retrying the same pack for ever: no more scenery loaded). MEM_LARGE_PAGES (0x20000000, the
+// console's X_MEM_LARGE_PAGES) makes the runtime take 64 KB pages from the 0x40000000 heap, searched
+// from 0x40000000 to 0x6FFFFFFF, which the game itself uses only for its general heap (sub_826A56D0
+// to sub_826A7458, 0x60001000 / 0x60002000; every other NtAllocateVirtualMemory of the game takes
+// 4 KB pages): about 600 MB free in a race with the 90 MB SCB in it. The runtime rounds every
+// allocation without a base to 64 KB already, so a pack takes the same memory; freeing finds the
+// heap from the address. Only the SCB's loads (the call at 0x82315820, flags 0x801000) get it. Read
+// at every load; false: the 4 KB heap (the game's). Off by default since 19/12/2026 (Tazz), with the
+// size below: to turn both on, pgr4_scb_large_pages = true and pgr4_scb_budget_mb = 571.
+REXCVAR_DEFINE_BOOL(pgr4_scb_large_pages, false, "PGR4",
+                    "Scenery streaming cache (SCB): its packs taken from the guest's 64 KB-page heap, "
+                    "which has room, not the 4 KB-page one the rest of the game uses (false: the game's)");
+// The size: 0, the game's, by default; 571 when on (18/12/2026), Shanghai's packs in all. Tried over 9 cities
+// (18/12/2026, 07:51-08:20, packs in the 64 KB heap): no eviction, refusal or allocation refused;
+// each pack read once a race (Shanghai: 628 loads, 551 MB); lowest free: the SCB's count 34.8 MB, the
+// 64 KB heap's searched range 140.6 MB (Shanghai). Before each area load (sub_8238DC18 hook) the size
+// goes to 0x82A80A74, the game then applying it as its own (with its 10 MB less). During a race a
+// larger size is added at once to the free and total counts and to the size, before a request (on the
+// reader's thread, where the game itself changes them); a smaller one waits for the next area load,
+// as taking back bytes the game counts as free could leave the count below what it has loaded. 10 MB
+// or less (the game takes 10 MB off in two cities) or more than a heap (1024 MB): the game's size.
+// Read at every request and every area load.
+REXCVAR_DEFINE_INT32(pgr4_scb_budget_mb, 0, "PGR4",
+                     "Scenery streaming cache (SCB) size in MB (0: the game's, 90, 10 less in two cities); a "
+                     "larger size applies at once, a smaller one at the next race load");
+namespace {
+constexpr uint32_t kScbFree = 0x82A80A6C, kScbTotal = 0x82A80A70, kScbSize = 0x82A80A74;
+std::atomic<uint32_t> g_scb_game_size{0};  // 0x82A80A74 as the game set it at boot
+// The size asked, in bytes.
+uint32_t ScbWantedSize(uint8_t* base) {
+  uint32_t game = g_scb_game_size.load(std::memory_order_relaxed);
+  if (!game) {  // read before our first write: the game's own (sub_822B4D88)
+    game = Be32(base, kScbSize);
+    g_scb_game_size.store(game, std::memory_order_relaxed);
+  }
+  const int32_t mb = REXCVAR_GET(pgr4_scb_budget_mb);
+  if (mb <= 10 || mb > 1024) return game;
+  return uint32_t(mb) << 20;
+}
+}  // namespace
+// The area load: the size for the game to copy.
+REX_EXTERN(__imp__sub_8238DC18);
+REX_HOOK_RAW(sub_8238DC18) {
+  const uint32_t was = Be32(base, kScbSize), want = ScbWantedSize(base);
+  if (want && want != was) {
+    PutBe32(base + kScbSize, want);
+    REXLOG_INFO("PGR4 SCB size: {:.1f} MB at this area load (was {:.1f} MB; the game's {:.1f} MB)",
+                want / 1048576.0, was / 1048576.0, g_scb_game_size.load() / 1048576.0);
+  }
+  __imp__sub_8238DC18(ctx, base);
+}
+// A request: pgr4_scb_budget_mb larger during the race, added now (see above).
+REX_EXTERN(__imp__sub_82315400);
+REX_HOOK_RAW(sub_82315400) {
+  const uint32_t now = Be32(base, kScbSize), want = ScbWantedSize(base);
+  if (want > now) {
+    const uint32_t d = want - now;
+    PutBe32(base + kScbSize, want);
+    PutBe32(base + kScbFree, Be32(base, kScbFree) + d);
+    PutBe32(base + kScbTotal, Be32(base, kScbTotal) + d);
+    REXLOG_INFO("PGR4 SCB size: {:.1f} MB during the race (was {:.1f} MB): free {:.1f} MB, total {:.1f} MB",
+                want / 1048576.0, now / 1048576.0, Be32(base, kScbFree) / 1048576.0,
+                Be32(base, kScbTotal) / 1048576.0);
+  }
+  __imp__sub_82315400(ctx, base);
+}
+// The SCB's loads: its allocation (sub_823155C0's call at 0x82315820; r3 the pack's size, r4 the
+// allocation type, back the memory or 0).
+REX_EXTERN(__imp__sub_8230BED0);
+REX_HOOK_RAW(sub_8230BED0) {
+  if (uint32_t(ctx.lr) == 0x82315820u && ctx.r4.u32 == 0x801000u && REXCVAR_GET(pgr4_scb_large_pages))
+    ctx.r4.u64 = 0x801000u | 0x20000000u;  // X_MEM_LARGE_PAGES
+  __imp__sub_8230BED0(ctx, base);
+}
+
+// --- The trees' wind (local change, 20/12/2026, Tazz: "Oui, les arbres"). sub_82406F50 (called only
+// by sub_82405B98, once a frame, not in a pause; r3 the wind, f1 its time in seconds, f2 the strength,
+// f3 to f5 the direction) moves the gust (sub_82406200), draws new targets (sub_82406860), turns the
+// wind (sub_824066B0), moves the leaves (sub_824069F8) and the branches, and writes the branches'
+// matrices (sent as vertex constants c80 to c95 by sub_82405AE0). Every value follows its target by
+// the same controller (sub_82405D80, inlined for the leaves; f1 the frame's time):
+//   e = (target - value) x dt; I += e; value += Kp x e + Ki x I + Kd x (last e - e)
+// Ki x I has no dt: it is added once a frame, so the trees swing faster the higher the frame rate (the
+// sway simulated with the game's gains: a period of 4.5 s at the console's 30 FPS, 2.1 s at 144). The
+// leaves also drop a target once within 0.5 degrees of it, tested once a frame.
+// Here the wind moves by the console's step, 1/30 s (the game's own constant at 0x82001114), as many
+// times as the frame's time asks (the remainder stays in the wind's own last time, +0xCC), and what is
+// drawn is interpolated between the last two steps, as the game does for the cars: the game's function
+// is run once more at the same time, where the controllers leave the values as they are (dt 0) and no
+// target is drawn (the chance is times dt), on the interpolated values, then the state is put back.
+// The first call after a load (+0xE8) and a time going back or jumping over 1 s (the controllers' own
+// limit) go to the game as they are. Read at each call; false: the game's step a frame.
+REXCVAR_DEFINE_BOOL(pgr4_tree_wind_console_steps, true, "PGR4",
+                    "The trees sway at the console's pace at any frame rate (false: the game's step "
+                    "each frame, faster the higher the frame rate)");
+REXCVAR_DEFINE_BOOL(pgr4_tree_wind_probe, false, "PGR4",
+                    "Development (with pgr4_native_capture_dir only): the trees' wind every 10 s, its "
+                    "steps, the sway's period and speed, what is drawn against what was asked");
+namespace {
+// A controller: value +0, target +8, gains +0x10 to +0x20, last e +0x28, I +0x38, started +0x40.
+constexpr uint32_t kWindController = 0x48;
+double BeD(const uint8_t* p) {
+  uint64_t v = 0;
+  for (int i = 0; i < 8; ++i) v = v << 8 | p[i];
+  return std::bit_cast<double>(v);
+}
+void PutBeD(uint8_t* p, double d) {
+  const uint64_t v = std::bit_cast<uint64_t>(d);
+  for (int i = 0; i < 8; ++i) p[i] = uint8_t(v >> (56 - 8 * i));
+}
+// The wind's controllers: the gust (wind +0xF0), four a branch (*(wind +0x170), 0x170 bytes each, from
+// +0x50), one a leaf in each of two sets (*(wind +0x17C) and *(wind +0x188), 0x50 bytes each, from +8).
+// False: not the layout read in the game's code.
+bool WindControllers(uint8_t* base, uint32_t wind, std::vector<uint8_t*>& out) {
+  out.clear();
+  const uint32_t branches = Be32(base, wind + 8), leaves = Be32(base, wind + 0x78);
+  const uint32_t tables[3] = {Be32(base, wind + 0x170), Be32(base, wind + 0x17C),
+                              Be32(base, wind + 0x188)};
+  if (branches > 16 || leaves > 64 || !tables[0] || !tables[1] || !tables[2]) return false;
+  out.push_back(GuestBytes(base, wind + 0xF0));
+  for (uint32_t i = 0; i < branches; ++i)
+    for (uint32_t k = 0; k < 4; ++k)
+      out.push_back(GuestBytes(base, tables[0] + 0x170 * i + 0x50 + kWindController * k));
+  for (uint32_t s = 1; s < 3; ++s)
+    for (uint32_t i = 0; i < leaves; ++i) out.push_back(GuestBytes(base, tables[s] + 0x50 * i + 8));
+  return true;
+}
+// The values at the last step's start, for the wind whose last time is at_bits (the game's thread).
+struct WindSteps {
+  uint32_t wind = 0, at_bits = 0;
+  std::vector<double> before;
+} g_wind_steps;
+// The probe: the first branch's sway (+0xE0) and the first leaf of each set, every call.
+struct WindProbe {
+  bool on = false, started = false;
+  std::chrono::steady_clock::time_point since{};
+  uint32_t images = 0, changes = 0, steps = 0, as_is = 0, max_steps = 0;
+  double time = 0.0, speed = 0.0, step_speed = 0.0, last_step_speed = 0.0, drawn_error = 0.0;
+  struct Value {
+    double last = 0.0, sum2 = 0.0;
+    int dir = 0;
+    uint32_t turns = 0;
+  } v[3];
+  double total_time[2] = {}, total2[2][3] = {};  // since the start, by mode
+  uint64_t total_turns[2][3] = {}, total_images[2] = {};
+} g_wind_probe;
+void WindProbeCall(uint8_t* base, uint32_t wind, bool on, double dt, uint32_t steps, double step_speed,
+                   const std::vector<double>& drawn, bool as_is) {
+  auto& p = g_wind_probe;
+  const auto now = std::chrono::steady_clock::now();
+  if (!p.started || p.on != on) {
+    p.started = true;
+    p.on = on;
+    p.since = now;
+    p.images = p.changes = p.steps = p.as_is = p.max_steps = 0;
+    p.time = p.speed = p.step_speed = p.last_step_speed = p.drawn_error = 0.0;
+    for (auto& v : p.v) v = {};
+    dt = 0.0;  // counted from here
+    steps = 0;
+  }
+  const uint32_t branches = Be32(base, wind + 8), leaves = Be32(base, wind + 0x78);
+  if (!branches || !leaves || drawn.size() != 1 + 4 * branches + 2 * leaves) return;
+  ++p.images;
+  p.steps += steps;
+  p.max_steps = std::max(p.max_steps, steps);
+  p.as_is += as_is ? 1 : 0;
+  p.step_speed = std::max(p.step_speed, step_speed);
+  p.time += dt;
+  // What the game wrote to be drawn (a branch's angles +0x48 and +0x4C, the leaves' angles) against
+  // the values it was to be drawn from.
+  for (uint32_t i = 0; i < branches; ++i)
+    for (uint32_t k = 0; k < 2; ++k) {
+      const uint32_t at = Be32(base, wind + 0x170) + 0x170 * i + 0x48 + 4 * k;
+      p.drawn_error = std::max(p.drawn_error, std::abs(double(BeF(GuestBytes(base, at))) -
+                                                       double(float(drawn[1 + 4 * i + k]))));
+    }
+  for (uint32_t s = 0; s < 2; ++s)
+    for (uint32_t i = 0; i < leaves; ++i) {
+      const uint32_t at = Be32(base, Be32(base, wind + 0x17C + 12 * s) + 0x50 * i);
+      p.drawn_error =
+          std::max(p.drawn_error, std::abs(double(BeF(GuestBytes(base, at))) -
+                                           double(float(drawn[1 + 4 * branches + leaves * s + i]))));
+    }
+  const double value[3] = {drawn[3], drawn[1 + 4 * branches], drawn[1 + 4 * branches + leaves]};
+  const bool change = p.changes++ > 0 && !as_is;  // the value before is the image before's
+  for (int k = 0; k < 3; ++k) {
+    auto& v = p.v[k];
+    const double d = value[k] - v.last;
+    if (change) {
+      if (k == 0 && dt > 0.0) p.speed = std::max(p.speed, std::abs(d) / dt);
+      const int dir = d > 0.0 ? 1 : d < 0.0 ? -1 : 0;
+      if (dir && dir == -v.dir) ++v.turns;
+      if (dir) v.dir = dir;
+    }
+    v.last = value[k];
+    v.sum2 += value[k] * value[k];
+  }
+  const double secs = std::chrono::duration<double>(now - p.since).count();
+  if (secs < 10.0) return;
+  const int m = on ? 1 : 0;
+  p.total_time[m] += p.time;
+  p.total_images[m] += p.images;
+  for (int k = 0; k < 3; ++k) {
+    p.total2[m][k] += p.v[k].sum2;
+    p.total_turns[m][k] += p.v[k].turns;
+  }
+  auto period = [&](int k) {
+    return p.total_turns[m][k] ? 2.0 * p.total_time[m] / double(p.total_turns[m][k]) : 0.0;
+  };
+  auto rms = [&](int k) { return std::sqrt(p.total2[m][k] / double(p.total_images[m])); };
+  const double want = p.time * 30.0;
+  std::string fault;
+  if (on && std::abs(double(p.steps) - want) > 2.0) fault += " steps not 30 a second;";
+  if (on && p.speed > 1.02 * std::max(p.step_speed, p.last_step_speed) + 0.05)
+    fault += " drawn faster than it moves;";
+  if (p.drawn_error > 1e-4) fault += " not what was to be drawn;";
+  REXLOG_INFO("PGR4 tree wind: console steps {}, {:.1f} s ({:.2f} s of wind), {:.1f} images/s, {} steps "
+              "(wanted {:.1f}, at most {} in an image), {} images as the game's; strength {:.3f}, gust "
+              "{:.3f}; sway {:.3f} deg, at most {:.2f} deg/s drawn, {:.2f} in the steps; drawn error "
+              "{:.6f}: {}{}",
+              on, secs, p.time, p.images / secs, p.steps, want, p.max_steps, p.as_is,
+              BeF(GuestBytes(base, wind + 0xD0)), drawn[0], value[0], p.speed, p.step_speed,
+              p.drawn_error, fault.empty() ? "OK" : "FAULT:", fault);
+  REXLOG_INFO("PGR4 tree wind: console steps {}, {:.0f} s of wind since the start: sway's period {:.2f} "
+              "s, rms {:.2f} deg; a leaf of each set {:.2f} s {:.2f} deg, {:.2f} s {:.2f} deg",
+              on, p.total_time[m], period(0), rms(0), period(1), rms(1), period(2), rms(2));
+  p.since = now;
+  p.images = p.steps = p.as_is = p.max_steps = 0;
+  p.last_step_speed = p.step_speed;
+  p.time = p.speed = p.step_speed = p.drawn_error = 0.0;
+  for (auto& v : p.v) {
+    v.turns = 0;
+    v.sum2 = 0.0;
+  }
+}
+}  // namespace
+REX_EXTERN(__imp__sub_82406F50);
+REX_HOOK_RAW(sub_82406F50) {
+  static std::vector<uint8_t*> controllers;
+  static std::vector<double> now, drawn;
+  static std::vector<uint8_t> state;
+  static double shown_at = 0.0;  // the wind's time drawn last (the probe's)
+  const uint32_t wind = ctx.r3.u32;
+  const float time = float(ctx.f1.f64), last = BeF(GuestBytes(base, wind + 0xCC));
+  const float step = BeF(base + 0x82001114u);  // 1/30
+  const bool first = *GuestBytes(base, wind + 0xE8) != 0;
+  const bool on = REXCVAR_GET(pgr4_tree_wind_console_steps);
+  const bool probe =
+      REXCVAR_GET(pgr4_tree_wind_probe) && !REXCVAR_GET(pgr4_native_capture_dir).empty();
+  const bool known = (on || probe) && WindControllers(base, wind, controllers);
+  const double dt = first ? 0.0 : double(time) - double(last);
+  auto& w = g_wind_steps;
+  if (!on || !known || first || !(dt >= 0.0 && dt <= 1.0) || !(step > 0.0f)) {
+    w.before.clear();
+    __imp__sub_82406F50(ctx, base);
+    if (probe && known) {
+      drawn.resize(controllers.size());
+      for (size_t i = 0; i < controllers.size(); ++i) drawn[i] = BeD(controllers[i]);
+      WindProbeCall(base, wind, on, on ? 0.0 : dt, 0, 0.0, drawn, on);
+    }
+    shown_at = double(time);
+    return;
+  }
+  const size_t n = controllers.size();
+  now.resize(n);
+  for (size_t i = 0; i < n; ++i) now[i] = BeD(controllers[i]);
+  // Not the wind left by our last call: nothing to interpolate from.
+  if (w.wind != wind || w.at_bits != Be32(base, wind + 0xCC) || w.before.size() != n) w.before = now;
+  const PPCContext in = ctx;
+  float at = last;
+  uint32_t steps = 0;
+  double step_speed = 0.0;
+  for (float next = at + step; next > at && next <= time; next = at + step) {
+    w.before = now;
+    ctx = in;
+    ctx.f1.f64 = double(next);
+    __imp__sub_82406F50(ctx, base);
+    for (size_t i = 0; i < n; ++i) now[i] = BeD(controllers[i]);
+    if (n > 3) step_speed = std::max(step_speed, std::abs(now[3] - w.before[3]) / double(next - at));
+    at = next;
+    ++steps;
+  }
+  w.wind = wind;
+  w.at_bits = Be32(base, wind + 0xCC);
+  // The image: the game's function at the same time, on the values between the two last steps.
+  uint8_t* gust_end = GuestBytes(base, wind + 0xE4);
+  state.resize(n * kWindController + 4);
+  for (size_t i = 0; i < n; ++i)
+    std::memcpy(&state[i * kWindController], controllers[i], kWindController);
+  std::memcpy(&state[n * kWindController], gust_end, 4);
+  const double a = std::clamp((double(time) - double(at)) / double(step), 0.0, 1.0);
+  drawn.resize(n);
+  for (size_t i = 0; i < n; ++i) {
+    drawn[i] = w.before[i] + (now[i] - w.before[i]) * a;
+    PutBeD(controllers[i], drawn[i]);
+  }
+  ctx = in;
+  ctx.f1.f64 = double(at);
+  __imp__sub_82406F50(ctx, base);
+  for (size_t i = 0; i < n; ++i)
+    std::memcpy(controllers[i], &state[i * kWindController], kWindController);
+  std::memcpy(gust_end, &state[n * kWindController], 4);
+  if (probe)
+    WindProbeCall(base, wind, on, std::clamp(double(time) - shown_at, 0.0, 1.0), steps, step_speed,
+                  drawn, false);
+  shown_at = double(time);
+}
+
+// --- Three more effects the game steps once a frame (local changes, 20/12/2026, after the frame-rate
+// check; Tazz: all tried together), each with its switch, read at each call. One probe for the three.
+REXCVAR_DEFINE_BOOL(pgr4_flare_trail_by_time, true, "PGR4",
+                    "The street lamps' light trails last as long as on the console at any frame rate "
+                    "(false: the game's count of frames, shorter the higher the frame rate)");
+REXCVAR_DEFINE_BOOL(pgr4_track_normal_by_time, true, "PGR4",
+                    "The road reflections' ground follows the car's over the console's time at any "
+                    "frame rate (false: the game's fixed share each frame)");
+REXCVAR_DEFINE_BOOL(pgr4_menu_light_by_time, true, "PGR4",
+                    "The light turning around the menus' 3D objects turns at the console's speed at any "
+                    "frame rate (false: the game's fixed angle each frame)");
+REXCVAR_DEFINE_BOOL(pgr4_cadence_effects_probe, false, "PGR4",
+                    "Development (with pgr4_native_capture_dir only): the street lamps' trails, the road "
+                    "reflections' ground and the menus' turning light, every 10 s");
+namespace {
+bool CadenceEffectsProbe() {
+  return REXCVAR_GET(pgr4_cadence_effects_probe) && !REXCVAR_GET(pgr4_native_capture_dir).empty();
+}
+// Real time between two calls, the gaps (not drawn) left out.
+struct CallClock {
+  std::chrono::steady_clock::time_point last{};
+  double Step() {
+    const auto now = std::chrono::steady_clock::now();
+    const double s = std::chrono::duration<double>(now - last).count();
+    last = now;
+    return s < 0.25 ? s : 0.0;
+  }
+};
+
+// The street lamps' trails. sub_8237A588 (from sub_824CEA48, once a view, one view only: *0x82ACA9E0
+// is 1; r3 the trails, 848 bytes a view, r4 the view matrix, r5 the projection, r6 the view) keeps the
+// views of the last 12 calls, transposed (+0 the oldest to +704; +768 the last, for the pause): out of
+// the pause (+61 of 0x82A235D8, when its +56 is not 0) it moves +64..+767 down to +0, writes the view
+// at +704 and +768, then draws the flares once every LerpStep between two views in a row of the last
+// n, the matrices blended linearly. n (+832) goes by one a call towards what the car's speed asks, 3
+// (MinMatrices) to 12. So the trail is n - 1 frames long: 67 to 367 ms at the console's 30 FPS, 14 to
+// 76 ms at 144. Here, before the call, +64..+767 get the views of 11/30 to 1/30 s ago (the steps of
+// 0x82001114), blended linearly (the game's own blend) from the views of every call kept with their
+// time, and n keeps its step only once in 1/30 s; the game's code does the rest. The time: the game's
+// frame time less its speed factor (0x82A81330 over 0x82A81320: its views were kept by frame whatever
+// the factor), the real step while that is 0.
+using ViewMatrix = std::array<float, 16>;
+struct FlareTrail {
+  double now = 0.0, credit = 0.0;
+  std::deque<std::pair<double, ViewMatrix>> views;  // oldest first
+} g_flare_trails[4];
+struct FlareTrailProbe {
+  bool on = false;
+  CallClock clock;
+  double secs = 0.0, span = 0.0, want = 0.0, angle = 0.0, angle_max = 0.0;
+  uint32_t calls = 0, paused = 0, unshifted = 0, wrong = 0, turns = 0, n_min = 99, n_max = 0;
+} g_flare_probe;
+ViewMatrix FlareViewAt(const FlareTrail& t, double when) {
+  auto after = std::lower_bound(t.views.begin(), t.views.end(), when,
+                                [](const auto& v, double w) { return v.first < w; });
+  if (after == t.views.end()) return t.views.back().second;
+  if (after == t.views.begin()) return after->second;
+  const auto& b = *after;
+  const auto& a = *std::prev(after);
+  const float f = float((when - a.first) / (b.first - a.first));
+  ViewMatrix m;
+  for (int i = 0; i < 16; ++i) m[i] = a.second[i] + (b.second[i] - a.second[i]) * f;
+  return m;
+}
+
+// The probe's line for a value turned or followed at each call.
+struct PaceProbe {
+  bool on = false;
+  CallClock clock;
+  uint64_t frame = 0;
+  double secs = 0.0, done = 0.0, off = 0.0, off_max = 0.0;
+  uint32_t calls = 0, frames = 0, wrong = 0;
+  // A call: true when 10 s are counted (the caller logs, then resets).
+  bool Call(bool mode, double pace, bool bad) {
+    if (mode != on) Reset(mode);
+    secs += clock.Step();
+    ++calls;
+    if (frame != g_frame_no) ++frames;
+    frame = g_frame_no;
+    done += pace;
+    wrong += bad ? 1 : 0;
+    return secs >= 10.0;
+  }
+  void Reset(bool mode) {
+    on = mode;
+    secs = done = off = off_max = 0.0;
+    calls = frames = wrong = 0;
+  }
+};
+std::mutex g_menu_light_probe_mutex;
+PaceProbe g_track_normal_probe, g_menu_light_probe[3];
+}  // namespace
+REX_EXTERN(__imp__sub_8237A588);
+REX_HOOK_RAW(sub_8237A588) {
+  const bool on = REXCVAR_GET(pgr4_flare_trail_by_time);
+  const bool probe = CadenceEffectsProbe();
+  const uint32_t view = ctx.r6.u32;
+  if ((!on && !probe) || view > 3 || Be32(base, 0x82ACA9E0u) != 1) {
+    __imp__sub_8237A588(ctx, base);
+    return;
+  }
+  const uint32_t trail = ctx.r3.u32 + 848 * view;
+  uint8_t* h = GuestBytes(base, trail);
+  const bool paused = Be32(base, 0x82A235D8u + 56) != 0 && base[0x82A235D8u + 61] != 0;
+  const float game = BeF(base + 0x82A81330u), factor = BeF(base + 0x82A81320u);
+  const double step =
+      game > 0.0f && factor > 0.0f ? double(game) / double(factor) : double(Pgr4FrameStepSeconds());
+  const double console = double(BeF(base + 0x82001114u));  // 1/30
+  const uint32_t count = Be32(base, trail + 832);
+  auto& t = g_flare_trails[view];
+  if (count == 0) t.views.clear();  // the game's own start again (sub_8237A518)
+  uint8_t before[704];
+  ViewMatrix now{}, wanted[11];
+  if (!paused) {
+    t.now += step;
+    const uint8_t* m = GuestBytes(base, ctx.r4.u32);
+    for (int i = 0; i < 4; ++i)
+      for (int j = 0; j < 4; ++j) now[4 * j + i] = BeF(m + 16 * i + 4 * j);  // transposed
+    t.views.emplace_back(t.now, now);
+    while (t.views.size() > 2 && t.views[1].first < t.now - 12.0 * console) t.views.pop_front();
+    if (on) {
+      std::memcpy(before, h + 64, 704);
+      for (int k = 0; k < 11; ++k) {
+        wanted[k] = FlareViewAt(t, t.now - (11 - k) * console);
+        for (int i = 0; i < 16; ++i) PutBeF(h + 64 * (k + 1) + 4 * i, wanted[k][i]);
+      }
+    }
+  }
+  __imp__sub_8237A588(ctx, base);
+  // The game left before keeping the view (no flares to draw): its views as they were.
+  const auto is = [&](int slot, const ViewMatrix& m) {
+    for (int i = 0; i < 16; ++i)
+      if (std::bit_cast<uint32_t>(BeF(h + 64 * slot + 4 * i)) != std::bit_cast<uint32_t>(m[i]))
+        return false;
+    return true;
+  };
+  const bool kept = !paused && is(11, now);
+  if (on && !paused && !kept) std::memcpy(h + 64, before, 704);
+  const uint32_t drawn = Be32(base, trail + 832);  // the n this call drew with
+  if (on) {
+    t.credit = std::min(t.credit + step / console, 2.0);
+    if (t.credit >= 0.97)  // a step of 1/30 s, give or take 3 %, as the console frames
+      t.credit = std::max(t.credit - 1.0, 0.0);
+    else if (drawn != count)
+      PutBe32(h + 832, count);
+  }
+  if (!probe) return;
+  auto& p = g_flare_probe;
+  if (p.on != on) {
+    const CallClock clock = p.clock;
+    p = {};
+    p.on = on;
+    p.clock = clock;
+  }
+  p.secs += p.clock.Step();
+  ++p.calls;
+  if (Be32(base, trail + 832) != count) ++p.turns;
+  if (paused) ++p.paused;
+  if (!paused && !kept) ++p.unshifted;
+  if (kept && drawn >= 2 && drawn <= 12) {
+    const int oldest = 12 - int(drawn);
+    if (on)
+      for (int k = 0; k < 11; ++k)
+        if (!is(k, wanted[k])) {
+          ++p.wrong;
+          break;
+        }
+    p.n_min = std::min(p.n_min, drawn);
+    p.n_max = std::max(p.n_max, drawn);
+    p.want += (drawn - 1) * console;
+    // How long ago the oldest view drawn was: by the steps, or by the calls (the game's).
+    const size_t back = std::min<size_t>(drawn, t.views.size());
+    p.span += on ? t.now - std::max(t.now - (drawn - 1) * console, t.views.front().first)
+                 : t.now - t.views[t.views.size() - back].first;
+    double trace = 0.0;
+    for (int i = 0; i < 3; ++i)
+      for (int j = 0; j < 3; ++j)
+        trace += double(BeF(h + 64 * oldest + 4 * (4 * i + j))) * double(now[4 * i + j]);
+    const double angle = std::acos(std::clamp((trace - 1.0) / 2.0, -1.0, 1.0)) * 57.29577951308232;
+    p.angle += angle;
+    p.angle_max = std::max(p.angle_max, angle);
+  }
+  if (p.secs >= 10.0) {
+    const double drew = std::max(1.0, double(p.calls - p.paused - p.unshifted));
+    const bool fault = p.wrong || (on && (p.turns / p.secs > 31.0 ||
+                                          std::abs(p.span - p.want) > 0.05 * p.want + 0.5));
+    REXLOG_INFO("PGR4 flare trails: by time {}, {:.1f} s, {:.1f} calls/s ({} paused, {} not drawn), "
+                "{} to {} views, {:.1f} ms long (console {:.1f}), the view turned {:.2f} deg over them, "
+                "at most {:.2f}; the count moved {:.1f} times/s, speed factor {:.3f}, wrong views {}: {}",
+                on, p.secs, p.calls / p.secs, p.paused, p.unshifted, p.n_min, p.n_max,
+                1000.0 * p.span / drew, 1000.0 * p.want / drew, p.angle / drew, p.angle_max,
+                p.turns / p.secs, factor, p.wrong, fault ? "FAULT" : "OK");
+    const CallClock clock = p.clock;
+    p = {};
+    p.on = on;
+    p.clock = clock;
+  }
+}
+
+// The road reflections' ground. sub_824D9EA8 (only from sub_824DA2C8, once a view drawn; r3 the view)
+// makes the mirror of the road's reflections from the normal under the highest wheel of the car; the
+// normal it uses (+21040, 12 bytes) goes at each call by GroundNormalLerpSpeed (0x82AB60FC, 0.04, read
+// only here) of what is left towards it: 90 % in 56 calls, 1.9 s at the console's 30 FPS, 0.4 s at
+// 144. Here the call sees the share that, over the frame's real time, comes to the same as the game's
+// each 1/30 s: 1 - (1 - 0.04)^(30 x dt) (at 30 frames a second, the game's own value), put back after.
+REX_EXTERN(__imp__sub_824D9EA8);
+REX_HOOK_RAW(sub_824D9EA8) {
+  const bool on = REXCVAR_GET(pgr4_track_normal_by_time);
+  const float game = BeF(base + 0x82AB60FCu);
+  const uint8_t* normal = GuestBytes(base, ctx.r3.u32 + 21040);
+  const double old[3] = {BeF(normal), BeF(normal + 4), BeF(normal + 8)};
+  float given = game;
+  if (on && game > 0.0f && game < 1.0f) {
+    given = float(1.0 - std::pow(1.0 - double(game), 30.0 * double(Pgr4FrameStepSeconds())));
+    PutBeF(base + 0x82AB60FCu, given);
+  }
+  __imp__sub_824D9EA8(ctx, base);
+  if (given != game) PutBeF(base + 0x82AB60FCu, game);
+  if (!CadenceEffectsProbe() || !(game > 0.0f && game < 1.0f)) return;
+  auto& p = g_track_normal_probe;
+  // Where it was going, from how far it went: a normal, one long.
+  double left = 0.0, length = 0.0, moved = 0.0;
+  for (int i = 0; i < 3; ++i) {
+    const double d = double(BeF(normal + 4 * i)) - old[i], target = old[i] + d / double(given);
+    moved += d * d;
+    left += (target - old[i]) * (target - old[i]);
+    length += target * target;
+  }
+  const bool done = p.Call(on, -std::log(1.0 - double(given)), game != 0.04f);
+  p.off += std::sqrt(left);
+  p.off_max = std::max(p.off_max, std::sqrt(left));
+  if (!done) return;
+  const double per_second = p.done / p.secs;
+  const double want = -std::log(1.0 - double(game)) * 30.0 * p.calls / std::max(1u, p.frames);
+  REXLOG_INFO("PGR4 road reflection ground: by time {}, {:.1f} s, {:.1f} calls/s in {} frames, share "
+              "{:.5f} (the game's {:.5f}), 90 % in {:.2f} s (console {:.2f}), {:.4f} left on average, at "
+              "most {:.4f}; last target's length {:.4f}, moved {:.6f}, wrong speeds {}: {}",
+              on, p.secs, p.calls / p.secs, p.frames, given, game, std::log(10.0) / per_second,
+              std::log(10.0) / want, p.off / p.calls, p.off_max, std::sqrt(length), std::sqrt(moved),
+              p.wrong,
+              p.wrong || (on && std::abs(per_second / want - 1.0) > 0.1) ? "FAULT" : "OK");
+  p.Reset(on);
+}
+
+// The menus' turning light. Three functions turn a light around what they draw by UI's
+// SunDirectionRotateSpeed at each call: sub_826400B8 (the 3D objects; angle 0x82BFC794 += 0x82BFDCB0,
+// 0.05 rad), sub_824C32F0 (0x82AB4DF8) and sub_824C3DF0 (0x82AB4DFC), both += 0x82AB4C08, 0.1 rad: 86
+// and 172 degrees a second at the console's 30 FPS, 413 and 825 at 144. Each angle has no other
+// reader. Before the call the angle gets speed x (30 x dt - 1), so the game's own += speed lands it on
+// speed x 30 x dt; when the call did not turn it (its own conditions), it is put back as it was.
+namespace {
+template <typename Call>
+void MenuLightTurn(uint8_t* base, int which, uint32_t angle_at, uint32_t speed_at, Call call) {
+  const bool on = REXCVAR_GET(pgr4_menu_light_by_time);
+  const float angle = BeF(base + angle_at), speed = BeF(base + speed_at);
+  float given = angle;
+  if (on) {
+    given = float(double(angle) + double(speed) * (30.0 * double(Pgr4FrameStepSeconds()) - 1.0));
+    PutBeF(base + angle_at, given);
+  }
+  call();
+  const float after = BeF(base + angle_at);
+  const bool turned = std::bit_cast<uint32_t>(after) != std::bit_cast<uint32_t>(given);
+  if (!turned) PutBeF(base + angle_at, angle);
+  if (!turned || !CadenceEffectsProbe()) return;
+  std::lock_guard<std::mutex> lock(g_menu_light_probe_mutex);
+  auto& p = g_menu_light_probe[which];
+  if (!p.Call(on, double(after) - double(angle), false)) return;
+  const double rate = p.done / p.secs, want = speed * 30.0 * p.calls / std::max(1u, p.frames);
+  REXLOG_INFO("PGR4 menu light {}: by time {}, {:.1f} s, {:.1f} calls/s in {} frames, speed {:.3f}, turned "
+              "{:.1f} deg/s (console {:.1f}): {}",
+              which, on, p.secs, p.calls / p.secs, p.frames, speed, rate * 57.29577951308232,
+              want * 57.29577951308232,
+              on && std::abs(rate / want - 1.0) > 0.1 ? "FAULT" : "OK");
+  p.Reset(on);
+}
+}  // namespace
+REX_EXTERN(__imp__sub_826400B8);
+REX_HOOK_RAW(sub_826400B8) {
+  MenuLightTurn(base, 0, 0x82BFC794u, 0x82BFDCB0u, [&] { __imp__sub_826400B8(ctx, base); });
+}
+REX_EXTERN(__imp__sub_824C32F0);
+REX_HOOK_RAW(sub_824C32F0) {
+  MenuLightTurn(base, 1, 0x82AB4DF8u, 0x82AB4C08u, [&] { __imp__sub_824C32F0(ctx, base); });
+}
+REX_EXTERN(__imp__sub_824C3DF0);
+REX_HOOK_RAW(sub_824C3DF0) {
+  MenuLightTurn(base, 2, 0x82AB4DFCu, 0x82AB4C08u, [&] { __imp__sub_824C3DF0(ctx, base); });
 }

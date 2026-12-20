@@ -1148,6 +1148,8 @@ std::array<Gate, 4> g_gate{};
 // Each pad: a DualSense our haptics drive (own, at the last tick), for the car mixer's pass
 // (pgr4_haptics_ds_body_no_gear).
 std::array<std::atomic<bool>, 4> g_ds_owned{};
+// Each pad at the last tick (StateOf): bit 0 linked, bit 1 owned, its kind from bit 2.
+std::array<std::atomic<uint32_t>, 4> g_pad_state{};
 
 void LimiterEdge(Capture& c, bool cut, bool lim, bool lim_xb, float revs, float throttle, int32_t n, Feel& f);
 
@@ -2886,6 +2888,8 @@ void Tick(double now) {
     const bool ds = kind == 2;
     const bool own = master && enhanced && linked && (ds || kind == 1);
     g_ds_owned[pad].store(own && ds, std::memory_order_relaxed);
+    g_pad_state[pad].store(uint32_t(linked) | uint32_t(own) << 1 | uint32_t(kind) << 2,
+                           std::memory_order_relaxed);
     o.kind = kind;
     ++o.ticks;
     // A pad owned as the other kind is handed back first (its triggers and coils).
@@ -3682,12 +3686,12 @@ void OnStep(PPCContext& ctx, uint8_t* base) {
   if (any) StartThread();
 }
 
-void OnCarMixer(const uint8_t* base, uint32_t state, bool active) {
+void OnCarMixer(const uint8_t* base, uint32_t state, bool active, bool before_start) {
   const uint32_t car = state - 0x32C;
   const int8_t pad = int8_t(G(base, car)[0x24]);
   if (pad < 0 || pad > 3) return;  // an AI car (the game sends nothing for a pad over 3)
   const uint32_t cmd = U32(G(base, car) + 0x328);
-  const bool driving = active && Guest(cmd) && G(base, cmd)[0x16] != 0;
+  const bool driving = active && Guest(cmd) && (before_start || G(base, cmd)[0x16] != 0);
   const int32_t n = StepNow(base);
   std::lock_guard lock(g_mutex);
   Capture& c = g_cap[pad];
@@ -3956,6 +3960,12 @@ void OnBrake(const uint8_t* base, uint32_t car, int /*wheel*/, bool abs, float u
     return;
   }
   c.calls[c.ncalls++] = {used, pedal, abs};
+}
+
+PadState StateOf(uint32_t pad) {
+  if (pad >= 4) return {};
+  const uint32_t s = g_pad_state[pad].load(std::memory_order_relaxed);
+  return {(s & 1) != 0, (s & 2) != 0, int(s >> 2)};
 }
 
 void OnSend(uint32_t pad, bool gate_open, bool enhanced) {

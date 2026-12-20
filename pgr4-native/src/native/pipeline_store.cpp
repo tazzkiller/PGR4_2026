@@ -1,6 +1,7 @@
 // pgr4-native PGR4 native renderer: pipelines that survive runs (see pipeline_store.h).
 #include "pipeline_store.h"
 
+#include <rex/filesystem.h>
 #include <rex/logging.h>
 #include <rex/types.h>
 
@@ -355,7 +356,7 @@ void PipelineStore::Open(const std::filesystem::path& dir, uint32_t key_size,
     std::error_code rec;
     std::filesystem::remove(tmp, rec);
     REXLOG_WARN("PGR4 native pipelines: cannot rewrite {} ({}), appending to it as it is",
-                path.string(), ec.message());
+                rex::path_text(path), ec.message());
     if (good && good != data.size()) std::filesystem::resize_file(path, good, ec);
     if (good) {
       file_ = _wfopen(path.c_str(), L"ab");
@@ -379,13 +380,13 @@ void PipelineStore::Open(const std::filesystem::path& dir, uint32_t key_size,
     file_ = _wfopen(path.c_str(), L"ab");
   }
   if (!file_) {
-    REXLOG_WARN("PGR4 native pipelines: cannot open {} for writing", path.string());
+    REXLOG_WARN("PGR4 native pipelines: cannot open {} for writing", rex::path_text(path));
     return;
   }
   REXLOG_INFO(
       "PGR4 native pipelines: {} pipelines, {} shaders from earlier runs ({} to prewarm, {} "
       "dropped) ({})",
-      loaded_pipelines_.size(), loaded_shaders_.size(), hot_count_, evicted, path.string());
+      loaded_pipelines_.size(), loaded_shaders_.size(), hot_count_, evicted, rex::path_text(path));
 }
 
 void PipelineStore::RecordShader(uint32_t type, uint64_t hash, const uint32_t* host_ucode,
@@ -467,7 +468,7 @@ void PipelineLibrary::Open(ID3D12Device* device, const std::filesystem::path& pa
       hr = device1->CreatePipelineLibrary(blob.data(), blob.size(), IID_PPV_ARGS(&lib));
       if (FAILED(hr))
         REXLOG_INFO("PGR4 native pipelines: library {} not usable ({:08X}), starting over",
-                    file.string(), uint32_t(hr));
+                    rex::path_text(file), uint32_t(hr));
     }
     if (FAILED(hr)) {
       blob.clear();
@@ -481,11 +482,11 @@ void PipelineLibrary::Open(ID3D12Device* device, const std::filesystem::path& pa
   };
   open(path, blob_, library_);
   if (!library_) return;
-  REXLOG_INFO("PGR4 native pipelines: library {} ({} KB)", path.string(), blob_.size() / 1024);
+  REXLOG_INFO("PGR4 native pipelines: library {} ({} KB)", rex::path_text(path), blob_.size() / 1024);
   if (delta_on_) {
     delta_path_ = path.parent_path() / (path.stem().wstring() + L".delta" + path.extension().wstring());
     open(delta_path_, delta_blob_, delta_);
-    REXLOG_INFO("PGR4 native pipelines: the small library {} ({} KB){}", delta_path_.string(),
+    REXLOG_INFO("PGR4 native pipelines: the small library {} ({} KB){}", rex::path_text(delta_path_),
                 delta_blob_.size() / 1024,
                 fold_ ? ": its pipelines found stored in the big one (the precompile)" : "");
   }
@@ -645,8 +646,26 @@ bool PipelineLibrary::Write(ID3D12PipelineLibrary* lib, const std::filesystem::p
   return ok && !ec;
 }
 
+bool PipelineLibrary::unfinished_file() const {
+  if (path_.empty()) return false;
+  std::filesystem::path tmp = path_;
+  tmp += L".tmp";
+  std::error_code ec;
+  return std::filesystem::exists(tmp, ec);
+}
+
 void PipelineLibrary::Save() {
   if (!library_) return;
+  // Local change (20/12/2026, SetSaveWait): what the other save took (dirty_ exchanged below) is in
+  // its file, or dirty again if it failed, before this one looks.
+  std::unique_lock<std::mutex> one_save(save_mutex_, std::defer_lock);
+  if (save_wait_ && !one_save.try_lock()) {
+    const auto tw = std::chrono::steady_clock::now();
+    one_save.lock();
+    REXLOG_INFO("PGR4 native pipelines: a save waited {:.0f} ms for the one in progress on another "
+                "thread",
+                std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tw).count());
+  }
   const bool big_dirty = dirty_.exchange(false, std::memory_order_relaxed);
   const bool small_dirty = delta_dirty_.exchange(false, std::memory_order_relaxed);
   if (!big_dirty && !small_dirty && !(fold_ && delta_ && !delta_removed_)) return;

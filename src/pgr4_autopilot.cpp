@@ -453,6 +453,13 @@ REXCVAR_DEFINE_INT32(pgr4_debug_weather_script, -1, "PGR4",
 // (g_pgr4_weather_kind, pgr4-native draw.cpp) and the log. Its settings at 0x82B5E380 (sub_8252BFF8 writes them
 // by name); 0x82B585D4 the table of cities (+0 the name, +4 the id, +0x14 the weather records, +0x18 how many);
 // a record is 0x7C bytes (+0 the name, +0xC its kind: 0 clear, 1 overcast, 2 fog, 3 rain, 4 snow).
+// Local change (20/12/2026, Tazz: no drops on the car in Macau's « Pluie forte 2 »). Three of the
+// weathers kept for the game's events have rain or snow falling while their record says clear,
+// overcast or fog. What falls is the particles' effect at +0x28 (a reference: block, key; +8 of the block the resource): the kind is then that of
+// a listed weather (+0x78) with the same effect, the same city's first.
+REXCVAR_DEFINE_BOOL(pgr4_weather_kind_by_effect, true, "PGR4",
+                    "A weather whose record says neither rain nor snow while its effect falls takes "
+                    "the kind of the listed weather that has that effect, for our shaders' drops");
 void Pgr4RaceWeather(const uint8_t* base) {
   auto readable = [&](uint32_t a) {
     MEMORY_BASIC_INFORMATION info;
@@ -500,9 +507,36 @@ void Pgr4RaceWeather(const uint8_t* base) {
       const uint32_t record = records + lighting * 0x7C;
       weather_name = text_at(be32(record));
       g_pgr4_light_rain = weather_name.find("Light Rain") != std::string::npos;
-      const uint32_t kind = be32(record + 0xC);
-      if (kind <= 4)
-        g_pgr4_weather_kind = kind != 4 ? int(kind) : weather_name == "Icy" ? 5 : weather_name == "Heavy Snow" ? 6 : 4;
+      const auto kind_of = [&](uint32_t r) {
+        const uint32_t k = be32(r + 0xC);
+        const std::string n = text_at(be32(r));
+        return k > 4 ? -1 : k != 4 ? int(k) : n == "Icy" ? 5 : n == "Heavy Snow" ? 6 : 4;
+      };
+      const auto effect_of = [&](uint32_t r) {
+        const uint32_t block = be32(r + 0x28);
+        return be32(r + 0x2C) && readable(block) ? be32(block + 8) : 0;
+      };
+      g_pgr4_weather_kind = kind_of(record);
+      if (const uint32_t effect = effect_of(record);
+          effect && g_pgr4_weather_kind >= 0 && g_pgr4_weather_kind <= 2) {
+        int by_effect = -1;
+        for (uint32_t pass = 0; pass < 2 && by_effect < 0; ++pass)
+          for (uint32_t k = 0; k < city_count && k < 64 && by_effect < 0; ++k) {
+            const uint32_t other = be32(cities + k * 4);
+            if (!readable(other) || (pass == 0) != (other == entry)) continue;
+            const uint32_t list = be32(other + 0x14), listed = be32(other + 0x18);
+            for (uint32_t w = 0; readable(list) && w < listed && w < 64 && by_effect < 0; ++w) {
+              const uint32_t r = list + w * 0x7C;
+              if (base[r + 0x78] && kind_of(r) >= 3 && effect_of(r) == effect)
+                by_effect = kind_of(r);
+            }
+          }
+        const bool on = REXCVAR_GET(pgr4_weather_kind_by_effect);
+        REXLOG_INFO("PGR4 race: weather {} of kind {} with the effect {:08X} falling: kind {}{}",
+                    weather_name, g_pgr4_weather_kind, effect, by_effect,
+                    by_effect < 0 ? ", no rain or snow has it: unchanged" : on ? "" : " (off)");
+        if (on && by_effect >= 0) g_pgr4_weather_kind = by_effect;
+      }
     }
     break;
   }

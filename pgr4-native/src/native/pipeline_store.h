@@ -13,7 +13,7 @@
 // PipelineLibrary: an ID3D12PipelineLibrary in <cache_root>\pgr4-native\pipelines.d3d12lib, so
 // the driver's compiled pipelines are loaded instead of compiled again. Saved by a pipeline
 // worker when they have been idle for a while. Threading: Open once, before any other call;
-// Create from any thread, Save from one at a time.
+// Create from any thread; Save from any thread, one at a time (SetSaveWait).
 #pragma once
 
 #include <d3d12.h>
@@ -143,6 +143,13 @@ class PipelineLibrary {
   // (pgr4_native_precompile_probe); off, Create's calls are made bare. Set before Open.
   void SetProbe(bool probe) { probe_ = probe; }
   bool bypass_unlocked() const { return bypass_unlocked_; }
+  // Local change (20/12/2026): Save first waits for the save another thread has in progress (on), or
+  // runs beside it as before (off). The precompile's end called Save while its worker was writing
+  // the big library: nothing left to save in its eyes, so it removed the small library and exited,
+  // the worker's file cut (pipelines.d3d12lib.tmp left, the new pipelines lost). Set before Open.
+  void SetSaveWait(bool wait) { save_wait_ = wait; }
+  // The big library's unfinished file is there: a save cut, failed or still being written.
+  bool unfinished_file() const;
   // Loads the pipeline from the library (local change: else from the small one), or creates it and
   // stores it there (the small one while playing). *loaded: whether it came from a library.
   HRESULT Create(const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc, ID3D12PipelineState** out,
@@ -232,6 +239,8 @@ class PipelineLibrary {
   std::atomic<uint32_t> saves_{0};
   std::atomic<uint64_t> save_us_{0};
   std::atomic<bool> saving_{false};
+  std::mutex save_mutex_;  // one save at a time (SetSaveWait)
+  bool save_wait_ = true;  // SetSaveWait
   // Local change (22/11/2026): the small library (SetDelta).
   bool delta_on_ = false, fold_ = false;
   bool bypass_unlocked_ = true;  // SetBypassUnlocked

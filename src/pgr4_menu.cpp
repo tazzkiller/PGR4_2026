@@ -28,6 +28,7 @@
 #include <rex/input/input.h>
 #include <rex/logging.h>
 #include <rex/ppc/func.h>
+#include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/util/xdbf_utils.h>
 #include <rex/system/xcontent.h>
@@ -36,7 +37,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <array>
 #include <atomic>
+#include <bit>
 #include <cctype>
 #include <cmath>
 #include <limits>
@@ -44,7 +47,9 @@
 #include <cstdio>
 #include <cstring>
 #include <ctime>
+#include <map>
 #include <mutex>
+#include <span>
 #include <filesystem>
 #include <fstream>
 #include <string>
@@ -217,7 +222,7 @@ enum Text : uint32_t {
   kSharp20 = kSharp0 + 20,
   kHdRow,       // GRAPHICS's HD textures (pgr4_native_texture_hd), off / on
   kReflectRow,  // its enhanced effects (pgr4_native_enhanced_reflections), off / on
-  kDetailsRow,  // its enhanced details (pgr4_native_details), kDetailOriginal to kDetailUltra
+  kDetailsRow,  // its enhanced details (pgr4_native_details), kDetailOriginal to kDetailUltra, kDetailUltraPlus
   kAoRow,       // its ambient occlusion (pgr4_native_gtao), off / GTAO
   kImageRow,    // its IMAGE AND SMOOTHNESS: the upscaler, A opens its page (kImagePage)
   kImageOpen,   // the same with "(A to configure)" (~~{A}~~: the button's icon), GRAPHICS's row
@@ -287,6 +292,13 @@ enum Text : uint32_t {
   // Local addition (11/12/2026, branch xe): the upscaler's INTEL XESS, the same in every language
   // as NVIDIA DLSS and AMD FSR.
   kUpscalerXess,
+  // Local change (20/12/2026): the line of the game's CHEATS menu (OPTIONS) that brings the modes of
+  // the game's events into the custom race, and its number.
+  kCheatEvents,
+  kCheatNumber,
+  // Local change (20/12/2026, Tazz: « tu vas mettre ces modifs dans un ultra+ que tu ajouteras au menu »):
+  // the enhanced details' fourth choice, the same in every language as ORIGINAL, HIGH and ULTRA.
+  kDetailUltraPlus,
   kTextCount
 };
 // IDS_OVER_A_SYSTEM_LINK_HELP (PGR4UIStrings.loc), the Multiplayer menu's system link line:
@@ -308,7 +320,7 @@ const char16_t* const kTexts[kTextCount] = {
     nullptr,  nullptr,  nullptr,  nullptr,  nullptr,  nullptr,  nullptr, nullptr,
     nullptr,  u"X2",    u"X3",    u"X4",    u"X5",    u"X6",    u"MSAA",
     u"DLSS FRAME GENERATION", u"FSR FRAME GENERATION", nullptr, u"60%", u"70%", u"80%", u"90%",
-    u"100%", u"110%", u"120%", u"130%", u"140%", u"150%", u"V1.83 (TAZZ)",
+    u"100%", u"110%", u"120%", u"130%", u"140%", u"150%", u"V1.90 (TAZZ)",
 };
 
 // The others, in each of the game's languages (the loc folders' order), every glyph one the game's
@@ -1374,6 +1386,27 @@ const char16_t* TextIn(Lang lang, Text t) {
     return kName[lang];
   }
   if (t == kUpscalerXess) return u"INTEL XESS";
+  // ~~/sN~~: the game's own size of a text, in hundredths; N so that the name ends before the line's
+  // ON / OFF mark (Options\\Cheats.lua), by the widths in the game's fonts. Every glyph checked
+  // against the game's own texts of each language (work/loc_dump).
+  if (t == kCheatEvents) {
+    static constexpr const char16_t* kName[kLangCount] = {
+        u"~~/s80~~Herní události v nestandardní hře",
+        u"~~/s85~~Spiel-Events in eigenen Rennen",
+        u"~~/s95~~Game events in custom race",
+        u"~~/s60~~Eventos del juego en carrera personalizada",
+        u"~~/s70~~Épreuves du jeu en mode personnalisé",
+        u"~~/s60~~A játék versenyei testreszabott versenyben",
+        u"~~/s70~~Eventi del gioco in gara personalizzata",
+        u"~~/s70~~カスタム レースでゲームのイベント",
+        u"조건 매치에서 게임 이벤트",
+        u"~~/s65~~Zadania z gry w niestandardowym wyścigu",
+        u"~~/s65~~События игры в пользовательской гонке",
+        u"自定义比赛中的游戏赛事",
+        u"自訂競賽中的遊戲賽事"};
+    return kName[lang];
+  }
+  if (t == kCheatNumber) return u"2.";
   if (t == kDsPresetBalanced) return u"BALANCED";
   // 08/12/2026 17:35 (Tazz: « dur / équilbré / léger / off »): COMFORT shown as LIGHT.
   if (t == kDsPresetComfort) return u"LIGHT";
@@ -1387,6 +1420,7 @@ const char16_t* TextIn(Lang lang, Text t) {
   if (t == kDetailOriginal) return u"ORIGINAL";
   if (t == kDetailHigh) return u"HIGH";
   if (t == kDetailUltra) return u"ULTRA";
+  if (t == kDetailUltraPlus) return u"ULTRA+";
   if (t == kAspect169) return u"16:9";
   if (t == kAspect1610) return u"16:10";
   if (t == kAspect219) return u"21:9";
@@ -1450,7 +1484,7 @@ struct Values {
   int gtao = 0;    // off / on (pgr4_native_gtao; the method follows the image: scene_effects.cpp)
   int hd = 1;      // HD textures off / on (pgr4_native_texture_hd)
   int reflect = 0;  // enhanced effects off / on (pgr4_native_enhanced_reflections)
-  int details = 0;  // enhanced details: original, high, ultra (pgr4_native_details)
+  int details = 0;  // enhanced details: original, high, ultra, ultra+ (pgr4_native_details)
   int volumetric = 0;  // volumetric effects off / on (pgr4_native_volumetric)
   int aspect = 0;  // index in kAspects (pgr4_render_height): auto, 16:9, 16:10, 21:9, 32:9
   int split = 0;   // split screen: horizontal / vertical (pgr4_split_side_by_side)
@@ -1533,7 +1567,7 @@ Values CurrentValues() {
   v.gtao = REXCVAR_GET(pgr4_native_gtao) ? 1 : 0;
   v.hd = REXCVAR_GET(pgr4_native_texture_hd) ? 1 : 0;
   v.reflect = REXCVAR_GET(pgr4_native_enhanced_reflections) ? 1 : 0;
-  v.details = std::clamp(REXCVAR_GET(pgr4_native_details), 0, 2);
+  v.details = std::clamp(REXCVAR_GET(pgr4_native_details), 0, 3);
   v.volumetric = REXCVAR_GET(pgr4_native_volumetric) ? 1 : 0;
   v.sharp[1] = std::clamp(int(std::lround(REXCVAR_GET(pgr4_native_sharpen_dlss) * 20)), 0, 20);
   v.sharp[2] = std::clamp(int(std::lround(REXCVAR_GET(pgr4_native_sharpen_fsr) * 20)), 0, 20);
@@ -1613,7 +1647,8 @@ std::vector<Row> RowsFor(Page page, const Values& v) {
     rows.push_back({"image", kImageOpen, upscalers, upscaler});
     rows.push_back({"hd", kHdRow, {kOffFemPlural, kOnFemPlural}, v.hd});
     rows.push_back({"reflect", kReflectRow, {kOffMascPlural, kOnMascPlural}, v.reflect});
-    rows.push_back({"details", kDetailsRow, {kDetailOriginal, kDetailHigh, kDetailUltra}, v.details});
+    rows.push_back({"details", kDetailsRow, {kDetailOriginal, kDetailHigh, kDetailUltra, kDetailUltraPlus},
+                    v.details});
     // Local change (21/11/2026, Tazz): the volumetric fog and lights, the overlay's checkbox
     // (pgr4_native_volumetric, read at each frame), off by default.
     // Local change (22/11/2026): only with the launcher's VOLUMETRIC EFFECTS on.
@@ -2225,7 +2260,7 @@ void ApplyPage(const Values& want, const Values& opened, bool restart = false) {
   if (want.reflect != opened.reflect)
     REXCVAR_SET(pgr4_native_enhanced_reflections, want.reflect != 0);
   if (want.details != opened.details)
-    REXCVAR_SET(pgr4_native_details, std::clamp(want.details, 0, 2));
+    REXCVAR_SET(pgr4_native_details, std::clamp(want.details, 0, 3));
   if (want.volumetric != opened.volumetric)
     REXCVAR_SET(pgr4_native_volumetric, want.volumetric != 0);
   // Read at each frame (pgr4-native renderer.cpp ApplyMotionBlurRule: a race and its replay).
@@ -2372,10 +2407,10 @@ uint32_t GuestText(Lang lang, Text t) {
 }
 
 // A guest UTF-16BE text (0: none).
-std::u16string ReadGuestText(const uint8_t* base, uint32_t addr) {
+std::u16string ReadGuestText(const uint8_t* base, uint32_t addr, size_t limit = 64) {
   std::u16string text;
   if (!addr) return text;
-  for (const uint8_t* p = base + addr; (p[0] | p[1]) && text.size() < 64; p += 2)
+  for (const uint8_t* p = base + addr; (p[0] | p[1]) && text.size() < limit; p += 2)
     text.push_back(char16_t((p[0] << 8) | p[1]));
   return text;
 }
@@ -3005,6 +3040,419 @@ end
 )lua";
 }
 
+// Local change (20/12/2026, Tazz: the hidden modes had no objective once started). The text ids of
+// the objectives (ObjectiveText, at the end of this file), and whether one applies.
+constexpr uint32_t kObjectiveBase = kTextBase + 0x3000;
+enum : uint32_t {
+  kObjectiveMenu,      // the level and its target, for the mode, route and level chosen
+  kObjectivePreRace,   // the race's objective, the game's own sentence
+  kObjectiveFinished,  // reached or not, at the finish
+  kObjectiveTimedOut,  // the same, out of time
+  kObjectiveTexts
+};
+uint32_t ObjectiveText(PPCContext& ctx, uint8_t* base, uint32_t which);
+// The levels' names with a number (the second event of a route: LevelNameText).
+constexpr uint32_t kLevelNameBase = kTextBase + 0x4000, kLevelNames = 8, kLevelNumbers = 8;
+uint32_t LevelNameText(PPCContext& ctx, uint8_t* base, uint32_t which);
+// The levels of every route of the mode chosen, for the script: {[route]={text id, ...}, ...}.
+std::string ObjectiveLevelsLua(const uint8_t* base);
+bool ObjectiveModeChosen(const uint8_t* base);   // in the custom race's menus
+bool ObjectiveOwnCars(const uint8_t* base);      // its events bring their opponents
+// The vehicles the event is for: the class's id, 0 for any, and the type (0 cars, 1 bikes, 2 both).
+std::pair<uint32_t, uint32_t> ObjectiveVehicles(const uint8_t* base);
+bool ObjectiveRaceRunning(const uint8_t* base);  // the race was started with one
+bool ObjectiveReached(const uint8_t* base);
+void SyncObjectiveLevel(PPCContext& ctx, uint8_t* base);
+void CustomRaceScreen(PPCContext& ctx, uint8_t* base, const std::string& name);
+
+// Local change (20/12/2026, Tazz: the vehicle forgotten when the livery editor is left). The
+// vehicle lists X opens the editor from (CareerMode\CarSelect.lua, PGRArcade\ChooseVehicle.lua,
+// PlayTime\TimeAttack\TimeAttackChooseCategory.lua: the time attack and the test track;
+// WorldChallenge\ChooseWorldChallengeVehicle.lua, its vehicle given by the event, the paint alone
+// lost) note the vehicle in UIGlobals.LiveryEditVehicle
+// alone; the editor's exits call RestoreCarSelection (GUIBank), which puts back the last vehicle
+// stored, a race's, and the list opens on UIGlobals.UICarOveride: on its first line when that
+// vehicle is not listed. The vehicle and its paint are kept when the editor is opened, and are the
+// ones the list opens on next. `categories` (TimeAttackChooseCategory.lua): that screen opens on
+// its categories, the vehicles behind a press of A, and the editor is opened from the vehicles alone
+// (its mode 1); its Init has the vehicle's category selected, and what its BUTTON_NEXT does there
+// follows, without the sound (20/12/2026, Tazz: « le jeu ramène sur la catégorie et pas sur le
+// véhicule »).
+std::string PaintReturnLua(bool categories) {
+  return std::string(categories ? "local pgr4_categories = true\n" : "") + R"lua(
+local pgr4_list_init, pgr4_list_message = Init, MessageUpdate
+local function pgr4_to_vehicle()
+  local context = GUI_VS.context[0]
+  VS_ChangeMode(1, GUI.details_info_ID)
+  UIGlobals.SelectionChicklet = 1
+  local vehicle = UIButtons.GetSelection(context.car_menu_ID)
+  local item = context.vehicle_item[vehicle]
+  if item ~= nil then
+    ChangeCarChicklets(item)
+    ChangeCarLogo(item)
+    ChangeCarStatisticsPanel(item)
+    if UIGlobals.UICarOveride ~= vehicle then
+      ChangeVehicleOveride(vehicle)
+      VS_PaintPickerChangeVehicle(vehicle)
+    end
+  end
+end
+function Init(...)
+  local painted = UIGlobals.pgr4_painted
+  UIGlobals.pgr4_painted = nil
+  if painted ~= nil then
+    UIGlobals.UICarOveride = painted.vehicle
+    if painted.paint ~= nil then UIGlobals.UICarColourOveride = painted.paint end
+  end
+  local r = pgr4_list_init(...)
+  if painted ~= nil and pgr4_categories then pgr4_to_vehicle() end
+  return r
+end
+function MessageUpdate(message, ...)
+  if message ~= "BUTTON_MENU2" or GUI.finished == true then
+    return pgr4_list_message(message, ...)
+  end
+  local picker, paint = GUI.paint_picker_ID, nil
+  if picker == nil and GUI_VS ~= nil and GUI_VS.context ~= nil and GUI_VS.context[0] ~= nil then
+    picker = GUI_VS.context[0].paint_picker_ID
+  end
+  if picker ~= nil then paint = UIButtons.GetSelection(picker) end
+  local r = pgr4_list_message(message, ...)
+  if GUI.finished == true then
+    UIGlobals.pgr4_painted = {vehicle = UIGlobals.LiveryEditVehicle, paint = paint}
+  end
+  return r
+end
+)lua";
+}
+
+// Local change (20/12/2026, Tazz: « Modes de course cachés et Météos cachées »).
+// PlayTime\ChooseRaceMode.lua on one console (UIGlobals.PlayMode LOCAL) adds STREET_RACE and
+// ELIMINATION only. Added here after them: the modes that the game's own events play
+// (0x82B586C4: PGR Arcade), with their names and help texts, in the game's files in every
+// language. Left out: GATE_CHASE, KUDOS_CHALLENGE, DRIFT, CAPTURE_THE_FLAG (no event of the game
+// plays them; DRIFT has no icon either, CAPTURE_THE_FLAG no rules), CAT_AND_MOUSE (online teams).
+// The panel: 4 of the rows, as many as the online list has, the menu scrolling to the others
+// (VERTICAL_MENU, num_rows), the online panel's bottom (safe_top + 30 + 396 * (0.08 + 0.78)), the
+// split and the help text placed by the screen's own formula for that list, 24 * (rows + 1).
+std::string HiddenModesLua() {
+  return R"lua(
+local pgr4_modes = {
+  {"ONE_ON_ONE", "ONE_ON_ONE", "_HELP"},
+  {"HOTLAP", "HOT_LAP", "_CAREER_HELP"},
+  {"TIMED_RUN", "TIMED_RUN", "_CAREER_HELP"},
+  {"TIME_VS_KUDOS", "TIME_VS_KUDOS", "_CAREER_HELP"},
+  {"SUPERSTAR", "SUPERSTAR", "_CAREER_HELP"},
+  {"OVERTAKE", "OVERTAKE", "_CAREER_HELP"},
+  {"BREAKTHROUGH", "BREAKTHROUGH", "_CAREER_HELP"},
+  {"SPEED_CHALLENGE", "SPEED_CHALLENGE", "_CAREER_HELP"},
+  {"CONE_CHALLENGE", "CONE_CHALLENGE", "_CAREER_HELP"},
+  {"CONE_ATTACK", "CONE_ATTACK", "_HELP"},
+  {"AUTOCROSS", "AUTOCROSS", "_CAREER_HELP"},
+}
+local pgr4_mode_help = {}
+local pgr4_mode_init = Init
+function Init()
+  if UIGlobals.PlayMode ~= UIEnums.PlayModes.LOCAL then return pgr4_mode_init() end
+  local default_frame, add, add_item = GetDefaultFrame, UIButtons.AddButton, UIButtons.AddItem
+  local rows, frame = 4, nil
+  local top = UIGlobals.screen.safe_top
+  GUI.right_menu.num_rows = rows
+  GetDefaultFrame = function(x, y, w, h, ...)
+    if frame ~= nil then return default_frame(x, y, w, h, ...) end
+    frame = default_frame(x, top + 48, w, 30 + 396 * (0.08 + 0.78) - 48, ...)
+    return frame
+  end
+  UIButtons.AddButton = function(button, ...)
+    if button ~= nil and button == frame then
+      local split = GUI.right_menu.height * (rows + 1)
+      frame.split_h.height = split
+      frame.pb_panel.y = top + 30 + (208 + 120) * 0.08 + split - 10
+    end
+    return add(button, ...)
+  end
+  UIButtons.AddItem = function(menu, item, text, ...)
+    local r = add_item(menu, item, text, ...)
+    if item == UIEnums.RaceMode.ELIMINATION then
+      for _, m in ipairs(pgr4_modes) do
+        local id, name = UIEnums.RaceMode[m[1]], UIText["IDS_RACEMODE_" .. m[2]]
+        if id ~= nil and name ~= nil and UIGlobals.race_mode_icon_rc[id] ~= nil then
+          pgr4_mode_help[id] = UIText["IDS_RACEMODE_" .. m[2] .. m[3]]
+          add_item(menu, id, name, false)
+        end
+      end
+    end
+    return r
+  end
+  pgr4_mode_init()
+  GetDefaultFrame, UIButtons.AddButton, UIButtons.AddItem = default_frame, add, add_item
+end
+local pgr4_mode_frame_update = FrameUpdate
+function FrameUpdate(t)
+  local before = GUI.selection
+  local r = pgr4_mode_frame_update(t)
+  if GUI.selection ~= before and pgr4_mode_help[GUI.selection] ~= nil then
+    UIButtons.ChangeButtonText(GUI.helpText.ID, pgr4_mode_help[GUI.selection])
+  end
+  return r
+end
+)lua";
+}
+
+// PlayTime\ChooseOptions.lua on one console. `modes`: the routes listed follow the mode
+// (UIGameData.GetRoutes, hooked below); the profile's last city and route may not be among them:
+// changed here, before the screen fills its lists, for a route of the same city, else of the first
+// city that has one, with the first weather if the last one is not of that city. `weathers`: the
+// list's fourth row (the Nurburgring, 14 weathers, 4 a row; 3 rows fit above the weather's name)
+// is reached by the picker's own scrolling (sub_8260A3A8, when the rows are higher than it),
+// clipped as the driver's nationality picker is.
+// `objective` (a mode of ours chosen): the game's event gives the laps and the way round, so the
+// laps' row is DIFFICULTY, the levels of the route's events (PlayTime's Laps, from 1, hold the one
+// chosen meanwhile: SyncObjectiveLevel), and the text under the route is the level and its target.
+// `levels`: ObjectiveLevelsLua; the row's list is made again when the route changes, as the screen
+// makes the routes' list again when the city does (UpdateRoutes), and its frame is higher by the
+// rows past the laps' 10. `own_cars`: the event has its own opponents, the lobby's number of AI
+// does not count.
+std::string HiddenOptionsLua(bool modes, bool weathers, bool objective, bool own_cars,
+                             const std::string& levels) {
+  std::string s = "local pgr4_modes_on, pgr4_weathers_on, pgr4_objective, pgr4_own_cars = ";
+  s += modes ? "true, " : "false, ";
+  s += weathers ? "true, " : "false, ";
+  s += objective ? "true, " : "false, ";
+  s += own_cars ? "true\n" : "false\n";
+  s += "local pgr4_objective_text = " + std::to_string(kObjectiveBase + kObjectiveMenu) + "\n";
+  s += "local pgr4_levels = " + levels + "\n";
+  return s + R"lua(
+local pgr4_levels_route, pgr4_rows = nil, 10
+for _, list in pairs(pgr4_levels) do
+  if table.getn(list) > pgr4_rows then pgr4_rows = table.getn(list) end
+end
+local function pgr4_route(city, wanted)
+  local first = nil
+  for _, r in ipairs(UIGameData.GetRoutes(city)) do
+    if r.route_number > 0 and r.unlocked == true then
+      if r.id == wanted then return wanted end
+      first = first or r.id
+    end
+  end
+  return first
+end
+local function pgr4_fit_options()
+  local v = PlayTime.GetPlayTimeVars()
+  local city, route = v.City, pgr4_route(v.City, v.Route)
+  if route == nil then
+    for _, c in ipairs(UIGameData.GetCities()) do
+      if route == nil and c.id ~= 3000 then
+        route = pgr4_route(c.id, nil)
+        city = c.id
+      end
+    end
+  end
+  if route == nil or (city == v.City and route == v.Route) then return end
+  local list, weather = UIGameData.GetWeather(city, route), nil
+  for _, w in ipairs(list) do
+    if city == v.City and w.id == v.Weather then weather = w.id end
+  end
+  if weather == nil then
+    if list[1] == nil then return end
+    weather = list[1].id
+  end
+  PlayTime.SetPlayTimeVars({City = city, Route = route, Weather = weather})
+end
+local pgr4_options_init = Init
+function Init()
+  if UIGlobals.PlayMode ~= UIEnums.PlayModes.LOCAL then return pgr4_options_init() end
+  if pgr4_modes_on then pgr4_fit_options() end
+  local add, add_item, title = UIButtons.AddButton, UIButtons.AddItem, SetupFrameTitle
+  local slidey, laps_frame = SetupOptionSlideyGroup, false
+  if pgr4_objective then
+    local swap, laps = {[UIText.IDS_NUMBER_OF_LAPS] = UIText.IDS_DIFFICULTY}, {}
+    for i = 1, 10 do laps[UIText["IDS_LAPS_" .. i]] = true end
+    SetupOptionSlideyGroup = function(x, y, name, ...)
+      local r = slidey(x, y, name, ...)
+      laps_frame = name == "Selection" .. GUI.SEL_NUM_LAPS
+      return r
+    end
+    UIButtons.AddItem = function(menu, item, text, ...)
+      if text == nil then return add_item(menu, item, text, ...) end
+      if laps[text] then return end
+      local r = add_item(menu, item, swap[text] or text, ...)
+      if text == UIText.IDS_REVERSE or (pgr4_own_cars and text == UIText.IDS_NUMBER_OF_AI) then
+        UIButtons.SetMenuItemActive(menu, item, false)
+      end
+      return r
+    end
+    SetupFrameTitle = function(frame, text, ...)
+      if text == UIText.IDS_NUMBER_OF_LAPS then text = UIText.IDS_DIFFICULTY end
+      return title(frame, text, ...)
+    end
+  end
+  UIButtons.AddButton = function(button, ...)
+    if pgr4_objective and button ~= nil and button.text == "0.LOBBY.LAPS" then
+      button.text = pgr4_objective_text
+    end
+    if laps_frame and button ~= nil then
+      laps_frame = false
+      local height = button.height
+      button.height = height + GUI.opts_menu.width * (pgr4_rows - 10)
+      local r = add(button, ...)
+      button.height = height
+      return r
+    end
+    if pgr4_weathers_on and button ~= nil and button == GUI.weather_picker then
+      button.height = 3 * (button.item_height + button.item_spacing_y)
+      button.clipx = button.x - 8
+      button.clipy = button.y - 8
+      button.clipsizex = button.x + button.width + 2
+      button.clipsizey = button.y + button.height + 2
+    end
+    return add(button, ...)
+  end
+  pgr4_options_init()
+  UIButtons.AddButton, UIButtons.AddItem, SetupFrameTitle = add, add_item, title
+  SetupOptionSlideyGroup = slidey
+  if pgr4_objective then pgr4_fill_levels() end
+end
+if pgr4_objective then
+  function pgr4_fill_levels()
+    local options = GUI.customRaceOptions
+    if options == nil or options.Route == pgr4_levels_route or GUI.finished == true then return end
+    local list, menu = pgr4_levels[options.Route], GUI.panel_ID[GUI.SEL_NUM_LAPS][3]
+    if list == nil then return end
+    pgr4_levels_route = options.Route
+    UIButtons.ClearItems(menu)
+    UIButtons.ResetCurrentItem(menu)
+    for i, text in ipairs(list) do UIButtons.AddItem(menu, i, text, false) end
+    if list[options.Laps] == nil then
+      options.Laps = 1
+      PlayTime.SetPlayTimeVars(options)
+    end
+    UIButtons.SetSelection(menu, options.Laps)
+    if GUI.lapsTextId ~= nil then
+      UIButtons.ChangeButtonText(GUI.lapsTextId, pgr4_objective_text)
+    end
+  end
+  local pgr4_options_frame = FrameUpdate
+  function FrameUpdate(...)
+    local r = pgr4_options_frame(...)
+    pgr4_fill_levels()
+    return r
+  end
+  local pgr4_options_message = MessageUpdate
+  function MessageUpdate(...)
+    local r = pgr4_options_message(...)
+    if GUI.lapsTextId ~= nil and GUI.finished ~= true then
+      UIButtons.ChangeButtonText(GUI.lapsTextId, pgr4_objective_text)
+    end
+    return r
+  end
+end
+)lua";
+}
+
+// PlayTime\SinglePlayerLobby.lua with a mode of ours: the level and its target, not the laps.
+// `vehicle_class` (0: any): the vehicle list as PlayTime\Lobby.lua, the online lobby, has it with
+// LockToVehicleClass: opened on that class's vehicles, BACK closing it, not going to the classes,
+// and the class named among the race's options. `vehicle_type`: 0 cars, 1 bikes, 2 both.
+std::string ObjectiveLobbyLua(uint32_t vehicle_class, uint32_t vehicle_type) {
+  return "local pgr4_objective_text, pgr4_class, pgr4_type = " +
+         std::to_string(kObjectiveBase + kObjectiveMenu) + ", " + std::to_string(vehicle_class) +
+         ", " + std::to_string(vehicle_type) + R"lua(
+local pgr4_lobby_init, pgr4_lobby_message = Init, MessageUpdate
+function Init()
+  local add, scroll = UIButtons.AddButton, SetupLobbyScrollingMessage
+  UIButtons.AddButton = function(button, ...)
+    if button ~= nil and button.text == "0.LOBBY.LAPS" then button.text = pgr4_objective_text end
+    return add(button, ...)
+  end
+  if pgr4_class > 0 then
+    SetupLobbyScrollingMessage = function(...)
+      for _, c in ipairs(UIGameData.GetVehicleClasses()) do
+        if c.id == pgr4_class then
+          AddScrollData(GUI, UIText.IDS_LOCK_TO_VEHICLE_CLASS, c.name)
+        end
+      end
+      return scroll(...)
+    end
+  end
+  pgr4_lobby_init()
+  UIButtons.AddButton, SetupLobbyScrollingMessage = add, scroll
+  if pgr4_class > 0 and pgr4_type < 2 then
+    GUI_VS.context[0].vmask =
+        pgr4_type == 1 and UIEnums.VehicleTypeMask.Bikes or UIEnums.VehicleTypeMask.Cars
+    VS_RefreshCatagoryTable()
+    VS_UpdateVehicleMaskText()
+  end
+end
+if pgr4_class > 0 then
+  function MessageUpdate(message, pad, ...)
+    if message == "ENABLE_CAR_SELECT" and GUI.finished ~= true and GUI.show_vs == false then
+      local show = VS_ShowCatagories
+      VS_ShowCatagories = function() end
+      local r = pgr4_lobby_message(message, pad, ...)
+      VS_ShowCatagories = show
+      UIButtons.SetSelection(GUI_VS.context[0].class_menu_ID, pgr4_class)
+      VS_ChangeMode(1, GUI.details_info_ID)
+      return r
+    end
+    if message == "BUTTON_BACK" and GUI.finished ~= true and GUI.show_vs == true and
+       GUI_VS.context[0].mode == 1 and pad == GUI.vs_controller and
+       GUI.vs_control_disabled == false then
+      VS_ChangeMode(0, GUI.details_info_ID)
+      GUI.show_vs = false
+      VS_ShowCatagories(false)
+      VS_ShowVehicles(false)
+      UIScreen.AddMessage("CANCEL_CAR_SELECT", pad,
+                          UIButtons.GetSelection(GUI_VS.context[0].car_menu_ID))
+      UIGlobals.Selection1 = 0
+      return false
+    end
+    return pgr4_lobby_message(message, pad, ...)
+  end
+end
+)lua";
+}
+
+// Ingame\321Go.lua and Ingame\RollingStart.lua: the target before the race, which they show in the
+// career only ("0.CAREER.PRE_RACE_TARGET" reads the career's event), with the same GUIBank call.
+std::string ObjectivePreRaceLua() {
+  return "local pgr4_objective_text = " + std::to_string(kObjectiveBase + kObjectivePreRace) +
+         R"lua(
+local pgr4_prerace_init = Init
+function Init()
+  local blade, shown = SetupBottomBladeText, false
+  SetupBottomBladeText = function()
+    shown = true
+    return blade(pgr4_objective_text)
+  end
+  pgr4_prerace_init()
+  SetupBottomBladeText = blade
+  if not shown then blade(pgr4_objective_text) end
+end
+)lua";
+}
+
+// Ingame\PlayerFinished.lua and Ingame\PlayerTimedOut.lua: whether the target was reached, in
+// place of FINISHED and TIMEOUT; not reached, the arcade's losing sound for the winning one.
+std::string ObjectiveResultLua(uint32_t text, bool lost) {
+  return "local pgr4_objective_text, pgr4_lost = " + std::to_string(kObjectiveBase + text) +
+         (lost ? ", true" : ", false") + R"lua(
+local pgr4_result_init = Init
+function Init()
+  if GUI.text ~= nil then GUI.text.text = pgr4_objective_text end
+  local play = UISystem.PlaySound
+  UISystem.PlaySound = function(sound, ...)
+    if pgr4_lost and sound == UIEnums.FrontendSound.PostRaceWinStart then
+      sound = UIEnums.FrontendSound.PostRaceLoseStart
+    end
+    return play(sound, ...)
+  end
+  pgr4_result_init()
+  UISystem.PlaySound = play
+end
+)lua";
+}
+
 std::string MultiPlayerMenuWhiteHelp(PPCContext& ctx, uint8_t* base, const std::string& name) {
   return WrapGameScript(ctx, base, name, R"lua(
 local pgr4_init = Init
@@ -3251,6 +3699,48 @@ REXCVAR_DEFINE_BOOL(pgr4_menu_delete_content, true, "PGR4",
                     "In the local photos' and replays' lists, Y deletes the selected one after the "
                     "game's yes / no popup (off: Y asks for another storage device, as on the "
                     "console)");
+
+// Local change (20/12/2026, Tazz: « Modes de course cachés et Météos cachées »). The custom race
+// (one console: solo and split screen; online unchanged). See HiddenModesLua and the hooks of
+// sub_825C2CF0 and sub_825C4B00. Read when the screens' scripts are loaded and at each list.
+// Tazz (20/12/2026): « il faudrait que les modes cachés s'activent dans le menu personnalisé à
+// partir d'un choix du menu cheat [...] sur off par défaut ». Set by the CHEATS menu's line
+// (pgr4_menu_events_cheat, the hooks of sub_82899F28 and sub_825E56D0), written to pgr4.toml.
+REXCVAR_DEFINE_BOOL(pgr4_menu_events_cheat, true, "PGR4",
+                    "The game's CHEATS menu (OPTIONS) has, after its own, a line that turns "
+                    "pgr4_menu_hidden_modes on and off (off: the game's list alone)");
+REXCVAR_DEFINE_BOOL(pgr4_menu_hidden_modes, false, "PGR4",
+                    "The custom race's mode list has, after STREET RACE and ELIMINATION, the 11 "
+                    "other modes the game plays in its own events, each on the routes that have "
+                    "an event of the game for it (off: the two modes of the console)");
+REXCVAR_DEFINE_BOOL(pgr4_menu_mode_objectives, true, "PGR4",
+                    "Those modes' races have the objective of the game's event on that route, at "
+                    "the difficulty chosen in place of the laps (off: no target, no time limit)");
+REXCVAR_DEFINE_BOOL(pgr4_menu_mode_opponents, true, "PGR4",
+                    "Those races have their own number of AI, none at first; the one chosen for a "
+                    "street race or an elimination stays theirs (off: one number for them all)");
+REXCVAR_DEFINE_BOOL(pgr4_menu_mode_class, true, "PGR4",
+                    "Those races are for the vehicle class of the game's event, as a class locked "
+                    "in the console's online lobby (off: any vehicle)");
+REXCVAR_DEFINE_BOOL(pgr4_menu_career_events, true, "PGR4",
+                    "Those modes have the career's events too, on their routes, at the career's "
+                    "three difficulties after the event's five levels, the result to reach being "
+                    "the best rival's (off: PGR Arcade's and the Medal Pursuit's events alone)");
+REXCVAR_DEFINE_BOOL(pgr4_menu_event_reverse, true, "PGR4",
+                    "Those races are run the way round of the game's event (off: always forward)");
+REXCVAR_DEFINE_BOOL(pgr4_menu_hidden_weathers, true, "PGR4",
+                    "The custom race's weather list has the 13 weathers with a light of their own "
+                    "that the game keeps for its events (off: the weathers of the console)");
+REXCVAR_DEFINE_BOOL(pgr4_menu_paint_return, true, "PGR4",
+                    "Leaving the livery editor goes back to the vehicle it was opened on (off: to "
+                    "the last vehicle raced in the career or PGR Arcade, as on the console)");
+REXCVAR_DEFINE_BOOL(pgr4_menu_custom_race_memory, true, "PGR4",
+                    "The custom race on one's own opens with the last one's vehicle, paint, mode, "
+                    "opponents and options, kept on disk (off: the console's, a Ferrari Enzo and "
+                    "STREET RACE each time)");
+REXCVAR_DEFINE_BOOL(pgr4_menu_weather_icons, true, "PGR4",
+                    "Those weathers have the icon of the city's weather of the same name (off: the "
+                    "icon of their own card, another one for three of them)");
 
 // ---------------------------------------------------------------------------------------------
 // Local change (03/12/2026, Tazz: « tu mets le menu dans pgr on demand après photo, oubli pas la
@@ -4375,6 +4865,83 @@ REX_HOOK_RAW(sub_82883CC0) {
       return;
     }
   }
+  // Local change (20/12/2026): the livery editor left for the vehicle it was opened on.
+  if (REXCVAR_GET(pgr4_menu_paint_return) &&
+      (EndsWithNoCase(name, "CareerMode\\CarSelect.lua") ||
+       EndsWithNoCase(name, "PGRArcade\\ChooseVehicle.lua") ||
+       EndsWithNoCase(name, "WorldChallenge\\ChooseWorldChallengeVehicle.lua") ||
+       EndsWithNoCase(name, "PlayTime\\TimeAttack\\TimeAttackChooseCategory.lua"))) {
+    if (std::string script = WrapGameScript(
+            ctx, base, name,
+            PaintReturnLua(EndsWithNoCase(name, "TimeAttackChooseCategory.lua"))); !script.empty()) {
+      REXLOG_INFO("PGR4 menu: {}: the livery editor comes back to its vehicle", name);
+      g_script = std::move(script);
+      return;
+    }
+  }
+  CustomRaceScreen(ctx, base, name);
+  // Local change (20/12/2026): the custom race's hidden modes and weathers.
+  if (EndsWithNoCase(name, "PlayTime\\ChooseRaceMode.lua") &&
+      REXCVAR_GET(pgr4_menu_hidden_modes)) {
+    if (std::string script = WrapGameScript(ctx, base, name, HiddenModesLua()); !script.empty()) {
+      REXLOG_INFO("PGR4 menu: {}: the game's other modes added to the custom race", name);
+      g_script = std::move(script);
+      return;
+    }
+  }
+  // Always: with the modes turned off in the CHEATS menu, the laps are the player's again.
+  if (EndsWithNoCase(name, "PlayTime\\ChooseOptions.lua")) SyncObjectiveLevel(ctx, base);
+  if (EndsWithNoCase(name, "PlayTime\\ChooseOptions.lua") &&
+      (REXCVAR_GET(pgr4_menu_hidden_modes) || REXCVAR_GET(pgr4_menu_hidden_weathers))) {
+    const bool objective = ObjectiveModeChosen(base);
+    if (std::string script = WrapGameScript(
+            ctx, base, name,
+            HiddenOptionsLua(REXCVAR_GET(pgr4_menu_hidden_modes),
+                             REXCVAR_GET(pgr4_menu_hidden_weathers), objective,
+                             objective && ObjectiveOwnCars(base),
+                             objective ? ObjectiveLevelsLua(base) : "{}"));
+        !script.empty()) {
+      REXLOG_INFO("PGR4 menu: {}: routes by mode {}, hidden weathers {}, objective {}", name,
+                  REXCVAR_GET(pgr4_menu_hidden_modes) ? "on" : "off",
+                  REXCVAR_GET(pgr4_menu_hidden_weathers) ? "on" : "off", objective ? "on" : "off");
+      g_script = std::move(script);
+      return;
+    }
+  }
+  // Local change (20/12/2026): the hidden modes' objectives.
+  if (EndsWithNoCase(name, "PlayTime\\SinglePlayerLobby.lua")) {
+    SyncObjectiveLevel(ctx, base);
+    if (ObjectiveModeChosen(base)) {
+      const auto [vehicle_class, vehicle_type] = ObjectiveVehicles(base);
+      if (std::string script =
+              WrapGameScript(ctx, base, name, ObjectiveLobbyLua(vehicle_class, vehicle_type));
+          !script.empty()) {
+        REXLOG_INFO("PGR4 menu: {}: the game's event, vehicle class {} type {}", name,
+                    vehicle_class, vehicle_type);
+        g_script = std::move(script);
+        return;
+      }
+    }
+  }
+  if (ObjectiveRaceRunning(base)) {
+    const bool finished = EndsWithNoCase(name, "Ingame\\PlayerFinished.lua"),
+               timed_out = EndsWithNoCase(name, "Ingame\\PlayerTimedOut.lua");
+    const bool reached = ObjectiveReached(base);
+    std::string lua;
+    if (EndsWithNoCase(name, "Ingame\\321Go.lua") ||
+        EndsWithNoCase(name, "Ingame\\RollingStart.lua"))
+      lua = ObjectivePreRaceLua();
+    else if (finished || timed_out)
+      lua = ObjectiveResultLua(finished ? kObjectiveFinished : kObjectiveTimedOut, !reached);
+    if (!lua.empty()) {
+      if (std::string script = WrapGameScript(ctx, base, name, lua); !script.empty()) {
+        REXLOG_INFO("PGR4 menu: {}: with the race's objective{}", name,
+                    !finished && !timed_out ? "" : reached ? ", reached" : ", missed");
+        g_script = std::move(script);
+        return;
+      }
+    }
+  }
   // Local change (04/12/2026, issue 43): the game's VIBRATION row (VibrationModesLua) and, under
   // it, DUALSENSE EFFECTS (AdaptiveGeneralLua).
   if (EndsWithNoCase(name, "Options\\General.lua")) {
@@ -4641,10 +5208,72 @@ REX_HOOK_RAW(sub_82883D30) {
   ctx.r3.u64 = n;
 }
 
+// Local change (20/12/2026): the weathers the game does not list that the custom race lists
+// (sub_825C4B00 below), by city (CityID) and place in the city's weathers, with their internal
+// name, checked before use. Of the weathers without the byte +0x78, those with a light of their
+// own that the game's events play (its weather scripts, 0x82B58854); the others are the states
+// between two weathers (blend, No Bloom, dry or wet track) or look as a listed one does.
+namespace {
+struct HiddenWeather {
+  uint32_t city, index;
+  const char* name;
+};
+constexpr HiddenWeather kHiddenWeathers[] = {
+    {1001, 11, "Sun  up"},
+    {1001, 12, "Sun Down"},
+    {1002, 10, "Overcast No Sun"},
+    {1003, 10, "Overcast Bright"},
+    {2000, 9, "Light Rain Dry Bright"},
+    {2000, 13, "Overcast Downpour"},
+    {2001, 10, "Sunset No Sun"},
+    {2001, 16, "Overcast Bright"},
+    {2002, 14, "Early Evening"},
+    {2003, 10, "Overcast Bright"},
+    {2003, 15, "Light Rain No Sun Dry Track"},
+    {2004, 4, "Overcast"},
+    {2004, 5, "Sunset Snowing"}};
+// Their names: the game's own (the card's text id), with 2, 3... when the city's list already has
+// that name: text ids kWeatherBase + place in kHiddenWeathers.
+constexpr uint32_t kWeatherBase = kTextBase + 0x2000;
+struct HiddenWeatherText {
+  uint32_t game = 0, number = 1;  // the game's text id, which one of that name in the list
+  uint32_t guest = 0;             // the text made, in guest memory
+};
+HiddenWeatherText g_hidden_weather_text[std::size(kHiddenWeathers)];
+constexpr uint32_t kHiddenWeatherChars = 80;  // ReadGuestText stops at 64
+}  // namespace
+
 // sub_8289B1D0(locmgr, hash): the UTF-16BE text of a text id.
 REX_EXTERN(__imp__sub_8289B1D0);
 REX_HOOK_RAW(sub_8289B1D0) {
   const uint32_t asked = ctx.r4.u32;
+  if (asked >= kObjectiveBase && asked < kObjectiveBase + kObjectiveTexts) {
+    ctx.r3.u64 = ObjectiveText(ctx, base, asked - kObjectiveBase);
+    return;
+  }
+  if (asked >= kLevelNameBase && asked < kLevelNameBase + kLevelNames * kLevelNumbers) {
+    ctx.r3.u64 = LevelNameText(ctx, base, asked - kLevelNameBase);
+    return;
+  }
+  if (asked >= kWeatherBase && asked < kWeatherBase + std::size(kHiddenWeathers)) {
+    HiddenWeatherText& t = g_hidden_weather_text[asked - kWeatherBase];
+    ctx.r4.u64 = t.game;
+    __imp__sub_8289B1D0(ctx, base);
+    std::u16string text = ReadGuestText(base, ctx.r3.u32);
+    if (text.empty()) return;
+    std::lock_guard<std::mutex> lock(g_text_mutex);
+    if (!t.guest) t.guest = rex::system::kernel_memory()->SystemHeapAlloc(kHiddenWeatherChars * 2);
+    if (!t.guest) return;
+    text += u' ';
+    text += char16_t(u'0' + t.number);
+    for (size_t i = 0; i <= text.size(); ++i) {
+      const char16_t c = i < text.size() ? text[i] : u'\0';
+      base[t.guest + 2 * i] = uint8_t(c >> 8);
+      base[t.guest + 2 * i + 1] = uint8_t(c & 0xFF);
+    }
+    ctx.r3.u64 = t.guest;
+    return;
+  }
   // The game's texts given ours instead.
   const uint32_t id =
       asked == kIdsSystemLinkHelp    ? kTextBase + kSystemLinkHelp
@@ -5147,3 +5776,1060 @@ REX_HOOK_RAW(sub_828941C8) {
 // Whether the screen shown is a race's (Ingame\...).
 bool Pgr4InGameScreen() { return g_in_game_screen; }
 bool Pgr4GtaoScreen() { return g_gtao_screen; }
+
+// ---------------------------------------------------------------------------------------------
+// Local change (20/12/2026, Tazz: « Modes de course cachés et Météos cachées »). The custom
+// race's lists of routes and weathers. Only in that game mode (0x82B5DD24 = 4,
+// SINGLE_PLAYER_PLAYTIME: solo and split screen), never online, in the career, the arcade or the
+// time attack.
+
+namespace {
+
+constexpr uint32_t kGameMode = 0x82B5DD24, kCustomRace = 4;
+constexpr uint32_t kLobbyMode = 0x82B5DD4C;  // the mode chosen (PlayTime.SetPlayTimeVars)
+
+// The modes added to the menu (HiddenModesLua).
+constexpr uint32_t kHotLap = 1008, kOneOnOne = 1009, kOvertake = 1010, kConeAttack = 1016;
+constexpr uint32_t kHiddenModes[] = {1000, 1001, 1003, kHotLap,     kOneOnOne, kOvertake,
+                                     1011, 1013, 1015, kConeAttack, 1018};
+bool IsHiddenMode(uint32_t mode) {
+  return std::find(std::begin(kHiddenModes), std::end(kHiddenModes), mode) !=
+         std::end(kHiddenModes);
+}
+
+// The game's own events give the objectives. PGR Arcade's (0x82B586C4, count +8; sub_825658C8
+// starts one) and the Medal Pursuit's (0x82B58D5C; sub_8257B758): +4 its id, +0x20 its route (a
+// reference: block, key, offset), +0x28 a byte, the way round (sub_82578400, sub_8257B9C8), and a
+// pointer to its settings for each of the five levels (STEEL the first). The settings: +0
+// RaceModeID, +4 laps, +8 the time in ms, +0x14 the targets, +0x18 how many, +0x1C the cars (0x1C
+// bytes: +4 the place on the grid), +0x20 how many, the player's one included.
+// The vehicles it is for, as its menus read them: in PGR Arcade, its chapter's (+0x10) class
+// (+0x34; EventClass, sub_825E6968) and type (+0x30: 0 cars, 1 bikes, 2 both; sub_825CF430); in
+// the Medal Pursuit, the class (+0x24) of its vehicle (+0x38; sub_825E77D8).
+// The career's (sub_82571FC8 starts one): its championships (0x82B5867C, count +8): +4 the id,
+// +0xC0 the kind (0 a championship, 1 to 3 the majors, 4 an invitational, 5 a major's qualifier),
+// +0xC4 the contestants, +0xC8 the class, and for each of the three difficulties the references of
+// its events and how many (+0x90, +0x98, +0xA0). An event: +4 the id, +0x48 the route, +0x50 the
+// way round, +0x54 its settings, and what the rivals do (CareerTarget). Left out: the majors, whose
+// rounds have their own rules, and the events of the Nurburgring in the snow (city 2004), which
+// the custom race has as weathers of the other one.
+constexpr uint32_t kLevels = 5, kDifficulties = 3, kCars = 0, kBikes = 1, kCarsAndBikes = 2;
+constexpr uint32_t kSnowCity = 2004;
+struct GameEvent {
+  bool career = false, reverse = false;
+  uint32_t vehicle_class = 0, vehicle_type = kCarsAndBikes, contestants = 0;
+  uint32_t levels = 0;  // kLevels, or the career's kDifficulties
+  uint32_t ids[kLevels] = {}, records[kLevels] = {}, settings[kLevels] = {};
+};
+uint32_t ReferencedRecord(const uint8_t* base, uint32_t at) {
+  const uint32_t block = LoadBe32(base, at), key = LoadBe32(base, at + 4);
+  if (!block || LoadBe32(base, block) >> 16 != key >> 16) return 0;
+  const uint32_t records = LoadBe32(base, block + 4);
+  return records ? records + (key & 0xFFFF) : 0;
+}
+bool EventSettings(const uint8_t* base, uint32_t settings, uint32_t mode) {
+  return settings && LoadBe32(base, settings) == mode;
+}
+bool HasTarget(const uint8_t* base, uint32_t settings) {
+  return int32_t(LoadBe32(base, settings + 0x18)) > 0 && LoadBe32(base, settings + 0x14);
+}
+// The rivals' results of a career event: by sector (+0x30, count +0x34) or whole (+0x28, +0x2C).
+bool HasRivals(const uint8_t* base, uint32_t event, uint32_t contestants) {
+  return contestants > 1 && (int32_t(LoadBe32(base, event + 0x34)) > 1 ||
+                             int32_t(LoadBe32(base, event + 0x2C)) > 1);
+}
+// Calls `found(route, event)` for the mode's events that have a target at each level, PGR Arcade's
+// first, the career's last, until it returns true.
+template <typename F>
+void ForEachEvent(const uint8_t* base, uint32_t mode, F&& found) {
+  constexpr struct {
+    uint32_t table, first_level;
+  } kTables[] = {{0x82B586C4, 0x44}, {0x82B58D5C, 0x50}};
+  for (const auto& t : kTables) {
+    const uint32_t events = LoadBe32(base, t.table), count = LoadBe32(base, t.table + 8);
+    for (uint32_t i = 0; events && i < count && i < 4096; ++i) {
+      const uint32_t event = LoadBe32(base, events + i * 4);
+      if (!event) continue;
+      GameEvent e;
+      e.levels = kLevels;
+      bool complete = true;
+      for (uint32_t l = 0; l < kLevels && complete; ++l) {
+        const uint32_t settings = LoadBe32(base, event + t.first_level - 4 * l);
+        e.ids[l] = LoadBe32(base, event + 4);
+        e.records[l] = event;
+        e.settings[l] = settings;
+        complete = EventSettings(base, settings, mode) && HasTarget(base, settings) &&
+                   int32_t(LoadBe32(base, settings + 0x20)) > 0;
+      }
+      if (!complete) continue;
+      const bool arcade = t.table == kTables[0].table;
+      const uint32_t owner = ReferencedRecord(base, event + (arcade ? 0x10 : 0x38));
+      if (const uint32_t vehicles =
+              owner ? ReferencedRecord(base, owner + (arcade ? 0x34 : 0x24)) : 0)
+        e.vehicle_class = LoadBe32(base, vehicles + 4);
+      if (arcade && owner) e.vehicle_type = LoadBe32(base, owner + 0x30);
+      e.reverse = base[event + 0x28] != 0;
+      const uint32_t route = ReferencedRecord(base, event + 0x20);
+      if (route && found(LoadBe32(base, route + 4), e)) return;
+    }
+  }
+  if (!REXCVAR_GET(pgr4_menu_career_events)) return;
+  const uint32_t championships = LoadBe32(base, 0x82B5867C), count = LoadBe32(base, 0x82B58684);
+  for (uint32_t i = 0; championships && i < count && i < 1024; ++i) {
+    const uint32_t championship = LoadBe32(base, championships + i * 4);
+    if (!championship) continue;
+    const uint32_t kind = LoadBe32(base, championship + 0xC0);
+    if (kind >= 1 && kind <= 3) continue;
+    const uint32_t vehicles = ReferencedRecord(base, championship + 0xC8);
+    uint32_t events = 32;
+    for (uint32_t d = 0; d < kDifficulties; ++d)
+      events = std::min(events, LoadBe32(base, championship + 0x94 + 8 * d));
+    for (uint32_t k = 0; k < events; ++k) {
+      GameEvent e;
+      e.career = true;
+      e.levels = kDifficulties;
+      e.contestants = LoadBe32(base, championship + 0xC4);
+      if (vehicles) e.vehicle_class = LoadBe32(base, vehicles + 4);
+      uint32_t route = 0;
+      bool complete = true;
+      for (uint32_t d = 0; d < kDifficulties && complete; ++d) {
+        const uint32_t list = LoadBe32(base, championship + 0x90 + 8 * d);
+        const uint32_t event = list ? ReferencedRecord(base, list + 8 * k) : 0;
+        const uint32_t settings = event ? LoadBe32(base, event + 0x54) : 0;
+        complete = EventSettings(base, settings, mode) &&
+                   (HasRivals(base, event, e.contestants) || HasTarget(base, settings));
+        if (!complete) break;
+        e.ids[d] = LoadBe32(base, event + 4);
+        e.records[d] = event;
+        e.settings[d] = settings;
+        const uint32_t r = ReferencedRecord(base, event + 0x48);
+        const bool reverse = base[event + 0x50] != 0;
+        complete = r && (!d || (r == route && reverse == e.reverse));
+        route = r;
+        e.reverse = reverse;
+      }
+      if (!complete) continue;
+      const uint32_t city = ReferencedRecord(base, route + 0x10);
+      if (city && LoadBe32(base, city + 4) == kSnowCity) continue;
+      if (found(LoadBe32(base, route + 4), e)) return;
+    }
+  }
+}
+// The routes a mode of ours is offered on: those of its events.
+std::vector<uint32_t> HiddenModeRoutes(const uint8_t* base, uint32_t mode) {
+  std::vector<uint32_t> routes;
+  if (!IsHiddenMode(mode)) return routes;
+  ForEachEvent(base, mode, [&](uint32_t route, const GameEvent&) {
+    if (std::find(routes.begin(), routes.end(), route) == routes.end()) routes.push_back(route);
+    return false;
+  });
+  return routes;
+}
+
+// What the DIFFICULTY row lists for a route, every event of the mode on it: a route may have one of
+// PGR Arcade or of the Medal Pursuit and one or two of the career, each with its own target,
+// vehicles and way round. None is left out: first the five medals, then the career's three
+// difficulties; a second event of either sort has the same names with the number 2.
+struct EventLevel {
+  uint32_t id = 0, record = 0, settings = 0, contestants = 0;
+  uint32_t vehicle_class = 0, vehicle_type = kCarsAndBikes;
+  bool career = false, reverse = false;
+  uint32_t name = 0, number = 1;  // the place in kIdsLevels; which event of that sort
+};
+std::vector<EventLevel> EventLevels(const uint8_t* base, uint32_t mode, uint32_t route) {
+  std::vector<EventLevel> levels;
+  if (!IsHiddenMode(mode)) return levels;
+  uint32_t medals = 0, career = 0;
+  ForEachEvent(base, mode, [&](uint32_t r, const GameEvent& e) {
+    if (r != route) return false;
+    const uint32_t number = e.career ? ++career : ++medals;
+    for (uint32_t l = 0; l < e.levels && number <= kLevelNumbers; ++l)
+      levels.push_back({e.ids[l], e.records[l], e.settings[l], e.contestants, e.vehicle_class,
+                        e.vehicle_type, e.career, e.reverse, (e.career ? kLevels : 0) + l,
+                        number});
+    return false;
+  });
+  return levels;
+}
+
+// The custom race's choices (PlayTime.SetPlayTimeVars) and the race's settings.
+constexpr uint32_t kLobbyRoute = 0x82B5DD54, kLobbyLaps = 0x82B5DD58, kLobbyReverse = 0x82B5DD5C,
+                   kLobbyStates = 0x82B5DD98, kLobbySlotSize = 0x48;  // 2 a player, 4 an AI
+constexpr uint32_t kRaceCars = 0x82B5E398, kRaceSlots = 0x82B5E3A0, kRaceSlotSize = 0x140,
+                   kRaceMode = 0x82B5EDC4, kRaceViews = 0x82B5EDD4, kRaceLaps = 0x82B5EE70;
+
+// The level chosen (its place in EventLevels), kept from one race to the next; while a mode of ours
+// is chosen, the lobby's laps hold it (from 1) and the player's own laps and way round wait here.
+// Local change (20/12/2026, Tazz: the AI chosen for his race turned up in the time trial and the
+// one on one): so does the number of AI of the player's own race. The game's events are for the
+// player alone or bring their opponents: a mode of ours starts with none of the lobby's, and has
+// its own number if the player adds some, until another of them is chosen.
+struct ObjectiveLevel {
+  bool active = false;
+  uint32_t level = 0, laps = 3, reverse = 0;
+  uint32_t opponents = 0;                  // of the player's own race
+  uint32_t mode = 0, event_opponents = 0;  // the last mode of ours, and the AI added to it
+} g_objective_level;
+uint32_t LobbyOpponents(const uint8_t* base) {
+  uint32_t count = 0;
+  for (uint32_t i = 0; i < 8; ++i)
+    if (LoadBe32(base, kLobbyStates + i * kLobbySlotSize) == 4) ++count;
+  return count;
+}
+// Of the mode and route chosen; one the route does not have is its first, as in the script.
+EventLevel ChosenLevel(const uint8_t* base) {
+  const std::vector<EventLevel> levels =
+      EventLevels(base, LoadBe32(base, kLobbyMode), LoadBe32(base, kLobbyRoute));
+  const uint32_t chosen = LoadBe32(base, kLobbyLaps) - 1;
+  return levels.empty() ? EventLevel{} : levels[chosen < levels.size() ? chosen : 0];
+}
+// The event the race was started with.
+struct ObjectiveRace {
+  uint32_t mode = 0, settings = 0, object = 0;
+} g_objective_race;
+
+}  // namespace
+
+// sub_825C2CF0(L): UIGameData.GetRoutes(city), {name, id, route_number, unlocked} for each route
+// of the city (0x82B585E0: the order, 0x82B585EC: the records; record +4 id, +0x18 number, +0x20
+// type). It leaves out type 3 (the autocross's routes and the test track's special one). For a
+// mode with routes of its own, the numbered routes it cannot use take type 3 during the call and
+// the autocross's two type 1, put back after; route 0 stays (the screen takes entry 2).
+REX_EXTERN(__imp__sub_825C2CF0);
+REX_HOOK_RAW(sub_825C2CF0) {
+  std::vector<uint32_t> allowed;
+  if (REXCVAR_GET(pgr4_menu_hidden_modes) && LoadBe32(base, kGameMode) == kCustomRace)
+    allowed = HiddenModeRoutes(base, LoadBe32(base, kLobbyMode));
+  if (allowed.empty()) {
+    __imp__sub_825C2CF0(ctx, base);
+    return;
+  }
+  std::vector<std::pair<uint32_t, uint32_t>> changed;  // record's +0x20, what it had
+  const uint32_t order = LoadBe32(base, 0x82B585E0), records = LoadBe32(base, 0x82B585EC),
+                 count = LoadBe32(base, 0x82B585F4);
+  uint32_t kept = 0;
+  for (uint32_t i = 0; order && records && i < count && i < 1024; ++i) {
+    const uint32_t record = LoadBe32(base, records + LoadBe32(base, order + i * 4) * 4);
+    if (!record || int32_t(LoadBe32(base, record + 0x18)) <= 0) continue;
+    const uint32_t type = LoadBe32(base, record + 0x20);
+    const bool ok =
+        std::find(allowed.begin(), allowed.end(), LoadBe32(base, record + 4)) != allowed.end();
+    kept += ok;
+    const uint32_t want = !ok ? 3 : type == 3 ? 1 : type;
+    if (want == type) continue;
+    changed.emplace_back(record + 0x20, type);
+    StoreBe32(base, record + 0x20, want);
+  }
+  __imp__sub_825C2CF0(ctx, base);
+  for (const auto& [at, type] : changed) StoreBe32(base, at, type);
+  static uint32_t logged = 0;
+  if (const uint32_t mode = LoadBe32(base, kLobbyMode); std::exchange(logged, mode) != mode)
+    REXLOG_INFO("PGR4 menu: custom race mode {}: {} of its {} routes found, {} records changed "
+                "during the list",
+                mode, kept, allowed.size(), changed.size());
+}
+
+// sub_825C4B00(L): UIGameData.GetWeather(city, route), {name, id, weather_icon} for each weather
+// of the city (0x82B585D4; city +4 id, +0x14 weathers, +0x18 count; weather, 0x7C bytes: +0
+// internal name, +4 text id, +8 icon, +0x78 listed), then Nurburgring in the snow's (id 100 +). Our
+// weathers listed during the call, under their names above. Tazz (20/12/2026): « pluie forte 2 de
+// Macau a pas l'icône de pluie forte mais un autre »: the cards the game never lists do not all
+// have the icon of their name (Macau's Overcast Downpour is HEAVY RAIN with the clouds, Light Rain
+// Dry Bright OVERCAST with the rain, the Nurburgring's Sunset Snowing SUNSET with the fog). Theirs
+// is the one of the city's own listed weather of that name, when there is one.
+REX_EXTERN(__imp__sub_825C4B00);
+REX_HOOK_RAW(sub_825C4B00) {
+  if (!REXCVAR_GET(pgr4_menu_hidden_weathers) || LoadBe32(base, kGameMode) != kCustomRace) {
+    __imp__sub_825C4B00(ctx, base);
+    return;
+  }
+  struct Saved {
+    uint32_t card, text, icon;
+  };
+  std::vector<Saved> changed;
+  std::string icons;
+  const uint32_t cities = LoadBe32(base, 0x82B585D4), count = LoadBe32(base, 0x82B585DC);
+  for (uint32_t c = 0; cities && c < count && c < 64; ++c) {
+    const uint32_t city = LoadBe32(base, cities + c * 4);
+    if (!city) continue;
+    const uint32_t id = LoadBe32(base, city + 4), cards = LoadBe32(base, city + 0x14),
+                   card_count = LoadBe32(base, city + 0x18);
+    for (uint32_t i = 0; i < std::size(kHiddenWeathers); ++i) {
+      const HiddenWeather& h = kHiddenWeathers[i];
+      if (h.city != id || h.index >= card_count || !cards) continue;
+      const uint32_t card = cards + h.index * 0x7C, name = LoadBe32(base, card);
+      if (base[card + 0x78] || !name ||
+          std::strcmp(reinterpret_cast<const char*>(base + name), h.name) != 0)
+        continue;
+      const uint32_t text = LoadBe32(base, card + 4);
+      uint32_t number = 1, icon = LoadBe32(base, card + 8);
+      for (uint32_t k = 0; k < card_count; ++k) {
+        const uint32_t other = cards + k * 0x7C;
+        if (!base[other + 0x78]) continue;
+        if (number == 1 && LoadBe32(base, other + 4) == text &&
+            REXCVAR_GET(pgr4_menu_weather_icons))
+          icon = LoadBe32(base, other + 8);
+        // Ours listed before this one have their own ids: the game's text behind them counts.
+        uint32_t other_text = LoadBe32(base, other + 4);
+        if (other_text >= kWeatherBase && other_text < kWeatherBase + std::size(kHiddenWeathers))
+          other_text = g_hidden_weather_text[other_text - kWeatherBase].game;
+        number += other_text == text;
+      }
+      g_hidden_weather_text[i].game = text;
+      g_hidden_weather_text[i].number = number;
+      changed.push_back({card, text, LoadBe32(base, card + 8)});
+      icons += fmt::format(" [{} {}: {}{}]", id, h.name, changed.back().icon,
+                           icon != changed.back().icon ? fmt::format(" -> {}", icon) : "");
+      StoreBe32(base, card + 8, icon);
+      base[card + 0x78] = 1;
+      if (number > 1) StoreBe32(base, card + 4, kWeatherBase + i);
+    }
+  }
+  __imp__sub_825C4B00(ctx, base);
+  for (const Saved& c : changed) {
+    StoreBe32(base, c.card + 4, c.text);
+    StoreBe32(base, c.card + 8, c.icon);
+    base[c.card + 0x78] = 0;
+  }
+  static bool logged = false;
+  if (!std::exchange(logged, true))
+    REXLOG_INFO("PGR4 menu: custom race: {} of {} hidden weathers listed, icons{}", changed.size(),
+                std::size(kHiddenWeathers), icons);
+}
+
+REX_EXTERN(__imp__sub_82579B20);
+REX_EXTERN(sub_82526018);  // the mode's object: (0x82B5DC18, RaceModeID)
+
+namespace {
+
+uint32_t ModeObject(PPCContext& ctx, uint8_t* base, uint32_t mode) {
+  const PPCContext saved = ctx;
+  ctx.r3.u64 = 0x82B5DC18;
+  ctx.r4.u64 = mode;
+  sub_82526018(ctx, base);
+  const uint32_t object = ctx.r3.u32;
+  ctx = saved;
+  return object;
+}
+// A mode's own function: its table's entry, (object, a, b).
+void CallMode(PPCContext& ctx, uint8_t* base, uint32_t object, uint32_t entry, uint32_t a,
+              uint32_t b) {
+  const PPCContext saved = ctx;
+  if (PPCFunc* f =
+          rex::runtime::ResolveIndirectFunction(LoadBe32(base, LoadBe32(base, object) + entry))) {
+    ctx.r3.u64 = object;
+    ctx.r4.s64 = int32_t(a);
+    ctx.r5.u64 = b;
+    f(ctx, base);
+  }
+  ctx = saved;
+}
+std::string Ascii(const std::u16string& text) {
+  std::string s;
+  for (const char16_t c : text) s += c < 128 ? char(c) : '?';
+  return s;
+}
+
+// The game's texts, in its files in every language.
+// IDS_STEEL to IDS_PLATINUM, then IDS_CAREER_DIFFICULTY_EASY, _MEDIUM and _HARD.
+constexpr uint32_t kIdsLevels[kLevelNames] = {0x867CAC0B, 0xC35FF5A6, 0x462DBEBD, 0xB98C94CF,
+                                              0xE83668E3, 0x1FC7E7BA, 0x25A332A7, 0xA89BCB44};
+constexpr uint32_t kIdsNoText = 0x49165562;                         // IDS_NOWT
+constexpr uint32_t kIdsFinished = 0xE9A2DF5A, kIdsTimeout = 0x4997E592,
+                   kIdsTargetCompleted = 0xD49427E8,
+                   kIdsFailed = 0x027EF916;  // IDS_PGR_ARCADE_FAILED, loaded in a race
+
+REX_EXTERN(sub_828D9A38);  // rand
+
+// The result to reach in a career event: what each mode's own setup takes as its target in the
+// career, the best of the rivals' results (sub_8252DC78, sub_8252F7A8, sub_82532978, sub_8253BA20,
+// sub_8253EF98, sub_82540DA8, sub_82543AE0, sub_82548788, sub_82549660: the highest in the modes
+// below, else the lowest). The results are drawn as sub_82571FC8 draws them: contestant 0 is the
+// player; each result is the sum of its sectors, or whole; of a pair of floats, the first when
+// they are equal as integers, 0 when one is 0, else the first plus rand modulo (signed) their
+// difference. Without rivals (an invitational, a qualifier), the event's own target.
+int32_t DrawCareerTarget(PPCContext& ctx, uint8_t* base, const EventLevel& level) {
+  if (!HasRivals(base, level.record, level.contestants)) return 0;
+  const PPCContext saved = ctx;
+  const uint32_t mode = LoadBe32(base, level.settings);
+  const bool highest = mode == 1001 || mode == kOvertake || mode == 1011 || mode == 1013;
+  const auto draw = [&](uint32_t pair) -> int32_t {
+    const float first = std::bit_cast<float>(LoadBe32(base, pair)),
+                last = std::bit_cast<float>(LoadBe32(base, pair + 4));
+    if (int32_t(first) == int32_t(last)) return int32_t(first);
+    const int32_t span = int32_t(last - first);
+    if (first == 0.0f || last == 0.0f || !span) return 0;
+    sub_828D9A38(ctx, base);
+    const int32_t random = int32_t(ctx.r3.u32);
+    ctx = saved;
+    return random % span + int32_t(first);
+  };
+  const bool sectors = int32_t(LoadBe32(base, level.record + 0x34)) > 0;
+  const uint32_t list = LoadBe32(base, level.record + (sectors ? 0x30 : 0x28));
+  const uint32_t count = std::min(LoadBe32(base, level.record + (sectors ? 0x34 : 0x2C)),
+                                  level.contestants);
+  int32_t best = 0;
+  std::string results;
+  for (uint32_t c = 1; list && c < count; ++c) {
+    int32_t result = 0;
+    if (sectors) {
+      const uint32_t pairs = LoadBe32(base, list + 8 * c), n = LoadBe32(base, list + 8 * c + 4);
+      for (uint32_t k = 0; pairs && k < n && k < 64; ++k) result += draw(pairs + 8 * k);
+    } else {
+      result = draw(list + 8 * c);
+    }
+    results += fmt::format(" {}", result);
+    if (!best || (highest ? result > best : result < best)) best = result;
+  }
+  if (!REXCVAR_GET(pgr4_native_capture_dir).empty())
+    REXLOG_INFO("PGR4 career event {} mode {}: rivals' results{}, the best {}{}", level.id, mode,
+                results, best, best > 0 ? "" : ", FAULT: no result");
+  return best;
+}
+
+// The settings to race a level with: PGR Arcade's and the Medal Pursuit's as they are; a career
+// event's, copied with the drawn target as the only one, kept for the session. A career event for
+// the player alone lists no car where the others list one, the player's, replaced by the car
+// chosen (sub_82579B20 below): that of the mode's first other event.
+uint32_t LevelSettings(PPCContext& ctx, uint8_t* base, const EventLevel& level) {
+  if (!level.career || !level.settings) return level.settings;
+  constexpr uint32_t kSize = 0x40;
+  struct Copy {
+    uint32_t guest = 0, id = 0;
+    int32_t target = 0;
+  };
+  static std::mutex mutex;
+  static std::map<uint32_t, Copy> copies;  // by the event's settings
+  std::lock_guard<std::mutex> lock(mutex);
+  Copy& copy = copies[level.settings];
+  if (!copy.guest) copy.guest = rex::system::kernel_memory()->SystemHeapAlloc(kSize + 4);
+  if (!copy.guest) return 0;
+  if (copy.id != level.id) {
+    copy.id = level.id;
+    copy.target = DrawCareerTarget(ctx, base, level);
+  }
+  std::memcpy(base + copy.guest, base + level.settings, kSize);
+  if (copy.target > 0) {
+    StoreBe32(base, copy.guest + kSize, uint32_t(copy.target));
+    StoreBe32(base, copy.guest + 0x14, copy.guest + kSize);
+    StoreBe32(base, copy.guest + 0x18, 1);
+  }
+  if (!LoadBe32(base, copy.guest + 0x20)) {
+    ForEachEvent(base, LoadBe32(base, level.settings), [&](uint32_t, const GameEvent& e) {
+      if (e.career) return true;
+      StoreBe32(base, copy.guest + 0x1C, LoadBe32(base, e.settings[0] + 0x1C));
+      StoreBe32(base, copy.guest + 0x20, 1);
+      return true;
+    });
+  }
+  return copy.guest;
+}
+
+}  // namespace
+
+// "NORMAL", or "NORMAL 2" for the second event of that sort on the route.
+uint32_t LevelNameText(PPCContext& ctx, uint8_t* base, uint32_t which) {
+  ctx.r4.u64 = kIdsLevels[which % kLevelNames];
+  __imp__sub_8289B1D0(ctx, base);
+  const uint32_t game = ctx.r3.u32, number = which / kLevelNames + 1;
+  std::u16string text = ReadGuestText(base, game);
+  if (text.empty() || number < 2) return game;
+  std::lock_guard<std::mutex> lock(g_text_mutex);
+  static uint32_t guest[kLevelNames * kLevelNumbers] = {};
+  if (!guest[which])
+    guest[which] = rex::system::kernel_memory()->SystemHeapAlloc(kHiddenWeatherChars * 2);
+  if (!guest[which]) return game;
+  text += u' ';
+  text += char16_t(u'0' + number);
+  for (size_t i = 0; i <= text.size(); ++i) {
+    const char16_t c = i < text.size() ? text[i] : u'\0';
+    base[guest[which] + 2 * i] = uint8_t(c >> 8);
+    base[guest[which] + 2 * i + 1] = uint8_t(c & 0xFF);
+  }
+  return guest[which];
+}
+std::string ObjectiveLevelsLua(const uint8_t* base) {
+  const uint32_t mode = LoadBe32(base, kLobbyMode);
+  std::string lua = "{", log;
+  for (const uint32_t route : HiddenModeRoutes(base, mode)) {
+    const std::vector<EventLevel> levels = EventLevels(base, mode, route);
+    lua += fmt::format("[{}]={{", route);
+    for (const EventLevel& l : levels)
+      lua += fmt::format("{},", kLevelNameBase + (l.number - 1) * kLevelNames + l.name);
+    lua += "},";
+    log += fmt::format(" {}:{}", route, levels.size());
+  }
+  REXLOG_INFO("PGR4 menu: custom race mode {}: levels by route{}", mode, log);
+  return lua + "}";
+}
+
+bool ObjectiveModeChosen(const uint8_t* base) {
+  return REXCVAR_GET(pgr4_menu_hidden_modes) && REXCVAR_GET(pgr4_menu_mode_objectives) &&
+         LoadBe32(base, kGameMode) == kCustomRace && IsHiddenMode(LoadBe32(base, kLobbyMode));
+}
+// ONE ON ONE's opponent and OVERTAKE's cars; the other modes' events are for the player alone.
+bool ObjectiveOwnCars(const uint8_t* base) {
+  const uint32_t mode = LoadBe32(base, kLobbyMode);
+  return mode == kOneOnOne || mode == kOvertake;
+}
+std::pair<uint32_t, uint32_t> ObjectiveVehicles(const uint8_t* base) {
+  if (!REXCVAR_GET(pgr4_menu_mode_class) || !ObjectiveModeChosen(base)) return {0, kCarsAndBikes};
+  const EventLevel level = ChosenLevel(base);
+  return {level.vehicle_class, level.vehicle_type};
+}
+bool ObjectiveRaceRunning(const uint8_t* base) {
+  return g_objective_race.settings && LoadBe32(base, kGameMode) == kCustomRace &&
+         LoadBe32(base, kRaceMode) == g_objective_race.mode;
+}
+// A player's race state, 100 bytes at 0x82B5E0AC: bit 0x80 set by the mode when its target is
+// reached, +4 the position (0 the first).
+bool ObjectiveReached(const uint8_t* base) {
+  const uint32_t players = std::clamp(LoadBe32(base, kRaceViews), 1u, 4u);
+  for (uint32_t p = 0; p < players; ++p) {
+    const uint32_t state = 0x82B5E0AC + p * 100;
+    if (g_objective_race.mode == kOneOnOne ? LoadBe32(base, state + 4) == 0
+                                           : (base[state] & 0x80) != 0)
+      return true;
+  }
+  return false;
+}
+REX_EXTERN(sub_8252B308);  // (lobby, count): AI added or taken out to have that many
+void SetLobbyOpponents(PPCContext& ctx, uint8_t* base, uint32_t count) {
+  const PPCContext saved = ctx;
+  ctx.r3.u64 = 0x82B5DD40;  // the lobby
+  ctx.r4.u64 = std::min(count, 7u);
+  sub_8252B308(ctx, base);
+  ctx = saved;
+}
+// The number of AI, the lobby's being of the mode that was chosen before.
+void SyncObjectiveOpponents(PPCContext& ctx, uint8_t* base, bool chosen) {
+  ObjectiveLevel& o = g_objective_level;
+  const uint32_t mode = LoadBe32(base, kLobbyMode);
+  if (!REXCVAR_GET(pgr4_menu_mode_opponents) ||
+      (chosen == o.active && (!chosen || mode == o.mode)))
+    return;
+  const uint32_t before = LobbyOpponents(base);
+  (o.active ? o.event_opponents : o.opponents) = before;
+  if (chosen && mode != o.mode) {
+    o.mode = mode;
+    o.event_opponents = 0;
+  }
+  const uint32_t wanted = chosen ? o.event_opponents : o.opponents;
+  if (wanted != before) SetLobbyOpponents(ctx, base, wanted);
+  const uint32_t after = LobbyOpponents(base);
+  REXLOG_INFO("PGR4 menu: custom race mode {}: AI {} -> {} ({}; {} in the player's own race){}", mode,
+              before, after, chosen ? "a game's event" : "the player's own", o.opponents,
+              after == wanted ? "" : fmt::format(", FAULT: {} wanted", wanted));
+}
+void SyncObjectiveLevel(PPCContext& ctx, uint8_t* base) {
+  ObjectiveLevel& o = g_objective_level;
+  if (LoadBe32(base, kGameMode) != kCustomRace) return;
+  const bool chosen = ObjectiveModeChosen(base);
+  SyncObjectiveOpponents(ctx, base, chosen);
+  if (chosen == o.active) return;
+  o.active = chosen;
+  if (chosen) {
+    o.laps = LoadBe32(base, kLobbyLaps);
+    o.reverse = LoadBe32(base, kLobbyReverse);
+    StoreBe32(base, kLobbyLaps, o.level + 1);
+    StoreBe32(base, kLobbyReverse, 0);
+  } else {
+    o.level = LoadBe32(base, kLobbyLaps) - 1;
+    StoreBe32(base, kLobbyLaps, o.laps);
+    StoreBe32(base, kLobbyReverse, o.reverse);
+  }
+}
+
+// The vehicles (0x82B584B4, count 0x82B584BC): +4 the id, +0xC cat and mouse's only, +0x1C the type
+// (0 car, 1 bike), +0x24 the class, +0x70 the pack that has it (0: the game's disc).
+namespace {
+uint32_t VehicleRecord(const uint8_t* base, uint32_t id) {
+  const uint32_t records = LoadBe32(base, 0x82B584B4), count = LoadBe32(base, 0x82B584BC);
+  for (uint32_t i = 0; records && i < count && i < 4096; ++i) {
+    const uint32_t v = LoadBe32(base, records + i * 4);
+    if (v && LoadBe32(base, v + 4) == id) return v;
+  }
+  return 0;
+}
+uint32_t VehicleClass(const uint8_t* base, uint32_t vehicle) {
+  const uint32_t c = vehicle ? ReferencedRecord(base, vehicle + 0x24) : 0;
+  return c ? LoadBe32(base, c + 4) : 0;
+}
+bool VehicleAllowed(const uint8_t* base, uint32_t vehicle, uint32_t wanted_class, uint32_t type) {
+  return vehicle && VehicleClass(base, vehicle) == wanted_class &&
+         (type == kCarsAndBikes || LoadBe32(base, vehicle + 0x1C) == type);
+}
+// The class's vehicles of the game's disc, in the order of the game's list by performance
+// (0x82B58938; sub_825C40E0).
+std::vector<uint32_t> ClassVehicles(const uint8_t* base, uint32_t wanted_class, uint32_t type) {
+  std::vector<uint32_t> list;
+  const uint32_t records = LoadBe32(base, 0x82B584B4), count = LoadBe32(base, 0x82B584BC),
+                 order = LoadBe32(base, 0x82B58938);
+  for (uint32_t i = 0; records && order && i < count && i < 4096; ++i) {
+    const uint32_t index = LoadBe32(base, order + i * 4);
+    const uint32_t v = index < count ? LoadBe32(base, records + index * 4) : 0;
+    if (!VehicleAllowed(base, v, wanted_class, type) || base[v + 0xC] || LoadBe32(base, v + 0x70) ||
+        LoadBe32(base, v + 4) == 7004)  // sub_825C40E0 asks for its own unlock
+      continue;
+    list.push_back(v);
+  }
+  return list;
+}
+}  // namespace
+
+// sub_8252B630(lobby): when the lobby opens, the cars (or the bikes) that LockToVehicleType leaves
+// out are changed, players' and AI's alike, for one car (or one bike) of the game's in its first
+// colour. The same here for the class of the event: a player has the first of the class's list, a
+// car for a car and a bike for a bike when there is one; an AI one of them at random, as the game
+// draws the AI's cars in the player's class (sub_8252B308).
+REX_EXTERN(__imp__sub_8252B630);
+REX_HOOK_RAW(sub_8252B630) {
+  __imp__sub_8252B630(ctx, base);
+  const auto [wanted, type] = ObjectiveVehicles(base);
+  if (!wanted) return;
+  const PPCContext saved = ctx;
+  const std::vector<uint32_t> list = ClassVehicles(base, wanted, type);
+  std::string changes;
+  for (uint32_t i = 0; i < 8 && !list.empty(); ++i) {
+    const uint32_t state = LoadBe32(base, kLobbyStates + i * kLobbySlotSize);
+    if (state != 2 && state != 4) continue;
+    uint8_t* car = base + kLobbyStates + i * kLobbySlotSize + 0x30;  // a half word, then the colour
+    const uint32_t id = uint32_t(car[0]) << 8 | car[1], vehicle = VehicleRecord(base, id);
+    if (VehicleAllowed(base, vehicle, wanted, type)) continue;
+    uint32_t chosen = list[0];
+    if (state == 4) {
+      sub_828D9A38(ctx, base);
+      chosen = list[ctx.r3.u32 % list.size()];
+      ctx = saved;
+    } else if (vehicle) {
+      for (const uint32_t v : list) {
+        if (LoadBe32(base, v + 0x1C) != LoadBe32(base, vehicle + 0x1C)) continue;
+        chosen = v;
+        break;
+      }
+    }
+    const uint32_t chosen_id = LoadBe32(base, chosen + 4);
+    car[0] = uint8_t(chosen_id >> 8);
+    car[1] = uint8_t(chosen_id);
+    car[2] = 0;
+    changes += fmt::format(" [{}: {} {} class {} -> {}]", i, state == 4 ? "AI" : "player", id,
+                           VehicleClass(base, vehicle), chosen_id);
+  }
+  REXLOG_INFO("PGR4 menu: the lobby's vehicles for class {} type {} ({} in its list):{}", wanted,
+              type, list.size(), changes.empty() ? " unchanged" : changes);
+}
+
+// The guest text of one of our objective ids. The targets are worded by the modes themselves:
+// +0x4C (object, target, 1) the short text, at object + 0x4E ("12 Kudos Stars", a time, a speed),
+// +0x58 (object, settings) the sentence, at object + 0x1DE.
+uint32_t ObjectiveText(PPCContext& ctx, uint8_t* base, uint32_t which) {
+  const PPCContext saved = ctx;
+  const auto game_text = [&](uint32_t id) {
+    ctx = saved;
+    ctx.r4.u64 = id;
+    __imp__sub_8289B1D0(ctx, base);
+    const uint32_t addr = ctx.r3.u32;
+    ctx = saved;
+    return addr;
+  };
+  if (which == kObjectiveFinished || which == kObjectiveTimedOut) {
+    const uint32_t plain = which == kObjectiveFinished ? kIdsFinished : kIdsTimeout;
+    // ONE ON ONE against the other player: one of the two has won.
+    const bool both = g_objective_race.mode == kOneOnOne && LoadBe32(base, kRaceViews) > 1;
+    return game_text(!ObjectiveRaceRunning(base) || both ? plain
+                     : ObjectiveReached(base)            ? kIdsTargetCompleted
+                     : which == kObjectiveTimedOut       ? kIdsTimeout
+                                                         : kIdsFailed);
+  }
+  std::u16string text;
+  if (which == kObjectiveMenu && ObjectiveModeChosen(base)) {
+    const uint32_t mode = LoadBe32(base, kLobbyMode);
+    const EventLevel level = ChosenLevel(base);
+    const uint32_t settings = LevelSettings(ctx, base, level);
+    ctx = saved;
+    text = ReadGuestText(
+        base, LevelNameText(ctx, base, (level.number - 1) * kLevelNames + level.name));
+    ctx = saved;
+    const uint32_t object = settings ? ModeObject(ctx, base, mode) : 0;
+    if (object && mode != kOneOnOne) {
+      const uint32_t target = LoadBe32(base, LoadBe32(base, settings + 0x14));
+      // CONE ATTACK words its own count (+0x898), not the target given.
+      const uint32_t count = LoadBe32(base, object + 0x898);
+      if (mode == kConeAttack) StoreBe32(base, object + 0x898, target);
+      // BREAKTHROUGH words its checkpoints in its own race only (sub_8252E068), else the number.
+      const uint32_t race_mode = LoadBe32(base, kRaceMode);
+      StoreBe32(base, kRaceMode, mode);
+      CallMode(ctx, base, object, 0x4C, target, 1);
+      StoreBe32(base, kRaceMode, race_mode);
+      if (mode == kConeAttack) StoreBe32(base, object + 0x898, count);
+      text += u" - " + ReadGuestText(base, object + 0x4E, 199);
+    }
+  } else if (which == kObjectivePreRace && ObjectiveRaceRunning(base)) {
+    CallMode(ctx, base, g_objective_race.object, 0x58, g_objective_race.settings, 0);
+    text = ReadGuestText(base, g_objective_race.object + 0x1DE, 199);
+  }
+  if (text.empty()) return game_text(kIdsNoText);
+  constexpr uint32_t kChars = 256;
+  static uint32_t guest[kObjectiveTexts] = {};
+  static std::u16string shown[kObjectiveTexts];
+  if (!guest[which])
+    guest[which] = rex::system::kernel_memory()->SystemHeapAlloc(kChars * 2);
+  if (!guest[which]) return game_text(kIdsNoText);
+  if (text.size() >= kChars) text.resize(kChars - 1);
+  if (shown[which] != text) {
+    shown[which] = text;
+    for (size_t i = 0; i <= text.size(); ++i) {
+      const char16_t c = i < text.size() ? text[i] : u'\0';
+      base[guest[which] + 2 * i] = uint8_t(c >> 8);
+      base[guest[which] + 2 * i + 1] = uint8_t(c & 0xFF);
+    }
+    if (!REXCVAR_GET(pgr4_native_capture_dir).empty())
+      REXLOG_INFO("PGR4 objective text {}: \"{}\"", which, Ascii(text));
+  }
+  ctx = saved;
+  return guest[which];
+}
+
+// Local change (20/12/2026, Tazz: the vehicle and the choices forgotten in the menus). The custom
+// race on one's own. CUSTOM RACE in SinglePlayerMenu.lua reads the options back from the profile
+// (sub_825E02B8 -> sub_82529880: 0x48 bytes copied to the lobby's +8, the mode in them always
+// STREET RACE), empties the lobby and adds the player (Lobby.AddPrimaryPlayer, sub_825E7F90) with
+// the vehicle written in its constructor, 1039, a Ferrari Enzo (sub_82529380). Neither the vehicle,
+// the mode nor the number of AI is kept anywhere, and the options reach the disk only with the
+// game's next save. Ours are read from the lobby at each of its screens and at the race's start,
+// and written in the profile's folder; they are put back once the player is added, when the modes'
+// screen loads: the mode, the options (sub_82529210's fourteen, lobby +0x10 to +0x44), the
+// player's vehicle and paint (slot +0x30 and +0x32, as sub_8260F688 writes the vehicle chosen) and
+// the AI (sub_8252B308, as PlayTime.SetPlayTimeVars adds them). Only from SinglePlayerMenu.lua and
+// with one player in the lobby: split screen, system link and LIVE keep the game's.
+namespace {
+constexpr uint32_t kLobby = 0x82B5DD40, kLobbyOptions = kLobby + 0x10, kLobbyOptionCount = 14;
+constexpr uint32_t kOptionLaps = 2, kOptionReverse = 3;  // kLobbyLaps, kLobbyReverse
+struct CustomRaceMemory {
+  uint32_t mode = 0, level = 0, vehicle = 0, paint = 0;
+  uint32_t opponents = 0, event_opponents = 0;  // the player's own race's, a mode of ours's
+  std::array<uint32_t, kLobbyOptionCount> options{};
+  bool operator==(const CustomRaceMemory&) const = default;
+} g_custom_race;
+// Read from the disk; the player alone's menu was the last of the two; the player just added.
+bool g_custom_race_read = false, g_custom_race_solo = false, g_custom_race_entered = false;
+
+std::filesystem::path CustomRacePath() {
+  auto* kernel = rex::system::kernel_state();
+  auto* runtime = rex::Runtime::instance();
+  if (!kernel || !kernel->user_profile() || !runtime || runtime->user_data_root().empty())
+    return {};
+  return runtime->user_data_root() /
+         fmt::format("{:016X}", uint64_t(kernel->user_profile()->xuid())) / "pgr4_custom_race.txt";
+}
+// One line: the format's number, mode, level, vehicle, paint, the opponents (1: one number, always
+// taken as the player's own race's; 2: the mode of ours's after it), then the options.
+void ReadCustomRace() {
+  if (std::exchange(g_custom_race_read, true)) return;
+  std::ifstream file(CustomRacePath());
+  uint32_t version = 0;
+  CustomRaceMemory m;
+  if (!(file >> version) || (version != 1 && version != 2)) return;
+  file >> m.mode >> m.level >> m.vehicle >> m.paint >> m.opponents;
+  if (version == 2) file >> m.event_opponents;
+  for (uint32_t& o : m.options) file >> o;
+  if (file) g_custom_race = m;
+}
+std::string CustomRaceText(const CustomRaceMemory& m) {
+  std::string options;
+  for (const uint32_t o : m.options) options += fmt::format(" {}", o);
+  return fmt::format("mode {} level {} vehicle {} paint {} opponents {} event's {} options{}",
+                     m.mode, m.level, m.vehicle, m.paint, m.opponents, m.event_opponents, options);
+}
+// The lobby as it is, when it is one player's custom race.
+bool LobbyCustomRace(const uint8_t* base, CustomRaceMemory& m) {
+  if (!g_custom_race_solo || LoadBe32(base, kGameMode) != kCustomRace) return false;
+  uint32_t players = 0;
+  m = {};
+  for (uint32_t i = 0; i < 8; ++i) {
+    const uint32_t slot = kLobbyStates + i * kLobbySlotSize, state = LoadBe32(base, slot);
+    if (state != 0 && state != 4) ++players;
+    if (state != 2) continue;
+    m.vehicle = uint32_t(base[slot + 0x30]) << 8 | base[slot + 0x31];
+    m.paint = base[slot + 0x32];
+  }
+  if (players != 1 || !m.vehicle) return false;
+  m.mode = LoadBe32(base, kLobbyMode);
+  for (uint32_t i = 0; i < kLobbyOptionCount; ++i)
+    m.options[i] = LoadBe32(base, kLobbyOptions + 4 * i);
+  // While a mode of ours is chosen, the lobby's laps are its level: the player's own are kept.
+  const ObjectiveLevel& o = g_objective_level;
+  m.opponents = LobbyOpponents(base);
+  if (REXCVAR_GET(pgr4_menu_mode_opponents)) {
+    if (o.mode == m.mode) m.event_opponents = o.active ? m.opponents : o.event_opponents;
+    if (o.active) m.opponents = o.opponents;
+  }
+  m.level = o.active ? m.options[kOptionLaps] - 1 : o.level;
+  if (o.active) {
+    m.options[kOptionLaps] = o.laps;
+    m.options[kOptionReverse] = o.reverse;
+  }
+  return true;
+}
+
+void StoreCustomRace(const uint8_t* base, const std::string& when) {
+  CustomRaceMemory m;
+  // Not between the player added with the game's vehicle and ours put back.
+  if (!REXCVAR_GET(pgr4_menu_custom_race_memory) || g_custom_race_entered ||
+      !LobbyCustomRace(base, m))
+    return;
+  ReadCustomRace();
+  if (m == g_custom_race) return;
+  g_custom_race = m;
+  const std::filesystem::path path = CustomRacePath();
+  if (path.empty()) return;
+  std::error_code error;
+  std::filesystem::create_directories(path.parent_path(), error);
+  std::ofstream file(path, std::ios::trunc);
+  file << "2 " << m.mode << ' ' << m.level << ' ' << m.vehicle << ' ' << m.paint << ' '
+       << m.opponents << ' ' << m.event_opponents;
+  for (const uint32_t o : m.options) file << ' ' << o;
+  file << '\n';
+  file.close();
+  REXLOG_INFO("PGR4 menu: custom race kept at {}: {}{}", when, CustomRaceText(m),
+              file ? "" : ", FAULT: not written");
+}
+}  // namespace
+
+REX_EXTERN(__imp__sub_825E7F90);  // Lobby.AddPrimaryPlayer()
+REX_HOOK_RAW(sub_825E7F90) {
+  __imp__sub_825E7F90(ctx, base);
+  g_custom_race_entered = g_custom_race_solo && LoadBe32(base, kGameMode) == kCustomRace;
+  // The menus empty the lobby just before: none of an earlier custom race's AI comes back.
+  g_objective_level.opponents = g_objective_level.event_opponents = 0;
+}
+
+namespace {
+void RestoreCustomRace(PPCContext& ctx, uint8_t* base) {
+  if (!std::exchange(g_custom_race_entered, false) || !REXCVAR_GET(pgr4_menu_custom_race_memory))
+    return;
+  ReadCustomRace();
+  CustomRaceMemory now;
+  const CustomRaceMemory& m = g_custom_race;
+  if (!m.vehicle || !LobbyCustomRace(base, now)) return;
+  const std::string before = CustomRaceText(now);
+  // A mode of ours only while the CHEATS menu's line has them listed.
+  const bool listed = m.mode == 1012 || m.mode == 1006 ||  // STREET RACE, ELIMINATION
+                      (IsHiddenMode(m.mode) && REXCVAR_GET(pgr4_menu_hidden_modes));
+  if (listed) StoreBe32(base, kLobbyMode, m.mode);
+  for (uint32_t i = 0; i < kLobbyOptionCount; ++i)
+    StoreBe32(base, kLobbyOptions + 4 * i, m.options[i]);
+  g_objective_level.active = false;  // the laps just put back are the player's
+  g_objective_level.level = m.level;
+  g_objective_level.mode = m.mode;
+  g_objective_level.event_opponents = m.event_opponents;
+  const bool vehicle = VehicleRecord(base, m.vehicle) != 0;  // no more with a pack taken out
+  for (uint32_t i = 0; vehicle && i < 8; ++i) {
+    const uint32_t slot = kLobbyStates + i * kLobbySlotSize;
+    if (LoadBe32(base, slot) != 2) continue;
+    base[slot + 0x30] = uint8_t(m.vehicle >> 8);
+    base[slot + 0x31] = uint8_t(m.vehicle);
+    base[slot + 0x32] = uint8_t(m.paint);
+  }
+  SetLobbyOpponents(ctx, base, m.opponents);
+  LobbyCustomRace(base, now);
+  REXLOG_INFO("PGR4 menu: custom race put back: {} -> {}{}", before, CustomRaceText(now),
+              now == m              ? ""
+              : !listed || !vehicle ? " (mode or vehicle not available)"
+                                    : ", FAULT: not as kept: " + CustomRaceText(m));
+}
+}  // namespace
+
+// The loading of the custom race's screens, before ours are made.
+void CustomRaceScreen(PPCContext& ctx, uint8_t* base, const std::string& name) {
+  if (EndsWithNoCase(name, "Intro\\MultiPlayerMenu.lua")) g_custom_race_solo = false;
+  if (EndsWithNoCase(name, "Intro\\SinglePlayerMenu.lua") ||
+      EndsWithNoCase(name, "PlayTime\\ChooseRaceMode.lua") ||
+      EndsWithNoCase(name, "PlayTime\\ChooseOptions.lua") ||
+      EndsWithNoCase(name, "PlayTime\\SinglePlayerLobby.lua"))
+    StoreCustomRace(base, name);
+  if (EndsWithNoCase(name, "Intro\\SinglePlayerMenu.lua")) g_custom_race_solo = true;
+  if (EndsWithNoCase(name, "PlayTime\\ChooseRaceMode.lua")) RestoreCustomRace(ctx, base);
+}
+
+// sub_82579B20: the lobby's START, its settings copied to the race's (0x82B5E380) and the mode set
+// up by its function +0x20 with no event (object, 0, 0): no target, no time limit. For the modes
+// added to the menu, that function is called again as PGR Arcade calls it (sub_825658C8), with the
+// settings of the game's event on that route at the level chosen: (object, settings, 1), the laps
+// being the settings' own. It takes the targets and the time limit, and fills the race's cars from
+// the event's, the first of them in the player's place, adding each to the cars' count (from 0, as
+// PGR Arcade leaves it); PGR Arcade then writes the player's car back over it, as here, leaving its
+// place on the grid. The way round is the event's, given as the lobby's own for the call.
+REX_HOOK_RAW(sub_82579B20) {
+  SyncObjectiveLevel(ctx, base);
+  StoreCustomRace(base, "the race's start");
+  g_objective_race = {};
+  const uint32_t mode = LoadBe32(base, kLobbyMode), lobby_reverse = LoadBe32(base, kLobbyReverse);
+  const bool wanted = ObjectiveModeChosen(base);
+  EventLevel event;
+  if (wanted) event = ChosenLevel(base);
+  const uint32_t settings = LevelSettings(ctx, base, event);
+  const bool reverse = event.reverse && REXCVAR_GET(pgr4_menu_event_reverse);
+  if (settings) StoreBe32(base, kLobbyReverse, reverse);
+  const uint32_t event_cars = settings ? LoadBe32(base, settings + 0x20) : 0;
+  // An event with opponents takes the cars' places: none of the lobby's AI.
+  std::vector<uint32_t> hidden;
+  for (uint32_t i = 1; event_cars > 1 && i < 8; ++i) {
+    const uint32_t state = kLobbyStates + i * kLobbySlotSize;
+    if (LoadBe32(base, state) != 4) continue;
+    hidden.push_back(state);
+    StoreBe32(base, state, 0);
+  }
+  __imp__sub_82579B20(ctx, base);
+  for (const uint32_t state : hidden) StoreBe32(base, state, 4);
+  StoreBe32(base, kLobbyReverse, lobby_reverse);
+  const PPCContext saved = ctx;
+
+  const uint32_t object = ModeObject(ctx, base, mode);
+  if (settings && object) {
+    const uint32_t views = LoadBe32(base, kRaceViews), cars = LoadBe32(base, kRaceCars);
+    const std::vector<uint8_t> slots(base + kRaceSlots, base + kRaceSlots + 8 * kRaceSlotSize);
+    StoreBe32(base, kRaceCars, 0);
+    CallMode(ctx, base, object, 0x20, settings, 1);
+    StoreBe32(base, kRaceLaps, LoadBe32(base, settings + 4));
+    const auto put_back = [&](uint32_t slot, uint32_t from, uint32_t to) {
+      std::copy_n(slots.data() + slot * kRaceSlotSize + from, to - from,
+                  base + kRaceSlots + slot * kRaceSlotSize + from);
+    };
+    // The player's slot: the event's target (+0x58) stays, and with opponents its place on the
+    // grid (+0x44, a byte, and +0x48 to +0x4F).
+    const bool lobby_cars = event_cars == 1 || (mode == kOneOnOne && views > 1);
+    put_back(0, 0, lobby_cars ? 0x58 : 0x44);
+    if (!lobby_cars) {
+      put_back(0, 0x45, 0x48);
+      put_back(0, 0x50, 0x58);
+    }
+    put_back(0, 0x5C, kRaceSlotSize);
+    if (lobby_cars) {
+      for (uint32_t i = 1; i < 8; ++i) put_back(i, 0, kRaceSlotSize);
+      StoreBe32(base, kRaceCars, cars);
+    } else {
+      // Split screen: the other players in the places of the first opponents.
+      for (uint32_t i = 1; i < std::clamp(views, 1u, 4u); ++i) {
+        put_back(i, 0, 0x44);
+        put_back(i, 0x50, kRaceSlotSize);
+      }
+    }
+    g_objective_race = {mode, settings, object};
+  }
+  ctx = saved;
+  if (REXCVAR_GET(pgr4_native_capture_dir).empty()) return;
+  std::string targets, grid, faults;
+  const uint32_t race_cars = LoadBe32(base, kRaceCars), race_views = LoadBe32(base, kRaceViews);
+  const auto [wanted_class, wanted_type] = ObjectiveVehicles(base);
+  if (settings && object && event_cars > 1 && !(mode == kOneOnOne && race_views > 1) &&
+      race_cars != event_cars)
+    faults += fmt::format(", FAULT: {} cars, the event has {}", race_cars, event_cars);
+  if (settings && (base[0x82B5E390] != 0) != reverse) faults += ", FAULT: the other way round";
+  for (uint32_t i = 0; settings && i < LoadBe32(base, settings + 0x18) && i < 8; ++i)
+    targets += fmt::format("{}{}", i ? "," : "",
+                           int32_t(LoadBe32(base, LoadBe32(base, settings + 0x14) + i * 4)));
+  for (uint32_t i = 0; i < LoadBe32(base, kRaceCars) && i < 8; ++i) {
+    const uint32_t slot = kRaceSlots + i * kRaceSlotSize;
+    const uint32_t vehicle = VehicleRecord(base, LoadBe32(base, slot + 0x28));
+    if (wanted_class && i < race_views &&
+        !VehicleAllowed(base, vehicle, wanted_class, wanted_type))
+      faults += fmt::format(", FAULT: player {}'s vehicle out of class {}", i, wanted_class);
+    grid += fmt::format(" [{}: car {} class {} state {} place {} {:.0f} target {}]", i,
+                        LoadBe32(base, slot + 0x28), VehicleClass(base, vehicle),
+                        LoadBe32(base, slot + 0x40),
+                        int32_t(int8_t(base[slot + 0x44])),
+                        std::bit_cast<float>(LoadBe32(base, slot + 0x4C)),
+                        int32_t(LoadBe32(base, slot + 0x58)));
+  }
+  REXLOG_INFO("PGR4 custom race start: mode {} city {} route {} reverse {} laps {} weather {} "
+              "script {} cars {} views {}, mode's object {:#x} time limit {}",
+              LoadBe32(base, kRaceMode), LoadBe32(base, 0x82B5E388), LoadBe32(base, 0x82B5E38C),
+              uint32_t(base[0x82B5E390]), int32_t(LoadBe32(base, kRaceLaps)),
+              LoadBe32(base, 0x82B5EDA0), int32_t(LoadBe32(base, 0x82B5EDD0)),
+              LoadBe32(base, kRaceCars), LoadBe32(base, kRaceViews), object,
+              object ? int32_t(LoadBe32(base, object + 0x820)) : 0);
+  if (wanted)
+    REXLOG_INFO("PGR4 custom race objective: {} event {} class {} type {} level {} ({} {}) reverse "
+                "{} targets {} time {} laps {} cars {}{}{}{}",
+                event.career ? "career" : "medal", event.id, event.vehicle_class,
+                event.vehicle_type, LoadBe32(base, kLobbyLaps), event.name, event.number, reverse,
+                targets, settings ? int32_t(LoadBe32(base, settings + 8)) : 0,
+                settings ? int32_t(LoadBe32(base, settings + 4)) : 0, event_cars, grid,
+                targets.empty() || !object ? ", FAULT: no objective" : "", faults);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Local change (20/12/2026, Tazz: the hidden modes from « un choix du menu cheat [...] sur off par
+// défaut »). OPTIONS > CHEATS (Options\Cheats.lua) is one list, "0.CHEAT.LIST", that
+// UIButtons.FillLeaderboard makes again at its opening and after each X. Its filling (sub_825B21F8,
+// 0x825B2DF4) writes a row's four columns as wide texts (sub_82899B38: the number, the name, ON or
+// OFF, the mark ~~ON~~ or ~~OFF~~) and ends the row with the value UIButtons.GetSelection gives
+// (sub_82899F28). Cheat 0 is left out of it, so its one row is TV CAMERAS, value 1. Ours is written
+// after it the same way. X hands the row's value to Profile.ToggleCheat (sub_825E56D0), which keeps
+// five bytes in the profile, 0 to 4: ours has its own value and is kept in pgr4.toml, the profile
+// untouched.
+void Pgr4SaveMenuSwitch(const char* key, bool value);  // pgr4_hooks.cpp
+namespace {
+constexpr uint32_t kCheatEventsValue = 100, kLastGameCheat = 1;
+constexpr uint32_t kLocManager = 0x82CA178C;  // sub_8289B1D0's, as sub_828814C0 gives it
+constexpr uint32_t kIdsOn = 0xDB82A124, kIdsOff = 0x683C87D0;    // IDS_ON, IDS_OFF
+constexpr uint32_t kMarkOn = 0x821DF39C, kMarkOff = 0x821DF3AC;  // ~~ON~~, ~~OFF~~
+}  // namespace
+REX_EXTERN(__imp__sub_82899F28);  // (list, value, 1): the row ends
+REX_EXTERN(sub_82899B38);         // (list, column, 0, text, -1, 0): a column of the row
+REX_HOOK_RAW(sub_82899F28) {
+  const uint32_t list = ctx.r3.u32, value = ctx.r4.u32;
+  const PPCContext row = ctx;
+  __imp__sub_82899F28(ctx, base);
+  constexpr char kName[] = "0.CHEAT.LIST";
+  if (value != kLastGameCheat || !REXCVAR_GET(pgr4_menu_events_cheat) ||
+      std::memcmp(base + list + 0x90D0, kName, sizeof(kName)) != 0)
+    return;
+  const PPCContext after = ctx;
+  const bool on = REXCVAR_GET(pgr4_menu_hidden_modes);
+  ctx = row;
+  ctx.r3.u64 = kLocManager;
+  ctx.r4.u64 = on ? kIdsOn : kIdsOff;
+  __imp__sub_8289B1D0(ctx, base);
+  const uint32_t columns[] = {GuestText(g_lang, kCheatNumber), GuestText(g_lang, kCheatEvents),
+                              ctx.r3.u32, on ? kMarkOn : kMarkOff};
+  for (uint32_t i = 0; i < std::size(columns); ++i) {
+    if (!columns[i]) continue;
+    ctx = row;
+    ctx.r3.u64 = list;
+    ctx.r4.u64 = i;
+    ctx.r5.u64 = 0;
+    ctx.r6.u64 = columns[i];
+    ctx.r7.s64 = -1;
+    ctx.r8.u64 = 0;
+    sub_82899B38(ctx, base);
+  }
+  ctx = row;
+  ctx.r3.u64 = list;
+  ctx.r4.u64 = kCheatEventsValue;
+  ctx.r5.u64 = 1;
+  __imp__sub_82899F28(ctx, base);
+  ctx = after;
+  REXLOG_INFO("PGR4 menu: the CHEATS list: the game's events in the custom race {}, {} rows",
+              on ? "on" : "off", LoadBe32(base, list + 0x3CDC));
+}
+
+REX_EXTERN(__imp__sub_825E56D0);  // Profile.ToggleCheat(value)
+REX_EXTERN(sub_82506638);         // lua_pushboolean(L, b)
+REX_HOOK_RAW(sub_825E56D0) {
+  const uint32_t L = ctx.r3.u32;
+  if (LuaNumber(ctx, base, L, 1) != double(kCheatEventsValue)) {
+    __imp__sub_825E56D0(ctx, base);
+    return;
+  }
+  const bool on = !REXCVAR_GET(pgr4_menu_hidden_modes);
+  REXCVAR_SET(pgr4_menu_hidden_modes, on);
+  Pgr4SaveMenuSwitch("pgr4_menu_hidden_modes", on);
+  REXLOG_INFO("PGR4 menu: the CHEATS list: the game's events in the custom race turned {}",
+              on ? "on" : "off");
+  ctx.r3.u64 = L;
+  ctx.r4.u64 = on ? 1 : 0;
+  sub_82506638(ctx, base);
+  ctx.r3.u64 = 1;
+}

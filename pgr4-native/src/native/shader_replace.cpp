@@ -11,6 +11,7 @@
 #include <d3dcompiler.h>
 #include <xxhash.h>
 
+#include <rex/filesystem.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
 
@@ -59,6 +60,22 @@ REXCVAR_DEFINE_BOOL(pgr4_native_tune_requeue_pending, true, "PGR4 native",
 REXCVAR_DEFINE_BOOL(pgr4_native_replace_alpha_test, true, "PGR4 native",
                     "Our replaced shaders do the game's alpha test (their cut-out parts not "
                     "written), as the translator does");
+// Local change (20/12/2026, Tazz: « certaines textures s'affichent à l'envers, le drapeau Michelin »):
+// the flags' shaders (3F533EA17A8E6CFC, 287EC49DD0AD9E71) take the side of the cloth from the sign of
+// PsParamGen's x and turn the image round for one of them, so that it reads from both; they had 0
+// there in our HLSL, the front always: mirrored, and lit as the front, from behind.
+REXCVAR_DEFINE_BOOL(pgr4_native_replace_param_gen, true, "PGR4 native",
+                    "Our replaced shaders get the game's PsParamGen (the pixel's position, the "
+                    "face's side in its sign) where it asks for it, as the translator gives it: "
+                    "the flags' back; off: 0 there. Live");
+// Local change (20/12/2026, Tazz: « vérifie que d'autres erreurs du genre existent pas aussi sur nos
+// shaders »): the cars' exterior mirrors drawn with vsCarMirror3 (D728DE8BCBCE8543), which writes o1
+// and o2 alone (interpolator mask 6): our input's fields were named by their rank in the signature,
+// so r0 and r1 had the game's r1 and r2, and r2 nothing (psCarMirror5, psCarMirror7).
+REXCVAR_DEFINE_BOOL(pgr4_native_replace_interpolators, true, "PGR4 native",
+                    "Our replaced shaders get each interpolator in the register the game gives it, "
+                    "0 in those the vertex shader does not write, as the translator does (the "
+                    "cars' exterior mirrors); off: by rank. Live");
 REXCVAR_DEFINE_BOOL(pgr4_native_decal_light_off, false, "PGR4 native",
                     "The painted lines' and start line's baked area light left out (it vibrated "
                     "on them in motion): the scenery shader's decals only");
@@ -365,6 +382,7 @@ void WaterSetOwn(int weather, const WaterTuning* t) {
 
 // Local change (pgr4 project): the overlay's "the game without our changes" (renderer.cpp).
 bool OriginalLook();
+uint32_t DrawResolutionScale();  // render_targets.h
 // The enhanced reflections on (draw.cpp reads it too): the setting, unless the original look.
 bool EnhancedReflections() {
   return REXCVAR_GET(pgr4_native_enhanced_reflections) && !OriginalLook();
@@ -513,7 +531,8 @@ const char* ComponentType(uint32_t t, uint32_t mask_bits) {
 
 // The prelude of a replacement for `translation`, then the main function (after the file).
 bool MakePrelude(const DxbcShader::Translation& translation, std::string* prelude,
-                 std::string* main, bool fog_volume, bool fog_shader) {
+                 std::string* main, bool fog_volume, bool fog_shader, bool param_gen,
+                 bool interpolators) {
   const auto& shader = static_cast<const DxbcShader&>(translation.shader());
   const std::vector<uint8_t>& binary = translation.translated_binary();
   const std::vector<SignatureElement> in = ReadSignature(binary, "ISGN", "ISG1");
@@ -633,25 +652,94 @@ bool MakePrelude(const DxbcShader::Translation& translation, std::string* prelud
   for (const SignatureElement& e : in)
     if (e.name == "TEXCOORD") ++texcoords;
   const uint32_t guest = motion ? texcoords - std::min(texcoords, 2u) : texcoords;
-  p << "struct XeInput {\n";
-  for (const SignatureElement& e : in) {
-    const char* type = ComponentType(e.component_type, uint32_t(std::popcount(e.mask)));
-    if (e.name == "TEXCOORD") {
-      if (e.semantic_index < guest)
-        p << "  float4 r" << e.semantic_index << " : TEXCOORD" << e.semantic_index << ";\n";
+  // Local change (20/12/2026, pgr4_native_replace_interpolators): the signature packs the guest's
+  // interpolators (DxbcShaderTranslator::StartPixelShader takes the i-th set bit of the mask for
+  // register i, and 0 for the registers without one). Where the mask has a hole, the signature is
+  // its own structure, and XeInput is filled by register; everywhere else rank and register are the
+  // same, and the text, and cache, stay as they were.
+  const uint32_t interpolator_mask =
+      DxbcShaderTranslator::Modification(translation.modification()).pixel.interpolator_mask;
+  const bool packed = interpolators && (interpolator_mask & (interpolator_mask + 1)) != 0 &&
+                      uint32_t(std::popcount(interpolator_mask)) == guest;
+  if (packed) {
+    const uint32_t registers = uint32_t(std::bit_width(interpolator_mask));
+    std::ostringstream fields, fill;
+    std::string defines;
+    p << "struct XeSignature {\n";
+    for (uint32_t r = 0; r < registers; ++r) {
+      const uint32_t bit = uint32_t(1) << r;
+      fields << "  float4 r" << r << ";\n";
+      fill << "  i.r" << r << " = ";
+      if (interpolator_mask & bit)
+        fill << "s.r" << std::popcount(interpolator_mask & (bit - 1)) << ";\n";
       else
-        p << "  float4 xe_motion" << e.semantic_index - guest << " : TEXCOORD"
-          << e.semantic_index << ";\n";
-    } else if (e.name == "SV_Position") {
-      p << "  float4 pos : SV_Position;\n#define XE_HAS_POS 1\n";
-    } else if (e.name == "SV_IsFrontFace") {
-      p << "  bool front : SV_IsFrontFace;\n";
-    } else {
-      p << "  " << type << " xe_in_" << e.reg << " : " << e.name << e.semantic_index << ";\n";
+        fill << "float4(0.0, 0.0, 0.0, 0.0);\n";
     }
+    for (const SignatureElement& e : in) {
+      const std::string type =
+          e.name == "TEXCOORD" || e.name == "SV_Position" ? "float4"
+          : e.name == "SV_IsFrontFace"                    ? "bool"
+              : ComponentType(e.component_type, uint32_t(std::popcount(e.mask)));
+      const bool guest_register = e.name == "TEXCOORD" && e.semantic_index < guest;
+      const std::string field =
+          guest_register           ? "r" + std::to_string(e.semantic_index)
+          : e.name == "TEXCOORD"   ? "xe_motion" + std::to_string(e.semantic_index - guest)
+          : e.name == "SV_Position" ? std::string("pos")
+          : e.name == "SV_IsFrontFace" ? std::string("front")
+                                       : "xe_in_" + std::to_string(e.reg);
+      p << "  " << type << " " << field << " : " << e.name;
+      if (e.name == "SV_Position" || e.name == "SV_IsFrontFace")
+        p << ";\n";
+      else
+        p << e.semantic_index << ";\n";
+      if (e.name == "SV_Position") defines = "#define XE_HAS_POS 1\n";
+      if (guest_register) continue;
+      fields << "  " << type << " " << field << ";\n";
+      fill << "  i." << field << " = s." << field << ";\n";
+    }
+    p << "};\nstruct XeInput {\n" << fields.str() << "};\n" << defines
+      << "XeInput XeInputOf(XeSignature s) {\n  XeInput i;\n" << fill.str() << "  return i;\n}\n"
+      << "#define XE_MOTION_VECTORS " << (motion ? 1 : 0) << "\n#define XE_INTERPOLATORS "
+      << registers << "\n";
+  } else {
+    p << "struct XeInput {\n";
+    for (const SignatureElement& e : in) {
+      const char* type = ComponentType(e.component_type, uint32_t(std::popcount(e.mask)));
+      if (e.name == "TEXCOORD") {
+        if (e.semantic_index < guest)
+          p << "  float4 r" << e.semantic_index << " : TEXCOORD" << e.semantic_index << ";\n";
+        else
+          p << "  float4 xe_motion" << e.semantic_index - guest << " : TEXCOORD"
+            << e.semantic_index << ";\n";
+      } else if (e.name == "SV_Position") {
+        p << "  float4 pos : SV_Position;\n#define XE_HAS_POS 1\n";
+      } else if (e.name == "SV_IsFrontFace") {
+        p << "  bool front : SV_IsFrontFace;\n";
+      } else {
+        p << "  " << type << " xe_in_" << e.reg << " : " << e.name << e.semantic_index << ";\n";
+      }
+    }
+    p << "};\n#define XE_MOTION_VECTORS " << (motion ? 1 : 0) << "\n";
+    p << "#define XE_INTERPOLATORS " << guest << "\n";
   }
-  p << "};\n#define XE_MOTION_VECTORS " << (motion ? 1 : 0) << "\n";
-  p << "#define XE_INTERPOLATORS " << guest << "\n";
+  // Local change (20/12/2026, pgr4_native_replace_param_gen): PsParamGen, in the register the game
+  // asks for it, the same as DxbcShaderTranslator::StartPixelShader: the pixel's position, x's sign
+  // bit set on a polygon's back, z's on a line. Only where the game has it on: the others' text,
+  // and cache, stay the same. Not for points (none of the replaced shaders draws any).
+  if (const auto pixel = DxbcShaderTranslator::Modification(translation.modification()).pixel;
+      param_gen && pixel.param_gen_enable && !pixel.param_gen_point) {
+    p << "#define XE_PARAM_GEN_REG " << uint32_t(pixel.param_gen_interpolator)
+      << "\nfloat4 XeParamGen(XeInput i) {\n"
+         "  const uint flags = xe_system_head[0].x;\n"
+         "  float2 at = abs(floor(i.pos.xy) * "
+      << fmt::format("{:.9f}", 1.0 / double(std::max(DrawResolutionScale(), 1u)))
+      << ");\n  if (((flags >> "
+      << uint32_t(DxbcShaderTranslator::kSysFlag_PrimitivePolygonal_Shift)
+      << "u) & 1u) != 0u && !i.front) at.x = asfloat(asuint(at.x) | 0x80000000u);\n"
+         "  return float4(at, asfloat(((flags >> "
+      << uint32_t(DxbcShaderTranslator::kSysFlag_PrimitiveLine_Shift)
+      << "u) & 1u) << 31), 0.0);\n}\n";
+  }
   // Local change (21/11/2026): the fog laid by each shader, in the files with its hook (XeFog);
   // the others' text, and cache, stay the same.
   if (fog_shader) {
@@ -767,8 +855,9 @@ float4 PgrFog(float4 b, float4 t, float4 f, int form, uint4 ch, float4 pos, bool
                          .pixel.depth_stencil_mode == DepthStencilMode::kEarlyHint;
   const bool alpha_test = !early && REXCVAR_GET(pgr4_native_replace_alpha_test);
   m << "};\n" << (coverage || alpha_test ? "" : "[earlydepthstencil]\n")
-    << "XeOutput main(XeInput i) {\n"
-       "  XeOutput o;\n"
+    << (packed ? "XeOutput main(XeSignature s) {\n  const XeInput i = XeInputOf(s);\n"
+               : "XeOutput main(XeInput i) {\n")
+    << "  XeOutput o;\n"
        "  const float4 xe_color = Shade(i);\n";
   if (alpha_test) {
     constexpr uint32_t ref = offsetof(DxbcShaderTranslator::SystemConstants, alpha_test_reference);
@@ -803,13 +892,39 @@ float4 PgrFog(float4 b, float4 t, float4 f, int form, uint4 ch, float4 pos, bool
   return true;
 }
 
+// Local change (14/12/2026, utf8_paths): the #include "x.hlsli" of a replacement shader opened by
+// a wide path in the shader's folder (all the release's includes are there, beside it), for a
+// folder D3DCompile's own include handler cannot open (a name outside the ANSI code page).
+class BesideInclude : public ID3DInclude {
+ public:
+  explicit BesideInclude(std::filesystem::path dir) : dir_(std::move(dir)) {}
+  HRESULT __stdcall Open(D3D_INCLUDE_TYPE, LPCSTR name, LPCVOID, LPCVOID* data,
+                         UINT* bytes) override {
+    std::ifstream f(dir_ / rex::to_path(name), std::ios::binary);
+    if (!f) return E_FAIL;
+    std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+    char* copy = new char[text.size() + 1];
+    std::memcpy(copy, text.data(), text.size() + 1);
+    *data = copy;
+    *bytes = UINT(text.size());
+    return S_OK;
+  }
+  HRESULT __stdcall Close(LPCVOID data) override {
+    delete[] static_cast<const char*>(data);
+    return S_OK;
+  }
+
+ private:
+  std::filesystem::path dir_;
+};
+
 }  // namespace
 
 std::unordered_map<uint64_t, std::filesystem::file_time_type> ShaderReplacer::List() const {
   std::unordered_map<uint64_t, std::filesystem::file_time_type> out;
   std::error_code ec;
   for (const auto& entry : std::filesystem::directory_iterator(dir_, ec)) {
-    const std::string name = entry.path().filename().string();
+    const std::string name = rex::path_text(entry.path().filename());
     uint64_t hash = 0;
     char rest[16] = {};
     if (name.size() == 16 + 8 &&
@@ -860,9 +975,11 @@ void ShaderReplacer::Initialize() {
   files_ = std::move(files);
   reflections_ = EnhancedReflections();
   decal_light_off_ = REXCVAR_GET(pgr4_native_decal_light_off) && !OriginalLook();
+  param_gen_ = REXCVAR_GET(pgr4_native_replace_param_gen);
+  interpolators_ = REXCVAR_GET(pgr4_native_replace_interpolators);
   ClassifyFiles();
   REXLOG_INFO("PGR4 native shaders: {} replacement pixel shaders in {} (reloaded when written)",
-              files_.size(), dir_.string());
+              files_.size(), rex::path_text(dir_));
 }
 
 std::string ShaderReplacer::TuningDefines() { return ShaderTuningDefines(); }
@@ -888,7 +1005,9 @@ uint64_t ShaderReplacer::ContentStamp() {
   }
   std::sort(files.begin(), files.end());
   const uint64_t h = XXH3_64bits(files.data(), files.size() * sizeof(files[0]));
-  const std::string rest = TuningDefines() + (enabled ? "|on" : "|off") + (decal_light_off ? "|decal" : "");
+  const std::string rest = TuningDefines() + (enabled ? "|on" : "|off") + (decal_light_off ? "|decal" : "") +
+                           (param_gen_ ? "" : "|no_param_gen") +
+                           (interpolators_ ? "" : "|interpolators_by_rank");
   return XXH3_64bits_withSeed(rest.data(), rest.size(), h);
 }
 
@@ -905,10 +1024,12 @@ std::vector<std::pair<std::string, std::string>> ShaderReplacer::ContentStampPar
   }
   std::sort(files.begin(), files.end());
   std::vector<std::pair<std::string, std::string>> parts;
-  parts.reserve(files.size() + 3);
+  parts.reserve(files.size() + 5);
   parts.emplace_back("tunings", TuningDefines());
   parts.emplace_back("replacements", enabled ? "on" : "off");
   parts.emplace_back("decal_light_off", decal_light_off ? "1" : "0");
+  parts.emplace_back("param_gen", param_gen_ ? "1" : "0");
+  parts.emplace_back("interpolators", interpolators_ ? "1" : "0");
   for (const auto& [hash, time] : files)
     parts.emplace_back(fmt::format("file {:016X}", hash), std::to_string(time));
   return parts;
@@ -1037,18 +1158,25 @@ void ShaderReplacer::Poll() {
   // shader's pipelines again.
   if (const bool enabled = REXCVAR_GET(pgr4_native_shader_replace) && !OriginalLook(),
       reflections = EnhancedReflections(),
-      decal_off = REXCVAR_GET(pgr4_native_decal_light_off) && !OriginalLook();
-      enabled != enabled_ || reflections != reflections_ || decal_off != decal_light_off_) {
+      decal_off = REXCVAR_GET(pgr4_native_decal_light_off) && !OriginalLook(),
+      param_gen = REXCVAR_GET(pgr4_native_replace_param_gen),
+      interpolators = REXCVAR_GET(pgr4_native_replace_interpolators);
+      enabled != enabled_ || reflections != reflections_ || decal_off != decal_light_off_ ||
+      param_gen != param_gen_ || interpolators != interpolators_) {
     std::lock_guard<std::mutex> lock(mutex_);
     enabled_ = enabled;
     reflections_ = reflections;
     decal_light_off_ = decal_off;
+    param_gen_ = param_gen;
+    interpolators_ = interpolators;
     for (auto& [translation, code] : compiled_) retired_.push_back(std::move(code));
     compiled_.clear();
     ++files_epoch_;
     generation_.fetch_add(1, std::memory_order_acq_rel);
-    REXLOG_INFO("PGR4 native shaders: replacements {}, enhanced reflections {}",
-                enabled ? "on" : "off", reflections ? "on" : "off");
+    REXLOG_INFO("PGR4 native shaders: replacements {}, enhanced reflections {}, the face's side {}, "
+                "interpolators by {}",
+                enabled ? "on" : "off", reflections ? "on" : "off", param_gen ? "given" : "off",
+                interpolators ? "register" : "rank");
     return;
   }
   if (!enabled_ || ++poll_ < kPollFrames) return;
@@ -1260,14 +1388,47 @@ std::vector<uint8_t> ShaderReplacer::Compile(const DxbcShader::Translation& tran
   part(&LookupTally::body_us);
   std::string prelude, main;
   if (body.empty() ||
-      !MakePrelude(translation, &prelude, &main, UsesFogVolume(hash), UsesFogShader(hash))) {
+      !MakePrelude(translation, &prelude, &main, UsesFogVolume(hash), UsesFogShader(hash),
+                   param_gen_.load(std::memory_order_relaxed),
+                   interpolators_.load(std::memory_order_relaxed))) {
     REXLOG_WARN("PGR4 native shaders: {:016X} modification {:016X}: {} (not replaced)", hash,
                 translation.modification(),
                 body.empty() ? "empty file" : "unsupported translation");
     return code;
   }
+  // Local change (20/12/2026): the replaced shaders that the game gives PsParamGen, named once each
+  // time their code is looked for, with what they get; FAULT: one whose file does not take it.
+  if (const auto pixel = DxbcShaderTranslator::Modification(translation.modification()).pixel;
+      pixel.param_gen_enable && cache_only) {
+    const bool given = prelude.find("XE_PARAM_GEN_REG") != std::string::npos;
+    const bool taken = body.find("XeParamGen(i)") != std::string::npos;
+    REXLOG_INFO("PGR4 native shaders: {:016X} modification {:016X}: the face's side in r{}: {}{}",
+                hash, translation.modification(), uint32_t(pixel.param_gen_interpolator),
+                given && taken ? "given" : "0, the front always",
+                taken && !pixel.param_gen_point ? "" : " FAULT: not taken by the replacement");
+  }
+  if (const uint32_t mask = DxbcShaderTranslator::Modification(translation.modification())
+                                .pixel.interpolator_mask;
+      (mask & (mask + 1)) != 0 && cache_only)
+    REXLOG_INFO("PGR4 native shaders: {:016X} modification {:016X}: interpolators {:04X}, by {}",
+                hash, translation.modification(), mask,
+                prelude.find("XeInputOf") != std::string::npos ? "register"
+                : interpolators_.load(std::memory_order_relaxed) ? "rank FAULT"
+                                                                 : "rank");
   // The file's full path names it, so that its #include "x.hlsli" are found beside it.
-  const std::string where = path.generic_string();
+  // Local change (14/12/2026, utf8_paths): D3DCompile reads that name in the ANSI code page. A
+  // folder with a character outside it (generic_string() throws) is named in UTF-8 instead and
+  // its includes are opened here, beside the file (BesideInclude); any other, as before.
+  std::string where;
+  bool beside_include = false;
+  try {
+    where = path.generic_string();
+  } catch (const std::system_error&) {
+    if (!rex::utf8_paths()) throw;
+    where = rex::path_to_utf8(path);
+    std::replace(where.begin(), where.end(), '\\', '/');
+    beside_include = true;
+  }
   const std::string source =
       prelude + "#line 1 \"" + where + "\"\n" + body + "\n#line 1 \"main\"\n" + main;
   // The bytecode of this source and of the files it may include (*.hlsli) from an earlier run:
@@ -1332,8 +1493,11 @@ std::vector<uint8_t> ShaderReplacer::Compile(const DxbcShader::Translation& tran
   if (cache_only) return code;
   const pD3DCompile compile = D3DCompiler();
   Microsoft::WRL::ComPtr<ID3DBlob> blob, errors;
+  BesideInclude beside(path.parent_path());
   if (!compile || FAILED(compile(source.data(), source.size(), where.c_str(), nullptr,
-                                 D3D_COMPILE_STANDARD_FILE_INCLUDE, "main",
+                                 beside_include ? static_cast<ID3DInclude*>(&beside)
+                                                : D3D_COMPILE_STANDARD_FILE_INCLUDE,
+                                 "main",
                                  "ps_5_1",
                                  D3DCOMPILE_OPTIMIZATION_LEVEL3 |
                                      D3DCOMPILE_ENABLE_UNBOUNDED_DESCRIPTOR_TABLES,

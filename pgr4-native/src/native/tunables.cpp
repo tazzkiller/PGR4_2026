@@ -23,15 +23,31 @@ REXCVAR_DECLARE(double, pgr4_pvs_ahead);
 REXCVAR_DECLARE(bool, pgr4_pvs_refresh);
 REXCVAR_DECLARE(bool, pgr4_native_original_look);  // renderer.cpp
 // Local change (pgr4 project): the game's Graphics page, ENHANCED DETAILS: 0 original, 1 high, 2 ultra.
+// Local change (20/12/2026, Tazz: « mettre ces modifs dans un ultra+ que tu ajouteras au menu »): 3 ultra+,
+// Ultra's settings and nothing of the scenery or the crowd fading in (g_pgr4_details_ultra_plus,
+// src/pgr4_hooks.cpp, for the scenery; DetailsApply for the crowd's flags).
 REXCVAR_DEFINE_INT32(pgr4_native_details, 0, "PGR4 native",
-                     "The scenery's details and distance: 0 the game's, 1 high, 2 ultra")
-    .range(0, 2);
+                     "The scenery's details and distance: 0 the game's, 1 high, 2 ultra, 3 ultra+")
+    .range(0, 3);
+// Local change (20/12/2026): the crowd's flags whole in Ultra+. How the game does it: sub_823FDCA8 and
+// sub_823FD840 give each flag a near and a far distance, Crowds.Flags.NearFlagLodFadeDistance (25) and
+// FarFlagLodFadeDistance (35) over the view's scale (render +0x146C), read at each call; its shader
+// (vsCloth, c235 from sub_82377238) fades it from one to the other, and a flag past far is drawn all the
+// same, clear. Here near is the crowd's own limit, 120 (its layout's +48, 0x820042EC, the same scale: no
+// spectator beyond it, so no flag fades), far 10 beyond it as the game's. The flags of the spectators not
+// loaded: pgr4_crowd_flags_far (src/pgr4_hooks.cpp).
+// With one view only (NumViewports, 0x82B5EDD4): in split screen Ultra+ is Ultra.
+REXCVAR_DEFINE_BOOL(pgr4_crowd_flags_no_fade, true, "PGR4",
+                    "Ultra+: the spectators' flags whole as far as the crowd is drawn (false: the "
+                    "game's fade from 25 to 35)");
 REXCVAR_DEFINE_STRING(pgr4_native_tunable_set, "", "PGR4 native",
                       "Development: the game's settings forced (\"name=value;name=value\"; "
                       "reset: none)");
 
 std::atomic<int32_t> g_pgr4_world_max_lod{-1};
 std::atomic<int32_t> g_pgr4_force_world_max_lod{-1};
+// The Graphics page's ENHANCED DETAILS at Ultra+, the game's original look off.
+std::atomic<bool> g_pgr4_details_ultra_plus{false};
 
 namespace pgr4::native {
 namespace {
@@ -169,9 +185,24 @@ void ReleaseAll(uint8_t* base) {
 // The Graphics page's ENHANCED DETAILS, applied when it changes.
 void DetailsApply(uint8_t* base) {
   static int32_t applied = -1;
+  static bool flags_applied = false;
   // The game as it was (the overlay's box, a release's F2): the game's details too.
   const int32_t details =
-      REXCVAR_GET(pgr4_native_original_look) ? 0 : std::clamp(REXCVAR_GET(pgr4_native_details), 0, 2);
+      REXCVAR_GET(pgr4_native_original_look) ? 0 : std::clamp(REXCVAR_GET(pgr4_native_details), 0, 3);
+  g_pgr4_details_ultra_plus.store(details == 3, std::memory_order_relaxed);
+  // pgr4_crowd_flags_no_fade, looked at each frame: its switch, the details, the number of views.
+  const bool flags = details == 3 && REXCVAR_GET(pgr4_crowd_flags_no_fade) &&
+                     int32_t(Be32(base + 0x82B5EDD4u)) < 2;
+  if (flags != flags_applied) {
+    flags_applied = flags;
+    for (Tunable& t : g_tunables) {
+      if (t.address != 0x82AA3B80 && t.address != 0x82AA3BB4) continue;
+      if (flags)
+        Force(base, t, t.address == 0x82AA3B80 ? 120.0f : 130.0f);
+      else
+        Release(base, t);
+    }
+  }
   if (details == applied) return;
   applied = details;
   Tunable* limit = nullptr;
@@ -216,7 +247,7 @@ void DetailsApply(uint8_t* base) {
       }
       Force(base, *crowds, crowds->original * distance);
     }
-    if (details == 2) {
+    if (details >= 2) {  // Ultra+ is Ultra here
       if (lod_offset) Force(base, *lod_offset, 10.0f);
       if (force_lod) Force(base, *force_lod, 10.0f);
     } else {
@@ -224,7 +255,7 @@ void DetailsApply(uint8_t* base) {
       if (force_lod) Release(base, *force_lod);
     }
   }
-  REXLOG_INFO("PGR4 details: {}", details == 0 ? "original" : details == 1 ? "high" : "ultra");
+  REXLOG_INFO("PGR4 details: {}", details == 0 ? "original" : details == 1 ? "high" : details == 2 ? "ultra" : "ultra+");
 }
 
 }  // namespace

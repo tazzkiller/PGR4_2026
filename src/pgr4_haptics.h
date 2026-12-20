@@ -14,7 +14,9 @@ namespace pgr4_haptics {
 // sub_823058C8's hook, after each physics step (1/60 s of game time).
 void OnStep(PPCContext& ctx, uint8_t* base);
 // The car mixer's hook (sub_822DEF08, r3 the state = car + 0x32C, r4 active): the pad <-> car link.
-void OnCarMixer(const uint8_t* base, uint32_t state, bool active);
+// before_start: the game still drives the vehicle to the line (pgr4_haptics_before_start), its
+// controls not yet the player's.
+void OnCarMixer(const uint8_t* base, uint32_t state, bool active, bool before_start = false);
 // The probe (development): after each active pass of the car mixer, its state's knock [2] and gear
 // change [3] as they were before the pass; each of its sources recomputed and checked against it.
 bool CarMixerProbeWanted();
@@ -28,6 +30,13 @@ void OnBrake(const uint8_t* base, uint32_t car, int wheel, bool abs, float used,
              float slip);
 // sub_822DCA98 (the game's send of a pad's motors): its gate open, the pad's option ENHANCED.
 void OnSend(uint32_t pad, bool gate_open, bool enhanced);
+// A pad at the last tick (the race start's probe): linked to its vehicle, driven by the haptics,
+// its kind (0 none, 1 Xbox or other, 2 DualSense; known only while linked).
+struct PadState {
+  bool linked = false, owned = false;
+  int kind = 0;
+};
+PadState StateOf(uint32_t pad);
 
 // The tyres' marks (pgr4_haptics_slide). sub_8243FC38 (r3 a wheel object) updates a wheel's
 // effects and tracks and evaluates each track's curve through sub_8285F1A8 (r3 the curve, f1 its

@@ -16,6 +16,7 @@
 #include <sl_dlss_g.h>
 #include <sl_reflex.h>
 
+#include <rex/filesystem.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/system/xfile.h>
@@ -216,19 +217,19 @@ bool Init() {
   const std::filesystem::path dir = dev_dir.empty() ? ExeDir() : std::filesystem::path(dev_dir);
   const std::filesystem::path dll = dir / L"sl.interposer.dll";
   if (!std::filesystem::exists(dll)) {
-    REXLOG_ERROR("PGR4 native DLSS: no {}", dll.string());
+    REXLOG_ERROR("PGR4 native DLSS: no {}", rex::path_text(dll));
     return false;
   }
   if (!dev_dir.empty()) {
     REXLOG_WARN("PGR4 native DLSS: Streamline's development DLLs from {} (unsigned)",
-                dir.string());
+                rex::path_text(dir));
   } else if (!sl::security::verifyEmbeddedSignature(dll.c_str())) {
-    REXLOG_ERROR("PGR4 native DLSS: {} is not signed by NVIDIA; not loaded", dll.string());
+    REXLOG_ERROR("PGR4 native DLSS: {} is not signed by NVIDIA; not loaded", rex::path_text(dll));
     return false;
   }
   g.module = LoadLibraryW(dll.c_str());
   if (!g.module) {
-    REXLOG_ERROR("PGR4 native DLSS: LoadLibrary({}) failed: error {}", dll.string(),
+    REXLOG_ERROR("PGR4 native DLSS: LoadLibrary({}) failed: error {}", rex::path_text(dll),
                  GetLastError());
     return false;
   }

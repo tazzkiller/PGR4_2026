@@ -10,6 +10,8 @@
 // - XeInput: the translated shader's input signature, read from its DXBC (ISGN): r0..rN are the
 //   guest's interpolators (the registers the guest shader starts with), pos SV_Position, front
 //   SV_IsFrontFace.
+// - XE_PARAM_GEN_REG, XeParamGen(i): where the game asks for PsParamGen (the pixel's position, the
+//   face's side in x's sign), the register it wants it in, which Shade fills with it.
 // - c<N>: the guest's float constant cN (only those the guest shader reads; packed as the
 //   translator packs them).
 // - TEX2D(f, uv), TEX2D_LEVEL(f, uv, level), TEX2D_BIAS(f, uv, bias): a sample of the 2D texture
@@ -172,6 +174,10 @@ class ShaderReplacer {
   // (pgr4_native_decal_light_off; their files name pgr4_decal_light), used only while it is on.
   bool decal_light_off_ = false;
   std::unordered_set<uint64_t> decal_files_;
+  // Local change (20/12/2026): pgr4_native_replace_param_gen as last applied (the workers' threads
+  // read it too, in Compile).
+  std::atomic<bool> param_gen_{true};
+  std::atomic<bool> interpolators_{true};  // pgr4_native_replace_interpolators, the same
   std::unordered_set<uint64_t> fog_volume_files_;  // UsesFogVolume (ClassifyFiles)
   std::unordered_set<uint64_t> fog_shader_files_;  // UsesFogShader (ClassifyFiles)
   std::unordered_set<uint64_t> shadow_blend_files_;  // UsesShadowBlend (ClassifyFiles)

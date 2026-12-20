@@ -11,9 +11,13 @@
 
 #include <fmt/format.h>
 #include <rex/cvar.h>
+#include <rex/input/input.h>  // DualSenseUsbCount
 #include <rex/logging.h>
 
 #include <windows.h>
+#include <winioctl.h>
+#include <bthsdpdef.h>
+#include <bluetoothapis.h>
 #include <mmreg.h>
 #include <mmdeviceapi.h>
 #include <audioclient.h>
@@ -38,9 +42,18 @@
 extern std::atomic<bool> g_pgr4_dev;  // pgr4-native draw.cpp: development only (the probe)
 
 // A DualSense linked over USB and Bluetooth at once ignores the USB audio on its coils. Checked
-// before each opening of its audio (the cable plugged brings both the USB link and its endpoint);
-// never while the coils play (a HID listing can stall their stream). Such a pad's coils play over
-// its Bluetooth link (report 0x32), its USB endpoint not opened.
+// when one comes over USB, in the menus too (Watch, 20/12/2026, Tazz: « pour le Bluetooth qui
+// s'éteint sur la manette DualSense ça ne marche pas »: its audio is opened in a race only), and
+// before each opening of its audio; never while the coils play over USB (a HID listing can stall
+// their stream).
+// Local change (20/12/2026, Tazz: « remettre en place le système qui faisait que quand la DualSense
+// se connectait en USB on la retirait du Bluetooth »): back as of 06/12/2026, taken out on
+// 07/12/2026 when the coils could play over Bluetooth. A pad left on both links (the switch off, or
+// Windows refusing) keeps its coils on its Bluetooth link (report 0x32), its USB endpoint not opened.
+REXCVAR_DEFINE_BOOL(pgr4_haptics_native_bt_drop, true, "PGR4",
+                    "Haptics: a DualSense on USB also linked over Bluetooth gets its Bluetooth link "
+                    "dropped, as a PS5 does when its cable is plugged, and plays all over USB (its "
+                    "coils ignore the USB audio otherwise); off: its coils over Bluetooth");
 
 // Local change (06/12/2026 19:55, Tazz: « tu transcris les vibrations BT en son que tu ajoutes pour
 // le USB »). Measured on the pad (work/rumblekept_1940.log): while its audio stream runs, a
@@ -214,11 +227,13 @@ struct Shared {
   uint16_t motor[2] = {};  // the body's motors on the coils: low (left), high (right)
   std::atomic<bool> ready{false};
   // The endpoint and the probe (under m).
-  std::string name, error, seen, both;
+  std::string name, error, seen, both, drop_last;
   uint32_t ch = 0, rate = 0;
   bool flt = false, found = false;
   // both_bt: the Bluetooth openings for a pad on both links (since the start).
   uint32_t both_checks = 0, both_found = 0, both_bt = 0;
+  // Bluetooth links dropped, left there all the same, other devices lost with them (since the start).
+  uint32_t drops = 0, drop_fails = 0, others_lost = 0;
   uint64_t frames = 0;
   uint32_t blocks = 0, underruns = 0, clipped = 0, opens = 0, losses = 0;
   float peak[2] = {}, pad_min = 1e9f, pad_max = 0.0f;
@@ -283,6 +298,91 @@ std::string DualSenseOnBoth() {
   return {};
 }
 
+// Windows' Bluetooth API, loaded when first needed: nothing imported at link time, so a system
+// without it (or Wine/Proton with a partial one) still starts; there its coils stay on Bluetooth.
+struct BtApi {
+  decltype(&BluetoothFindFirstRadio) first_radio = nullptr;
+  decltype(&BluetoothFindNextRadio) next_radio = nullptr;
+  decltype(&BluetoothFindRadioClose) radio_close = nullptr;
+  decltype(&BluetoothFindFirstDevice) first_dev = nullptr;
+  decltype(&BluetoothFindNextDevice) next_dev = nullptr;
+  decltype(&BluetoothFindDeviceClose) dev_close = nullptr;
+  bool ok = false;
+};
+const BtApi& Bt() {
+  static const BtApi api = [] {
+    BtApi a;
+    const HMODULE m = LoadLibraryW(L"bthprops.cpl");
+    if (!m) return a;
+    a.first_radio = reinterpret_cast<decltype(a.first_radio)>(GetProcAddress(m, "BluetoothFindFirstRadio"));
+    a.next_radio = reinterpret_cast<decltype(a.next_radio)>(GetProcAddress(m, "BluetoothFindNextRadio"));
+    a.radio_close = reinterpret_cast<decltype(a.radio_close)>(GetProcAddress(m, "BluetoothFindRadioClose"));
+    a.first_dev = reinterpret_cast<decltype(a.first_dev)>(GetProcAddress(m, "BluetoothFindFirstDevice"));
+    a.next_dev = reinterpret_cast<decltype(a.next_dev)>(GetProcAddress(m, "BluetoothFindNextDevice"));
+    a.dev_close = reinterpret_cast<decltype(a.dev_close)>(GetProcAddress(m, "BluetoothFindDeviceClose"));
+    a.ok = a.first_radio && a.next_radio && a.radio_close && a.first_dev && a.next_dev && a.dev_close;
+    return a;
+  }();
+  return api;
+}
+// Every paired Bluetooth device on every radio: its address, connected or not, its name.
+struct BtDev {
+  uint64_t addr;
+  bool connected;
+  std::string name;
+};
+std::vector<BtDev> BtDevices() {
+  std::vector<BtDev> out;
+  const BtApi& bt = Bt();
+  if (!bt.ok) return out;
+  BLUETOOTH_DEVICE_SEARCH_PARAMS sp = {};
+  sp.dwSize = sizeof(sp);
+  sp.fReturnAuthenticated = TRUE;
+  sp.fReturnRemembered = TRUE;
+  sp.fReturnConnected = TRUE;
+  sp.fReturnUnknown = FALSE;
+  sp.fIssueInquiry = FALSE;
+  sp.hRadio = nullptr;  // all radios
+  BLUETOOTH_DEVICE_INFO di = {};
+  di.dwSize = sizeof(di);
+  HBLUETOOTH_DEVICE_FIND f = bt.first_dev(&sp, &di);
+  while (f) {
+    std::string n;
+    for (const wchar_t* w = di.szName; *w; ++w) n += *w < 0x80 ? char(*w) : '?';
+    out.push_back({di.Address.ullLong, di.fConnected != FALSE, n});
+    di.dwSize = sizeof(di);
+    if (!bt.next_dev(f, &di)) break;
+  }
+  if (f) bt.dev_close(f);
+  return out;
+}
+// The Bluetooth link of the device at `mac` (12 hex digits) dropped on each radio, as a PS5 does
+// with a pad whose cable is plugged: its pairing stays. Says what each radio answered.
+std::string DropBluetooth(const std::string& mac) {
+  const BtApi& bt = Bt();
+  if (!bt.ok) return "no Bluetooth API (bthprops.cpl)";
+  uint64_t addr = std::stoull(mac, nullptr, 16);
+  constexpr DWORD kDisconnect = CTL_CODE(FILE_DEVICE_BLUETOOTH, 0x03, METHOD_BUFFERED, FILE_ANY_ACCESS);
+  BLUETOOTH_FIND_RADIO_PARAMS fp = {};
+  fp.dwSize = sizeof(fp);
+  HANDLE radio = nullptr;
+  HBLUETOOTH_RADIO_FIND f = bt.first_radio(&fp, &radio);
+  std::string said;
+  int radios = 0;
+  while (f && radio) {
+    DWORD got = 0;
+    const BOOL ok = DeviceIoControl(radio, kDisconnect, &addr, sizeof(addr), nullptr, 0, &got, nullptr);
+    said += fmt::format("{}radio {}: {}", radios ? ", " : "", radios + 1,
+                        ok ? std::string("dropped") : fmt::format("error {}", GetLastError()));
+    ++radios;
+    CloseHandle(radio);
+    radio = nullptr;
+    if (!bt.next_radio(f, &radio)) break;
+  }
+  if (f) bt.radio_close(f);
+  return radios ? said : "no Bluetooth radio";
+}
+
 void Main() {
   CoInitializeEx(nullptr, COINIT_MULTITHREADED);
   IMMDeviceEnumerator* en = nullptr;
@@ -301,7 +401,8 @@ void Main() {
   double motor_ph = 0.0;  // the body's motors on the coils: the 60 Hz phase, both coils in phase
   float prev_gain[pgr4_csp::kFams] = {};
   // A DualSense on USB and Bluetooth at once: true while it stays so (its coils then over
-  // Bluetooth, its USB endpoint not opened).
+  // Bluetooth, its USB endpoint not opened); with pgr4_haptics_native_bt_drop its Bluetooth link
+  // dropped first, every other Bluetooth device's state read before and after.
   const auto on_both = [&] {
     std::string mac = DualSenseOnBoth();
     {
@@ -314,12 +415,54 @@ void Main() {
       both_logged.clear();
       return false;
     }
-    if (mac != both_logged)
-      REXLOG_INFO("PGR4 haptics coils: the DualSense {} is linked over USB and Bluetooth at once; its "
-                  "voice coils ignore the USB audio then: served over Bluetooth",
-                  mac);
-    both_logged = mac;
-    return true;
+    if (!REXCVAR_GET(pgr4_haptics_native_bt_drop)) {
+      if (mac != both_logged)
+        REXLOG_INFO("PGR4 haptics coils: the DualSense {} is linked over USB and Bluetooth at once; "
+                    "its voice coils ignore the USB audio then: served over Bluetooth "
+                    "(pgr4_haptics_native_bt_drop off)",
+                    mac);
+      both_logged = mac;
+      return true;
+    }
+    const uint64_t addr = std::stoull(mac, nullptr, 16);
+    const std::vector<BtDev> before = BtDevices();
+    const std::string said = DropBluetooth(mac);
+    Sleep(1500);  // nothing streams meanwhile: checked before opening only
+    const std::vector<BtDev> after = BtDevices();
+    const std::string still = DualSenseOnBoth();
+    int pad_before = -1, pad_after = -1, others_before = 0, others_after = 0, lost = 0;
+    for (const BtDev& d : before) {
+      if (d.addr == addr) {
+        pad_before = d.connected;
+        continue;
+      }
+      others_before += d.connected;
+      bool now_on = false;
+      for (const BtDev& e : after)
+        if (e.addr == d.addr) now_on = e.connected;
+      if (d.connected && !now_on) ++lost;
+    }
+    for (const BtDev& d : after) {
+      if (d.addr == addr) pad_after = d.connected;
+      else others_after += d.connected;
+    }
+    {
+      std::lock_guard lock(g.m);
+      ++g.drops;
+      if (!still.empty()) ++g.drop_fails;
+      g.others_lost += lost;
+      g.drop_last = said;
+      g.both = still;
+    }
+    REXLOG_INFO("PGR4 haptics coils: the DualSense {} was linked over USB and Bluetooth at once: its "
+                "Bluetooth link dropped, as a PS5 does when its cable is plugged ({}); its Bluetooth "
+                "link {}->{}, its Bluetooth HID {}; other Bluetooth devices connected {} before, {} "
+                "after{}",
+                mac, said, pad_before, pad_after,
+                still.empty() ? "gone" : "still there: its coils over Bluetooth", others_before,
+                others_after, lost ? fmt::format(", {} LOST", lost) : "");
+    both_logged = still;
+    return !still.empty();
   };
   // The coils over Bluetooth: the pad's Bluetooth HID, its report, the sequence, the next report's
   // time, the 48 kHz signal kept for the filter (its last kBtTaps - 1 samples, then the new ones),
@@ -329,6 +472,7 @@ void Main() {
   uint32_t bt_seq = 0;
   double bt_next = 0.0, bt_ok_t = 0.0;
   std::vector<float> bt_buf[2];
+  uint32_t usb_seen = 0;  // rex::input::DualSenseUsbCount, as last handled
   // One report of 32 stereo frames written; true if it went through.
   const auto bt_write = [&](const int8_t* frames, double late_s) {
     std::fill(bt_rep.begin(), bt_rep.end(), 0);
@@ -402,6 +546,26 @@ void Main() {
       std::lock_guard lock(g.m);
       active = g.want_t >= 0.0 && now - g.want_t < 0.25;
       std::memcpy(gain, g.gain, sizeof(gain));
+    }
+    // A DualSense come over USB: its Bluetooth link dropped, the coils playing over it or not.
+    if (const uint32_t usb = rex::input::DualSenseUsbCount(); usb != usb_seen) {
+      usb_seen = usb;
+      if (REXCVAR_GET(pgr4_haptics_native_bt_drop) && !client) {
+        const bool playing = bt != nullptr;
+        if (bt) close();
+        const double t0 = Now();
+        const uint32_t drops = g.drops;  // changed on this thread alone
+        const bool both = on_both();
+        REXLOG_INFO("PGR4 haptics coils: a DualSense came over USB (arrival {}), its coils {}: {} "
+                    "({:.0f} ms)",
+                    usb, playing ? "playing over Bluetooth" : "not playing",
+                    both                  ? "still linked over Bluetooth"
+                    : g.drops != drops    ? "its Bluetooth link dropped"
+                                          : "not linked over Bluetooth, nothing to drop",
+                    (Now() - t0) * 1000.0);
+        fail_t = -10.0;  // its USB endpoint looked for at once
+        continue;
+      }
     }
     if (!active || !en) {
       if (client || bt) close();
@@ -754,6 +918,13 @@ void Want(int pad, const float* gain, double now) {
   if (g_started.compare_exchange_strong(expected, true)) std::thread(Main).detach();
 }
 
+void Watch() {
+  if (!rex::input::DualSenseUsbCount() || g_started.load(std::memory_order_relaxed)) return;
+  bool expected = false;
+  if (REXCVAR_GET(pgr4_haptics_native_bt_drop) && g_started.compare_exchange_strong(expected, true))
+    std::thread(Main).detach();
+}
+
 void Motors(int pad, uint16_t low, uint16_t high) {
   std::lock_guard lock(g.m);
   if (g.pad != pad) return;
@@ -777,8 +948,14 @@ std::string Probe(int pad, std::string& faults) {
   std::lock_guard lock(g.m);
   if (g.pad != pad) return "; coils: not asked for this pad";
   const std::string both = fmt::format(
-      ", USB+Bluetooth checks {} found {}{}, opened over Bluetooth on both links {}", g.both_checks,
-      g.both_found, g.both.empty() ? "" : " (" + g.both + ")", g.both_bt);
+      ", USB+Bluetooth checks {} found {}{}, opened over Bluetooth on both links {}, Bluetooth "
+      "dropped {} times (left there {}, other devices lost {}{})",
+      g.both_checks, g.both_found, g.both.empty() ? "" : " (" + g.both + ")", g.both_bt, g.drops,
+      g.drop_fails, g.others_lost, g.drop_last.empty() ? "" : "; last: " + g.drop_last);
+  if (g.drop_fails)
+    fault(fmt::format("Bluetooth link of the DualSense left there {} times ({})", g.drop_fails,
+                      g.drop_last));
+  if (g.others_lost) fault(fmt::format("{} other Bluetooth devices disconnected", g.others_lost));
   if (!g.found) {
     t = fmt::format("; coils: no usable endpoint ({}); endpoints: {}{}; Bluetooth: {}",
                     g.error.empty() ? "none named as a DualSense: Bluetooth or not plugged" : g.error,

@@ -14,7 +14,9 @@ on the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) and the D3D12 rende
 - **NVIDIA DLSS, AMD FSR and Intel XeSS**, with frame generation (DLSS multi frame generation
   also on RTX 40 cards).
 - **Ambient occlusion** (XeGTAO), **volumetric fog and lights**, **ENHANCED EFFECTS** and
-  **ENHANCED DETAILS** (more detail and draw distance), optional **HD textures**.
+  **ENHANCED DETAILS** (more detail and draw distance, up to ULTRA+), optional **HD textures**.
+- **Custom race**: 11 more race modes from the game's own events (a line of the CHEATS menu turns
+  them on) and 13 more weathers.
 - **Vibration rebuilt from the game's own physics and sounds**: DualSense adaptive triggers and
   haptics, Xbox impulse triggers; the original rumble is still there.
 - **Split screen**, horizontal or vertical, and **System Link** over a LAN or a VPN.

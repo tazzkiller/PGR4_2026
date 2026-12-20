@@ -12,6 +12,7 @@
 #include <imgui.h>
 #include <imgui_impl_dx12.h>
 
+#include <rex/filesystem.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
 
@@ -487,7 +488,7 @@ std::string SaveRendererSettings(bool upscaler_on) {
     std::ofstream out(path, std::ios::trunc);
     for (const std::string& line : file) out << line << '\n';
     status += std::string(status.empty() ? "" : "\n") +
-                    (out ? "Enregistre : " : "Echec de l'ecriture de ") + path.string();
+                    (out ? "Enregistre : " : "Echec de l'ecriture de ") + rex::path_text(path);
   }
   return status;
 }

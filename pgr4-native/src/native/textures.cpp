@@ -6,6 +6,7 @@
 #include "render_targets.h"  // DrawResolutionScale
 #include "rebuild_probe.h"  // development (08/12/2026): the pipeline rebuild timed
 
+#include <rex/filesystem.h>
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/pipeline/texture/util.h>
 #ifdef PGR4_TEXTURES_OFFLINE
@@ -480,7 +481,7 @@ struct TextureFiles {
   // Local change (pgr4 project): the guest ranges of the textures the folder replaces (not the
   // PlayStation ones), reloaded when the overlay's "the game without our changes" switches.
   std::vector<std::pair<uint32_t, uint32_t>> replaced;
-  std::unordered_map<std::string, std::vector<uint8_t>> loaded;  // by file
+  std::unordered_map<std::wstring, std::vector<uint8_t>> loaded;  // by file (its wide path)
   std::unordered_set<uint64_t> dumped;
 };
 TextureFiles& Files() {
@@ -702,18 +703,18 @@ HdFiles& Hd() {
               else if (e.kind == 2) areas_entry = s;
             }
             REXLOG_INFO("PGR4 native textures: {} HD texture(s) in {}", hd.files.size(),
-                        pack.string());
+                        rex::path_text(pack));
           }
         }
         if (hd.pack.empty())
-          REXLOG_WARN("PGR4 native textures: {} is not an HD pack", pack.string());
+          REXLOG_WARN("PGR4 native textures: {} is not an HD pack", rex::path_text(pack));
       }
     }
     const size_t packed = hd.files.size();
     std::error_code ec;
     for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
       if (e.path().extension() != ".dds") continue;
-      const std::string stem = e.path().stem().string();
+      const std::string stem = rex::path_text(e.path().stem());
       const bool normal = stem.size() == 18 && stem.ends_with("_n");
       uint64_t h = 0;
       if ((stem.size() == 16 || normal) &&
@@ -722,7 +723,7 @@ HdFiles& Hd() {
     }
     if (hd.files.size() != packed)
       REXLOG_INFO("PGR4 native textures: {} HD texture(s) with {}", hd.files.size(),
-                  dir.string());
+                  rex::path_text(dir));
     hd.area_names.clear();
     hd.area_textures.clear();
     hd.texture_areas.clear();
@@ -761,7 +762,7 @@ HdFiles& Hd() {
         hd.texture_areas[h].push_back(it->second);
       }
       REXLOG_INFO("PGR4 native textures: {} HD areas in {}, {} textures preloaded with each",
-                  hd.area_names.size(), (dir / "areas.tsv").string(), hd.always.size());
+                  hd.area_names.size(), rex::path_text(dir / "areas.tsv"), hd.always.size());
     }
   }
   return hd;
@@ -863,7 +864,7 @@ void ReplaceOrDump(const TextureKey& key, const GuestTextureMemory& guest,
                       std::unordered_map<uint64_t, std::filesystem::path>& into) {
       for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
         if (e.path().extension() != ".bin") continue;
-        const std::string stem = e.path().stem().string();
+        const std::string stem = rex::path_text(e.path().stem());
         uint64_t h = 0;
         if (std::from_chars(stem.data(), stem.data() + std::min<size_t>(stem.size(), 16), h, 16).ec ==
             std::errc())
@@ -876,7 +877,7 @@ void ReplaceOrDump(const TextureKey& key, const GuestTextureMemory& guest,
     }
     if (!files.replacements.empty() || !files.playstation.empty())
       REXLOG_INFO("PGR4 native textures: {} replacement(s) in {}, {} for PlayStation",
-                  files.replacements.size(), BesideExe(replace_dir).string(),
+                  files.replacements.size(), rex::path_text(BesideExe(replace_dir)),
                   files.playstation.size());
   }
   const uint64_t packed = PackedSize(footprints);
@@ -902,14 +903,15 @@ void ReplaceOrDump(const TextureKey& key, const GuestTextureMemory& guest,
         file = &it->second;
     }
   if (file) {
-    auto [data, fresh] = files.loaded.try_emplace(file->string());
+    // Keyed by the wide path: string() throws on a folder outside the ANSI code page (14/12/2026).
+    auto [data, fresh] = files.loaded.try_emplace(file->native());
     if (fresh) {
       std::ifstream in(*file, std::ios::binary);
       data->second.assign(std::istreambuf_iterator<char>(in), {});
     }
     if (data->second.size() != packed) {
       PGR4_LOG_FIRST(8, WARN, "PGR4 native textures: {} is {} bytes, the texture takes {}",
-                     file->string(), data->second.size(), packed);
+                     rex::path_text(*file), data->second.size(), packed);
       return;
     }
     const uint8_t* src = data->second.data();

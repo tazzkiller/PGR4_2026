@@ -31,6 +31,7 @@
 #include "streamline.h"
 #include "xess.h"  // local addition (11/12/2026, branch xe)
 
+#include <rex/filesystem.h>
 #include <rex/graphics/registers.h>
 #include <rex/kernel/xam/module.h>
 #include <rex/logging.h>
@@ -755,10 +756,10 @@ void NativeRenderer::SavePhotoPng(std::vector<uint8_t> rgb, uint32_t width, uint
                   src_x < float(scale) - 0.01f || src_y < float(scale) - 0.01f
                       ? ": the upscaler's input size, fewer pixels than the image"
                       : "",
-                  path.string(), ms, order);
+                  rex::path_text(path), ms, order);
     else
       REXLOG_WARN("PGR4 native photo: the PNG at the render scale could not be written to {}",
-                  path.string());
+                  rex::path_text(path));
   }).detach();
 }
 
@@ -1256,7 +1257,7 @@ void NativeRenderer::LoadShaderFamilies() {
     else if (name.rfind("vsSkinnedModel", 0) == 0) g_skin_vs.insert(hash);
   }
   REXLOG_INFO("PGR4 native profile: {} car and {} character vertex shaders from {}",
-              g_car_vs.size(), g_skin_vs.size(), path.string());
+              g_car_vs.size(), g_skin_vs.size(), rex::path_text(path));
 }
 
 int NativeRenderer::VsFamily(const DrawPrep* prep) {

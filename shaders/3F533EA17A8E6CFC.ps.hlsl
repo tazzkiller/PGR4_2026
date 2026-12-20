@@ -130,6 +130,9 @@ float4 Shade(XeInput i) {
 #if XE_INTERPOLATORS > 4
   r4 = i.r4;
 #endif
+#if defined(XE_PARAM_GEN_REG) && XE_PARAM_GEN_REG == 4
+  r4 = XeParamGen(i);  /* local change (20/12/2026): the side of the cloth, in x's sign */
+#endif
   float4 r5 = 0.0;
 #if XE_INTERPOLATORS > 5
   r5 = i.r5;

@@ -510,6 +510,8 @@ float3 XeCubeDirection(float3 stf) {{
 
 def main():
     src, dst = sys.argv[1], sys.argv[2]
+    # The register the game has PsParamGen in (the modification's param_gen_interpolator), if any.
+    param_gen = int(sys.argv[3]) if len(sys.argv) > 3 else -1
     text = open(src, encoding='latin-1').read()
     name = re.search(r'([0-9A-F]{16})', src).group(1)
     g = Gen()
@@ -548,6 +550,9 @@ float4 XeStacked{tf}(float3 uvw) {{ return 0.0; }}
         if r < 16:
             out.append(f'  float4 r{r} = 0.0;')
             out.append(f'#if XE_INTERPOLATORS > {r}\n  r{r} = i.r{r};\n#endif')
+            if param_gen == r:  # PsParamGen (shader_replace.cpp XeParamGen)
+                out.append(f'#if defined(XE_PARAM_GEN_REG) && XE_PARAM_GEN_REG == {r}\n'
+                           f'  r{r} = XeParamGen(i);\n#endif')
         else:
             out.append(f'  float4 r{r} = 0.0;')
     out += g.out

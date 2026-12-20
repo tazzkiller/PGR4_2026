@@ -45,6 +45,7 @@ add_executable(pgr4 WIN32
     src/pgr4_autopilot.cpp
     src/pgr4_freecam.cpp
     src/pgr4_audio_probe.cpp
+    src/pgr4_audio_stages.cpp
     "${PGR4_NATIVE_COMMON}/title_launch.cpp"
     "${PGR4_NATIVE_SRC}/pgr4_d3d_trace.cpp"
     ${PGR4_NATIVE_SOURCES}
@@ -177,8 +178,8 @@ target_compile_definitions(pgr4_launcher PRIVATE UNICODE _UNICODE
 target_compile_options(pgr4_launcher PRIVATE -Wno-c23-extensions)
 # Local change (05/12/2026): the release's version, the one its GitHub release is tagged with
 # (v<version>): the launcher compares it with the latest release's and offers that one when newer.
-# Raise it with each release (the title screen's "V1.83 (TAZZ)", src/pgr4_menu.cpp, is apart).
-set(PGR4_VERSION "1.83")
+# Raise it with each release (the title screen's "V1.90 (TAZZ)", src/pgr4_menu.cpp, is apart).
+set(PGR4_VERSION "1.90")
 target_compile_definitions(pgr4_launcher PRIVATE PGR4_VERSION="${PGR4_VERSION}")
 # The release's zip inflated with stb_image's zlib decoder (public domain, the SDK's copy).
 target_include_directories(pgr4_launcher PRIVATE "${PGR4_REXGLUE_SDK_SRC}/thirdparty/stb")

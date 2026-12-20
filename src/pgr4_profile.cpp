@@ -5,6 +5,7 @@
 // given to the profile at every launch, so the game creates its save with it.
 
 #include <fmt/format.h>
+#include <rex/filesystem.h>
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/runtime.h>
@@ -870,10 +871,14 @@ REXCVAR_DEFINE_BOOL(pgr4_log_fresh, true, "PGR4",
 void Pgr4FreshLog(rex::LogConfig& config) {
   const std::string file = REXCVAR_GET(log_file);
   if (file.empty() || !REXCVAR_GET(pgr4_log_fresh)) return;
-  std::filesystem::path path(file);
+  // The setting is UTF-8 text (rex::text_path, rex::path_text: utf8_paths, local change 14/12/2026).
+  std::filesystem::path path = rex::text_path(file);
   if (Pgr4Precompiling()) {
-    path = path.parent_path() / (path.stem().string() + "_precompile" + path.extension().string());
-    REXCVAR_SET(log_file, path.string());
+    std::filesystem::path name = path.stem();
+    name += "_precompile";
+    name += path.extension();
+    path = path.parent_path() / name;
+    REXCVAR_SET(log_file, rex::path_text(path));
   }
   config.log_file = path;
   std::error_code ec;

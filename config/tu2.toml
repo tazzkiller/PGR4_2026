@@ -555,3 +555,18 @@ address = 0x825E2A78  # ori r10,r10,1359
 name = "Pgr4VibrationOptionHook"
 registers = ["r11", "f1"]
 after_instruction = true
+
+# Ultra+ (local addition, pgr4_scenery_no_fade, src/pgr4_hooks.cpp): the limit of each object of the
+# scenery's second list (lamps, banners, small props), depth / s against its w. The two loops of
+# sub_8238A378.
+[[midasm_hook]]
+address = 0x8238AB84  # vmsum4fp128 v31,v0,v123 (loop 0x8238AB40)
+name = "Pgr4HungEntryPlaneHook"
+registers = ["r30", "v31", "f30", "v113", "v118", "v119", "v120", "v121", "v122"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x8238AE74  # vmsum4fp128 v31,v0,v123 (loop 0x8238AE30)
+name = "Pgr4HungEntryPlaneHook"
+registers = ["r30", "v31", "f30", "v113", "v118", "v119", "v120", "v121", "v122"]
+after_instruction = true

@@ -1318,6 +1318,15 @@ bool TakePop(float& peak, double& span_s) {
   span_s = double(uint32_t(v)) * 1e-6;
   return true;
 }
+// For the sound's stages probe (pgr4_audio_stages.cpp), read only: the sound instance of a pad's
+// vehicle by the game's own link, 0 for none.
+uint32_t PadSoundInstance(const uint8_t* base, int pad) {
+  if (pad < 0 || pad >= kSlots) return 0;
+  const uint32_t root = U32(base, 0x82A236D8u);
+  const uint32_t sys = Ok(root) ? U32(base, root + 0x2820u + 0x420u) : 0;
+  const Link l = Resolve(base, sys, g_pad_vehicle[pad].load(std::memory_order_relaxed));
+  return l.state == kLnOk ? l.inst : 0;
+}
 void SetPadVehicle(int pad, uint32_t vehicle) {
   if (pad >= 0 && pad < kSlots) g_pad_vehicle[pad].store(vehicle, std::memory_order_relaxed);
 }
@@ -1730,6 +1739,8 @@ std::string ProbeText(std::string& faults, bool moving) {
 }
 
 }  // namespace pgr4_csp
+
+uint32_t Pgr4PadSoundInstance(const uint8_t* base, int pad) { return pgr4_csp::PadSoundInstance(base, pad); }
 
 REX_HOOK_RAW(sub_82803D88) { pgr4_csp::OnRenderAll(ctx, base); }
 REX_HOOK_RAW(sub_827FD768) { pgr4_csp::OnMixer<5>(ctx, base, __imp__sub_827FD768); }

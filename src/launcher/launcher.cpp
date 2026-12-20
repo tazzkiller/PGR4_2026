@@ -3358,7 +3358,7 @@ std::unordered_set<uint64_t> RecordedPipelines() {
   // The base list shipped beside the launcher (every city's), then the player's own.
   std::vector<fs::path> files = {g_dir / "pipelines_base.bin"};
   for (const auto& entry : fs::directory_iterator(CacheDir(), ec))
-    if (entry.is_directory(ec) && entry.path().filename().string().rfind("pgr4-native", 0) == 0)
+    if (entry.is_directory(ec) && entry.path().filename().native().rfind(L"pgr4-native", 0) == 0)
       files.push_back(entry.path() / "pipelines.bin");
   for (const fs::path& file : files) {
     std::ifstream in(file, std::ios::binary);
