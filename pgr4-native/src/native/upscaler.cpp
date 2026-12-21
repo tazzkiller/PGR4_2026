@@ -5,6 +5,7 @@
 #include "frame_dump.h"
 #include "frame_generation.h"
 #include "log.h"
+#include "neural_rendering.h"
 #include "streamline.h"
 #include "xess.h"
 
@@ -120,8 +121,8 @@ REXCVAR_DEFINE_STRING(pgr4_native_dlss_preset, "E", "PGR4 native",
                       "DLSS Super Resolution's preset: E (the project's choice, CNN, any mode), "
                       "default (NVIDIA's for the mode) or a letter: "
                       "J, K (transformer, DLAA/Quality/Balanced default), L (Ultra Performance "
-                      "default), M (Performance default)")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+                      "default), M (Performance default). Changed live: DLSS made again at the "
+                      "next frame (EvaluateDlss)");
 // Local change (pgr4 project): DLSS's jitter offset is the draws' jitter times this (1 or -1):
 // Streamline's docs give no sign convention.
 REXCVAR_DEFINE_INT32(pgr4_native_dlss_jitter_sign, 1, "PGR4 native",
@@ -1305,6 +1306,13 @@ RenderTarget* Upscaler::Upscale(ID3D12GraphicsCommandList* list, RenderTargets& 
   reactive_ = reactive;
 
   if (dlss_) {
+    // Local change (21/12/2026, pgr4_native_dlss5_before_upscale): DLSS 5 over the scene DLSS takes.
+    if (neural_ && neural_->Before()) {
+      ID3D12Resource* const guide = FloatDepth(list, depth);
+      if (guide == dlss_depth_.Get())
+        neural_->ApplyBefore(list, input_.Get(), guide, motion_.Get(), render_width_, render_height_,
+                             reset_, neural_timer_);
+    }
     if (!EvaluateDlss(list, depth)) return nullptr;
   } else if (xess_) {
     if (!EvaluateXess(list, depth)) return nullptr;  // local addition (branch xe)
@@ -1387,10 +1395,24 @@ RenderTarget* Upscaler::Upscale(ID3D12GraphicsCommandList* list, RenderTargets& 
             float(render_width_) / float(OutputWidth()),
             float(render_height_) / float(OutputHeight()), OutputWidth(), OutputHeight());
   }
+  upscaled_reset_ = reset_;  // local change (20/12/2026, frame_guides)
   reset_ = false;
   upscaled_ = true;
   output_.guest_format = color->guest_format;
   return &output_;
+}
+
+Upscaler::FrameGuides Upscaler::frame_guides() const {
+  FrameGuides g;
+  if (!dlss_ || !upscaled_ || upscaled_frame_ != frame_ || !dlss_depth_ ||
+      dlss_depth_state_ != kInputState || motion_state_ != kInputState)
+    return g;
+  g.depth = dlss_depth_.Get();
+  g.motion = motion_.Get();
+  g.width = render_width_;
+  g.height = render_height_;
+  g.reset = upscaled_reset_;
+  return g;
 }
 
 void Upscaler::Sharpen(ID3D12GraphicsCommandList* list) {
@@ -1399,6 +1421,9 @@ void Upscaler::Sharpen(ID3D12GraphicsCommandList* list) {
             : xess_ ? REXCVAR_GET(pgr4_native_sharpen_xess)
                     : REXCVAR_GET(pgr4_native_sharpen_fsr));
   if (!sharpen_pso_ || strength <= 0.0f) return;
+  // Local change (Tazz): under DLSS 5's image too (21/12/2026; left out on 20/12/2026).
+  if (NeuralRendering::SharpeningOut()) return;
+  NeuralRendering::CountOther(/*sharpening=*/true);
   const D3D12_RESOURCE_DESC od = output_.resource->GetDesc();
   if (sharpen_src_) {
     const D3D12_RESOURCE_DESC sd = sharpen_src_->GetDesc();

@@ -4335,7 +4335,17 @@ REX_HOOK_RAW(sub_823FEBF8) {
 REXCVAR_DEFINE_BOOL(pgr4_crowd_flags_far, true, "PGR4",
                     "Ultra+: the spectators' flags drawn as far as the spectators (false: they show up when "
                     "the spectators turn 3D)");
+// Local change (20/12/2026, Tazz: « quand la voiture s'approchait de la foule elle disparaissait à certains
+// endroits »). What the spectators hold other than a cloth flag (entry bit 2, sub_823E1A20) goes through
+// sub_823FD7D0 into the pass's list of the 3D spectators themselves (renderer +0x22A0, count +0x22A4, emptied
+// by sub_823FE980), whose place is its number modulo 880: past 880 ours, written last, replaced the first
+// ones, the game's 3D spectators (1131 seen in Las Vegas; 779 at most without ours). Now ours only take the
+// places left, there and in the list of their meshes that sub_823FDCA8 makes of it (+0x26C4, modulo 7040).
+REXCVAR_DEFINE_BOOL(pgr4_crowd_flags_keep_crowd, true, "PGR4",
+                    "Ultra+: what the distant spectators hold takes only the places the game's crowd leaves in "
+                    "its lists (false: past them it replaces the nearest spectators)");
 namespace {
+constexpr uint32_t kCrowdList = 0x22A0, kCrowdListCount = 0x22A4, kCrowdPlaces = 880, kCrowdMeshes = 7040;
 constexpr uint32_t kFlagPool = 500, kFlagEntry = 92, kFlagFree = 46000, kFlagManager = 49536, kFlagBlock = 64;
 constexpr uint32_t kFlagData = 49528;          // the manager's crowd data
 constexpr uint32_t kFlagCount = 0x380D0;       // the renderer's flags of the pass, 500 at most (sub_823FD840)
@@ -4352,11 +4362,20 @@ struct FarFlagProbe {
   uint64_t passes = 0, on = 0, silhouettes = 0, holders = 0, loaded = 0, ours = 0, game = 0, added = 0;
   uint64_t no_room = 0, no_copy = 0;
   uint32_t most = 0, list = 0;
+  uint32_t game_list = 0, game_meshes = 0, meshes = 0;        // the most in a pass: the game's, then with ours
+  uint64_t game_over = 0, replaced = 0, dropped = 0, cut = 0;  // passes; places; ours left out, by either list
+  uint64_t vanished = 0;                                       // near blocks no longer drawn, in view
+  uint32_t vanished_block = 0, vanished_people = 0, vanished_cell = 0;
+  float vanished_m = 0.0f;
   float farthest = 0.0f;
   double ms = 0.0, ms_max = 0.0;
   std::chrono::steady_clock::time_point last{};
 } g_far_probe;  // the crowd's draw thread
 thread_local bool t_far_flags = false;
+thread_local bool t_far_adding = false;    // ours being added: no place past the list's 880
+thread_local uint32_t t_far_dropped = 0;
+thread_local std::vector<uint8_t> t_near_drawn;  // the probe's: by block, drawn near in the last pass
+thread_local uint32_t t_near_layout = 0;
 thread_local std::vector<uint32_t> t_far_blocks;  // the pass's blocks drawn as silhouettes
 void FlagPut32(uint8_t* base, uint32_t a, uint32_t v) {
   for (int i = 0; i < 4; ++i) base[a + i] = uint8_t(v >> (24 - 8 * i));
@@ -4369,12 +4388,446 @@ uint32_t FarFlagsData(const uint8_t* base, uint32_t manager) {  // 0: the crowd'
   const uint32_t d = manager ? Be32(base, manager + kFlagData) : 0, r = d ? Be32(base, d + 520) : 0;
   return r ? Be32(base, r + 24) & ~3u : 0;  // sub_822B3488
 }
+// The meshes sub_823FDCA8 will list for a place of the crowd's list, at most (it leaves some out by a mask).
+uint32_t CrowdMeshes(const uint8_t* base, uint32_t renderer, uint32_t place) {
+  const uint32_t r = Be32(base, renderer + kCrowdList) + (place % kCrowdPlaces) * 0x80;
+  const uint32_t word = Be32(base, r + 0x78), level = (word >> 13 & 0xFF) / 3;
+  uint32_t n = 0;
+  for (uint32_t k = 0; k < (word >> 29 & 3); ++k) {
+    if ((word >> 12 & 1) && k == 2 && level >= 3) continue;
+    const uint32_t model = Be32(base, r + 0x68 + 4 * k);
+    const uint32_t levels = model ? Be32(base, model + 0x38) : 0;
+    if (!levels) continue;
+    n += Be32(base, Be32(base, model + 0x3C) + std::min(level, levels - 1) * 0x28 + 0x18);
+  }
+  return n;
+}
+// The probe: a block of spectators drawn within the game's own 3D distance (25 over the camera's scale) in
+// the last pass, still in the camera's view (sub_823E3FA0's six planes) but no longer in the list of the
+// blocks seen from the camera's cell: the game's own list makes it vanish.
+void NearCrowdProbe(const uint8_t* base, uint32_t layout, uint32_t camera, uint32_t drawing, FarFlagProbe& p) {
+  const uint32_t blocks = Be32(base, layout + 32), count = Be32(base, layout + 28);
+  if (!blocks || !count || count > 65536) return;
+  if (t_near_layout != layout || t_near_drawn.size() != count) {
+    t_near_layout = layout;
+    t_near_drawn.assign(count, 0);
+  }
+  const int32_t cell = int32_t(Be32(base, drawing + 36));
+  const uint32_t seen = cell < 0 || cell >= int32_t(Be32(base, layout))
+                            ? Be32(base, layout + 16)
+                            : Be32(base, layout + 4) * uint32_t(cell) + Be32(base, layout + 8);
+  const float scale = BeF(base + camera + 108);
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t b = blocks + i * kFlagBlock;
+    float mid[3], half[3], d2 = 0.0f;
+    for (uint32_t k = 0; k < 3; ++k) {
+      const float lo = BeF(base + b + 24 + 4 * k), hi = BeF(base + b + 36 + 4 * k);
+      const float eye = BeF(base + camera + 96 + 4 * k), x = std::max({lo - eye, eye - hi, 0.0f});
+      mid[k] = 0.5f * (lo + hi), half[k] = 0.5f * (hi - lo), d2 += x * x;
+    }
+    const float d = std::sqrt(d2);
+    bool in_view = d * scale < 25.0f;
+    for (uint32_t plane = 0; in_view && plane < 6; ++plane) {
+      float at = BeF(base + camera + plane * 16 + 12), reach = 0.0f;
+      for (uint32_t k = 0; k < 3; ++k) {
+        const float n = BeF(base + camera + plane * 16 + 4 * k);
+        at += n * mid[k], reach += std::fabs(n) * half[k];
+      }
+      in_view = at >= -reach;
+    }
+    const bool listed = base[seen + (i >> 3)] >> (i & 7) & 1;
+    if (in_view && !listed && t_near_drawn[i]) {
+      ++p.vanished;
+      p.vanished_block = i, p.vanished_m = d, p.vanished_cell = uint32_t(cell);
+      p.vanished_people = Be32(base, b + 48) >> 5 & 0x1FF;
+    }
+    t_near_drawn[i] = in_view && listed;
+  }
+}
 }  // namespace
+REX_EXTERN(__imp__sub_823FD7D0);
+REX_HOOK_RAW(sub_823FD7D0) {  // r3 the renderer, r4 what takes a place in the crowd's list
+  if (t_far_adding && Be32(base, ctx.r3.u32 + kCrowdListCount) >= kCrowdPlaces) {
+    ++t_far_dropped;
+    return;
+  }
+  __imp__sub_823FD7D0(ctx, base);
+}
+// --- Development (21/12/2026, Tazz: « le jeu alterne en permanence sur certaines parties de la foule
+// entre foule 2D et 3D », with the game's 3D radius too): each block of spectators, each render of each
+// camera, drawn 3D (sub_823E8548 from sub_82404ED8, return 0x824050FC) or as sprites (sub_823FC1B0,
+// return 0x82405128; r10 bit 0x80 there is the game's "d < radius x 10" test the 3D branch reads), and
+// after each load pass (sub_823E3880, which ran only if it called sub_824045D0) its loaded bit
+// (block +52 bit 3) under the budgets (crowd +528/+536 people used/most, +532/+540 objects). A block
+// drawn 3D in a camera's render and as sprites in its next one (or the reverse) is a flip; a block that
+// flips twice or more in 2 s is a FAULT, with why: as sprites inside the 3D distance (not loaded: the
+// load pass) or outside it (the distance x the camera's scale +0x6C crossing radius x 10).
+REXCVAR_DEFINE_BOOL(pgr4_crowd_load_nearest, true, "PGR4",
+                    "The crowds' load pass takes the blocks of each distance class nearest first (false: the "
+                    "game's order, the blocks' numbers: near the budget, blocks turn 3D and back again as the "
+                    "camera moves)");
+// Local change (21/12/2026, the probe's « PGR4 crowd load pass » lines of 01:17-01:19: every 2 s while moving,
+// and at rest, passes « freeing for nothing », e.g. block 11 (29 objects) refused at 76 m after freeing blocks
+// 13 and 25 each pass, budgets unchanged). sub_823E3880 frees the least recently seen blocks (+656) one by one
+// until the block it meets fits; when none is left to free (the cursor reaches +648) and it still does not
+// fit, it refuses it and stops the pass, but what it freed stays freed: those blocks turn to sprites, come
+// back at a later pass, and are freed again. Before the pass runs, the same loop is played on a copy (the
+// game's own lists, budgets and tests, nothing else): when it would end that way, the classes are cut just
+// before that block for this pass, so the pass stops where the game's would, without the frees that could
+// not make room. The cut is undone as soon as the pass returns. One view only, as pgr4_crowd_load_nearest.
+REXCVAR_DEFINE_BOOL(pgr4_crowd_load_no_vain_frees, true, "PGR4",
+                    "The crowds' load pass no longer frees blocks for a block it then refuses anyway (false: the "
+                    "game's, those blocks turn to sprites and back again)");
+namespace {
+uint64_t g_flip_reordered = 0;  // the probe's: classes whose order changed, this window
+std::atomic<uint64_t> g_flip_cut{0};  // the probe's: passes cut before a block refused after freeing for nothing
+thread_local uint32_t t_cut_addr = 0, t_cut_value = 0, t_cut_class = 26;
+thread_local uint32_t t_cut_heads[26] = {};
+// Plays sub_823E3880's loop (asm 0x823E3900-0x823E3B18) on a copy; true and the lists cut when it would
+// refuse a block after freeing blocks for it.
+bool CrowdCutVainFrees(uint8_t* base, uint32_t crowd) {
+  const uint32_t sentinel = crowd + 648;
+  std::unordered_map<uint32_t, std::pair<uint32_t, uint32_t>> link;  // block -> (+8 previous, +12 next)
+  uint32_t guard = 0;
+  for (uint32_t b = Be32(base, sentinel + 12);; b = Be32(base, b + 12)) {
+    link[b] = {Be32(base, b + 8), Be32(base, b + 12)};
+    if (b == sentinel) break;
+    if (!b || ++guard > 8192) return false;
+  }
+  link[sentinel] = {Be32(base, sentinel + 8), Be32(base, sentinel + 12)};
+  const auto unlink = [&](uint32_t b) {
+    const auto [prev, next] = link[b];
+    link[prev].second = next, link[next].first = prev;
+  };
+  const auto insert_before = [&](uint32_t b, uint32_t c) {
+    const uint32_t prev = link[c].first;
+    link[b] = {prev, c}, link[prev].second = b, link[c].first = b;
+  };
+  std::unordered_map<uint32_t, bool> loaded;
+  const auto is_loaded = [&](uint32_t b) {
+    const auto it = loaded.find(b);
+    return it != loaded.end() ? it->second : bool(Be32(base, b + 52) >> 3 & 1);
+  };
+  const auto people = [&](uint32_t b) { return Be32(base, b + 48) >> 5 & 0x1FF; };
+  const auto objects = [&](uint32_t b) { return Be32(base, b + 52) >> 23; };
+  const auto left = [](uint32_t used, uint32_t max) { return used > max ? 0u : max - used; };
+  uint32_t used_p = Be32(base, crowd + 528), used_o = Be32(base, crowd + 532);
+  const uint32_t max_p = Be32(base, crowd + 536), max_o = Be32(base, crowd + 540);
+  uint32_t cursor = Be32(base, crowd + 660);
+  for (uint32_t c = 0; c < 26; ++c) {
+    uint32_t holder = crowd + 544 + 4 * c;
+    guard = 0;
+    for (uint32_t b = Be32(base, holder); b; holder = b + 4, b = Be32(base, holder)) {
+      if (++guard > 8192) return false;
+      if (is_loaded(b)) {
+        if (!link.count(b)) return false;
+        if (b == cursor) cursor = link[b].second;
+        unlink(b), insert_before(b, cursor);
+        continue;
+      }
+      bool freed = false;
+      while (left(used_p, max_p) < people(b) || left(used_o, max_o) < objects(b)) {
+        if (cursor == sentinel) break;
+        const uint32_t t = link[sentinel].first;
+        if (t == cursor) cursor = sentinel;
+        used_p -= people(t), used_o -= objects(t);
+        loaded[t] = false;
+        unlink(t);
+        freed = true;
+      }
+      if (left(used_p, max_p) >= people(b) && left(used_o, max_o) >= objects(b)) {
+        loaded[b] = true;
+        used_p += people(b), used_o += objects(b);
+        insert_before(b, cursor);
+        continue;
+      }
+      if (!freed) return false;  // refused with nothing freed: the game's pass as it is
+      t_cut_addr = holder, t_cut_value = b, t_cut_class = c;
+      FlagPut32(base, holder, 0);
+      for (uint32_t k = c + 1; k < 26; ++k) {
+        t_cut_heads[k] = Be32(base, crowd + 544 + 4 * k);
+        FlagPut32(base, crowd + 544 + 4 * k, 0);
+      }
+      return true;
+    }
+  }
+  return false;
+}
+void CrowdUncut(uint8_t* base, uint32_t crowd) {
+  if (!t_cut_addr) return;
+  FlagPut32(base, t_cut_addr, t_cut_value);
+  for (uint32_t k = t_cut_class + 1; k < 26; ++k) FlagPut32(base, crowd + 544 + 4 * k, t_cut_heads[k]);
+  t_cut_addr = 0, t_cut_class = 26;
+}
+}
+bool CrowdCounted();
+// The 3D/2D and load pass probes (21/12/2026): their inquiry is over (Tazz: « on oublie pour le moment »),
+// so they are off; development only, back on with this switch for a new inquiry.
+REXCVAR_DEFINE_BOOL(pgr4_crowd_flip_probe, false, "PGR4",
+                    "Development: the crowds' 3D/2D and load pass probes (lines PGR4 crowd 3D/2D, load pass)");
+bool CrowdFlipProbed() {
+  return REXCVAR_GET(pgr4_crowd_flip_probe) && g_pgr4_dev.load(std::memory_order_relaxed);
+}
+namespace {
+struct CrowdFlipBlock {
+  uint8_t kind = 0;  // in its last render: 1 sprites, 2 3D
+  uint64_t render = 0;
+  uint32_t flips = 0, to3d = 0, to2d = 0, sprites_in = 0, sprites_out = 0, people = 0, index = 0;
+  float d_min = 1e9f, d_max = 0.0f;
+};
+struct CrowdFlipProbe {
+  std::mutex m;
+  std::map<std::pair<uint32_t, uint32_t>, CrowdFlipBlock> st;  // (camera, block)
+  std::unordered_map<uint32_t, uint64_t> cam_prev;              // camera -> its previous render
+  std::unordered_map<uint32_t, uint8_t> loaded;                 // block -> loaded after the last pass
+  std::unordered_map<uint32_t, uint32_t> load_toggles;          // block -> loaded bit changes, this window
+  uint64_t renders = 0, calls = 0, passes = 0;
+  uint32_t used_a = 0, max_a = 0, used_b = 0, max_b = 0, listed = 0, refused = 0, cams = 0;
+  float scale_min = 1e9f, scale_max = 0.0f;
+  // The load pass's own work (sub_823E8778 loads a block, sub_823E8A20 frees one, both from sub_823E3880):
+  // frees after its last load were made for a block it then refused, for nothing.
+  uint64_t pass_loads = 0, pass_frees = 0, wasted_passes = 0, wasted_frees = 0, inverted_passes = 0;
+  std::string wasted_last;
+  std::chrono::steady_clock::time_point last{};
+};
+CrowdFlipProbe g_flip;
+struct CrowdPassEvent {
+  uint32_t block;
+  bool load;
+};
+thread_local bool t_pass_in = false;
+thread_local std::vector<CrowdPassEvent> t_pass_events;
+std::atomic<uint64_t> g_flip_renders{0};
+thread_local uint32_t t_flip_cam = 0, t_flip_layout = 0;
+thread_local uint64_t t_flip_render = 0, t_flip_prev = 0;
+thread_local bool t_flip_pass_ran = false;
+void CrowdFlipDrawn(const uint8_t* base, uint32_t block, uint8_t kind, bool in_radius) {
+  const uint32_t cam = t_flip_cam, layout = t_flip_layout;
+  float d2 = 0.0f;
+  for (uint32_t k = 0; k < 3; ++k) {
+    const float lo = BeF(base + block + 24 + 4 * k), hi = BeF(base + block + 36 + 4 * k);
+    const float eye = BeF(base + cam + 96 + 4 * k), x = std::max({lo - eye, eye - hi, 0.0f});
+    d2 += x * x;
+  }
+  const float d = std::sqrt(d2);
+  CrowdFlipProbe& p = g_flip;
+  std::lock_guard lock(p.m);
+  CrowdFlipBlock& b = p.st[{cam, block}];
+  if (b.render == t_flip_prev && t_flip_prev && b.kind && b.kind != kind) {
+    ++b.flips;
+    ++(kind == 2 ? b.to3d : b.to2d);
+  }
+  b.kind = kind, b.render = t_flip_render;
+  if (kind == 1) ++(in_radius ? b.sprites_in : b.sprites_out);
+  b.d_min = std::min(b.d_min, d), b.d_max = std::max(b.d_max, d);
+  b.people = Be32(base, block + 48) >> 5 & 0x1FF;
+  const uint32_t blocks = Be32(base, layout + 32);
+  b.index = block >= blocks ? (block - blocks) / kFlagBlock : 0xFFFFFFFFu;
+}
+// After the game's draw of a camera's render: the summary every 2 s.
+void CrowdFlipSummary(const uint8_t* base, uint32_t cam) {
+  CrowdFlipProbe& p = g_flip;
+  std::lock_guard lock(p.m);
+  ++p.renders;
+  const float scale = BeF(base + cam + 108);
+  p.scale_min = std::min(p.scale_min, scale), p.scale_max = std::max(p.scale_max, scale);
+  const auto now = std::chrono::steady_clock::now();
+  if (now - p.last < std::chrono::seconds(2)) return;
+  uint32_t flipping = 0, drawn3d = 0, drawn2d = 0;
+  uint64_t to3d = 0, to2d = 0;
+  const CrowdFlipBlock* worst = nullptr;
+  uint32_t worst_cam = 0, worst_block = 0;
+  for (auto& [key, b] : p.st) {
+    to3d += b.to3d, to2d += b.to2d;
+    if (b.flips >= 2) ++flipping;
+    if (b.render == t_flip_render) ++(b.kind == 2 ? drawn3d : drawn2d);
+    if (!worst || b.flips > worst->flips) worst = &b, worst_cam = key.first, worst_block = key.second;
+  }
+  uint32_t toggling = 0, worst_toggles = 0;
+  for (auto& [blk, n] : p.load_toggles) toggling += n >= 2, worst_toggles = std::max(worst_toggles, n);
+  REXLOG_INFO("PGR4 crowd load pass{}: pgr4_crowd_load_no_vain_frees {} (passes cut {}), loads {} frees {}, passes "
+              "freeing for nothing {} (blocks freed for nothing {}), passes leaving a nearer block refused and a "
+              "farther one loaded {}{}",
+              p.wasted_passes ? " FAULT" : "", REXCVAR_GET(pgr4_crowd_load_no_vain_frees), g_flip_cut.exchange(0),
+              p.pass_loads, p.pass_frees, p.wasted_passes, p.wasted_frees,
+              p.inverted_passes, p.wasted_last.empty() ? std::string() : "; last: " + p.wasted_last);
+  p.pass_loads = p.pass_frees = p.wasted_passes = p.wasted_frees = p.inverted_passes = 0;
+  p.wasted_last.clear();
+  const uint32_t wt = worst ? p.load_toggles[worst_block] : 0;
+  REXLOG_INFO(
+      "PGR4 crowd 3D/2D{}: pgr4_crowd_load_nearest {} (classes reordered {}), renders {}, load passes {} (calls {}), budgets: people {}/{}, objects {}/{}, blocks "
+      "listed {} refused {} (last pass, {} views); camera scale {:.3f}-{:.3f}; this render 3D {} sprites {}; "
+      "flips 2D->3D {} 3D->2D {}, blocks flipping 2+ times {}, blocks whose loaded bit changed 2+ times {} (most {})"
+      "{}",
+      flipping ? " FAULT" : "", REXCVAR_GET(pgr4_crowd_load_nearest), g_flip_reordered, p.renders, p.passes, p.calls, p.used_a, p.max_a, p.used_b, p.max_b, p.listed,
+      p.refused, p.cams, p.scale_min, p.scale_max, drawn3d, drawn2d, to3d, to2d, flipping, toggling, worst_toggles,
+      worst && worst->flips
+          ? fmt::format("; worst: block {} ({} people) camera {:08X}, flips {} (to 3D {}, to 2D {}), as sprites "
+                        "inside the 3D distance {} outside {}, {:.0f}-{:.0f} m, its loaded bit changed {} times",
+                        int32_t(worst->index), worst->people, worst_cam, worst->flips, worst->to3d, worst->to2d,
+                        worst->sprites_in, worst->sprites_out, worst->d_min, worst->d_max, wt)
+          : std::string());
+  for (auto it = p.st.begin(); it != p.st.end();) {
+    CrowdFlipBlock& b = it->second;
+    if (b.render + 600 < t_flip_render) {
+      it = p.st.erase(it);
+      continue;
+    }
+    b.flips = b.to3d = b.to2d = b.sprites_in = b.sprites_out = 0;
+    b.d_min = 1e9f, b.d_max = 0.0f;
+    ++it;
+  }
+  p.load_toggles.clear();
+  g_flip_reordered = 0;
+  p.renders = p.calls = p.passes = 0;
+  p.scale_min = 1e9f, p.scale_max = 0.0f;
+  p.last = now;
+}
+}  // namespace
+// Local change (21/12/2026, Tazz: « le jeu alterne en permanence sur certaines parties de la foule entre
+// foule 2D et 3D »). The load pass (sub_823E3880) makes the blocks it sees 3D nearest first, until the
+// budgets (330 people, 500 objects) are full; a block that does not fit takes the room of the least recently
+// seen ones (the list's tail, crowd +656), which are often seen blocks farther on not yet passed. "Nearest"
+// is a class: sub_824045D0 -> sub_823E3EE8 puts each block at the head of its class (crowd +544, 26 classes,
+// floor(distance x a + b), sub_823E3D50: distance from each camera's eye, crowd +112 + 128 x camera, to the
+// block's box +24/+36), in the blocks' order, so in a class the order is the blocks' numbers backwards, not
+// their distance. Two blocks near the budget's edge swap their order each time one crosses into another
+// class and back into the same one, and each swap takes one's room for the other: blocks loaded and freed
+// again and again while the camera moves (the probe, 21/12 01:04: a block 14 times in 2 s, objects 465 to
+// 497 of 500), never at rest. Each class's blocks are now in the order of that same distance, the game's
+// own measure: two blocks swap only when they really pass each other. One view only (the game's class takes
+// the nearest of the views that see the block; with one, it is that distance).
+void CrowdLoadNearest(uint8_t* base, uint32_t crowd);
+REX_EXTERN(__imp__sub_824045D0);
+REX_HOOK_RAW(sub_824045D0) {  // r3 the layout, r4 the crowd: its classes of seen blocks (crowd +544)
+  t_flip_pass_ran = true;  // only sub_823E3880 calls it (who.py), once its checks have passed
+  const uint32_t crowd = ctx.r4.u32;
+  __imp__sub_824045D0(ctx, base);
+  if (!crowd || Be32(base, crowd + 512) != 1) return;
+  CrowdLoadNearest(base, crowd);
+  if (REXCVAR_GET(pgr4_crowd_load_no_vain_frees) && CrowdCutVainFrees(base, crowd)) ++g_flip_cut;
+}
+void CrowdLoadNearest(uint8_t* base, uint32_t crowd) {
+  if (!REXCVAR_GET(pgr4_crowd_load_nearest)) return;
+  float eye[3];
+  for (uint32_t k = 0; k < 3; ++k) eye[k] = BeF(base + crowd + 112 + 4 * k);
+  std::vector<std::pair<float, uint32_t>> blocks;
+  for (uint32_t c = 0; c < 26; ++c) {
+    const uint32_t head = crowd + 544 + 4 * c;
+    blocks.clear();
+    for (uint32_t b = Be32(base, head), guard = 0; b && guard < 8192; b = Be32(base, b + 4), ++guard) {
+      float d2 = 0.0f;
+      for (uint32_t k = 0; k < 3; ++k) {
+        const float lo = BeF(base + b + 24 + 4 * k), hi = BeF(base + b + 36 + 4 * k);
+        const float x = eye[k] - std::clamp(eye[k], lo, hi);
+        d2 += x * x;
+      }
+      blocks.push_back({d2, b});
+    }
+    if (blocks.size() < 2) continue;
+    const bool sorted = std::is_sorted(blocks.begin(), blocks.end(),
+                                       [](const auto& a, const auto& b) { return a.first < b.first; });
+    if (sorted) continue;
+    std::stable_sort(blocks.begin(), blocks.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+    FlagPut32(base, head, blocks[0].second);
+    for (size_t i = 0; i < blocks.size(); ++i)
+      FlagPut32(base, blocks[i].second + 4, i + 1 < blocks.size() ? blocks[i + 1].second : 0);
+    ++g_flip_reordered;
+  }
+}
+REX_EXTERN(__imp__sub_823E8548);
+REX_HOOK_RAW(sub_823E8548) {  // r4 a block drawn 3D (from sub_82404ED8: return 0x824050FC)
+  if (t_flip_cam && uint32_t(ctx.lr) == 0x824050FC) CrowdFlipDrawn(base, ctx.r4.u32, 2, true);
+  __imp__sub_823E8548(ctx, base);
+}
+REX_EXTERN(__imp__sub_823E8A20);
+REX_HOOK_RAW(sub_823E8A20) {  // r4 a block whose people are freed (from sub_823E3880: making room)
+  if (t_pass_in) t_pass_events.push_back({ctx.r4.u32, false});
+  __imp__sub_823E8A20(ctx, base);
+}
+REX_EXTERN(__imp__sub_823E8778);
+REX_HOOK_RAW(sub_823E8778) {  // r4 a block whose people are made (from sub_823E3880: it fits)
+  if (t_pass_in) t_pass_events.push_back({ctx.r4.u32, true});
+  __imp__sub_823E8778(ctx, base);
+}
 REX_EXTERN(__imp__sub_823E3880);
 REX_EXTERN(sub_823E2390);
 REX_HOOK_RAW(sub_823E3880) {  // r3 the crowd, r4 the layout: which blocks are 3D
   const uint32_t crowd = ctx.r3.u32, layout = ctx.r4.u32;
+  const bool flip_probe = CrowdFlipProbed();
+  t_flip_pass_ran = false;
+  t_pass_events.clear();
+  t_pass_in = flip_probe;
   __imp__sub_823E3880(ctx, base);
+  t_pass_in = false;
+  if (crowd) CrowdUncut(base, crowd);
+  if (flip_probe && crowd) {
+    CrowdFlipProbe& p = g_flip;
+    std::lock_guard lock(p.m);
+    ++p.calls;
+    if (t_flip_pass_ran) {
+      ++p.passes;
+      // Its work, in values: what it loaded and freed, the block it refused, what it freed for nothing.
+      const uint32_t blocks0 = layout ? Be32(base, layout + 32) : 0;
+      float eye[3];
+      for (uint32_t k = 0; k < 3; ++k) eye[k] = BeF(base + crowd + 112 + 4 * k);
+      const auto idx = [&](uint32_t b) { return b >= blocks0 && blocks0 ? int32_t((b - blocks0) / kFlagBlock) : -1; };
+      const auto dist = [&](uint32_t b) {
+        float d2 = 0.0f;
+        for (uint32_t k = 0; k < 3; ++k) {
+          const float x = std::max({BeF(base + b + 24 + 4 * k) - eye[k], eye[k] - BeF(base + b + 36 + 4 * k), 0.0f});
+          d2 += x * x;
+        }
+        return std::sqrt(d2);
+      };
+      const auto people = [&](uint32_t b) { return Be32(base, b + 48) >> 5 & 0x1FF; };
+      const auto objects = [&](uint32_t b) { return Be32(base, b + 52) >> 23; };
+      size_t after_last_load = 0;
+      for (size_t i = 0; i < t_pass_events.size(); ++i) {
+        ++(t_pass_events[i].load ? p.pass_loads : p.pass_frees);
+        if (t_pass_events[i].load) after_last_load = i + 1;
+      }
+      const size_t wasted = t_pass_events.size() - after_last_load;
+      uint32_t refused = 0, farther_loaded = 0, order = 0, refused_order = 0;
+      for (uint32_t k = 0; k < 26; ++k)
+        for (uint32_t b = Be32(base, crowd + 544 + 4 * k), guard = 0; b && guard < 8192; b = Be32(base, b + 4), ++guard) {
+          ++order;
+          const bool loaded = Be32(base, b + 52) >> 3 & 1;
+          if (!loaded && !refused) refused = b, refused_order = order;
+          else if (loaded && refused) ++farther_loaded;
+        }
+      p.inverted_passes += farther_loaded != 0;
+      if (wasted) {
+        ++p.wasted_passes, p.wasted_frees += wasted;
+        std::string freed;
+        for (size_t i = after_last_load; i < t_pass_events.size() && i < after_last_load + 8; ++i) {
+          const uint32_t b = t_pass_events[i].block;
+          freed += fmt::format("{}block {} ({} people, {} objects, {:.0f} m)", freed.empty() ? "" : ", ", idx(b),
+                               people(b), objects(b), dist(b));
+        }
+        p.wasted_last = fmt::format(
+            "refused block {} ({} people, {} objects, {:.0f} m, {}th in its order) after freeing {} block(s) for "
+            "nothing: {}; left after the pass: people {}/{}, objects {}/{}; loaded blocks after it in the order {}",
+            refused ? idx(refused) : -1, refused ? people(refused) : 0, refused ? objects(refused) : 0,
+            refused ? dist(refused) : 0.0f, refused_order, wasted, freed, Be32(base, crowd + 528),
+            Be32(base, crowd + 536), Be32(base, crowd + 532), Be32(base, crowd + 540), farther_loaded);
+      }
+      p.cams = Be32(base, crowd + 512);
+      p.used_a = Be32(base, crowd + 528), p.used_b = Be32(base, crowd + 532);
+      p.max_a = Be32(base, crowd + 536), p.max_b = Be32(base, crowd + 540);
+      p.listed = p.refused = 0;
+      for (uint32_t k = 0; k < 26; ++k) {  // the 26 distance classes (crowd +544)
+        uint32_t b = Be32(base, crowd + 544 + 4 * k);
+        for (uint32_t guard = 0; b && guard < 8192; ++guard, b = Be32(base, b + 4)) {
+          const uint8_t loaded = Be32(base, b + 52) >> 3 & 1;
+          ++p.listed, p.refused += !loaded;
+          auto [it, fresh] = p.loaded.try_emplace(b, loaded);
+          if (!fresh && it->second != loaded) ++p.load_toggles[b];
+          it->second = loaded;
+        }
+      }
+    }
+  }
   if (!crowd || !layout || !FarFlagsWanted()) return;
   const uint32_t manager = Be32(base, crowd + 0x208), data = FarFlagsData(base, manager);
   const uint32_t blocks = Be32(base, layout + 32), count = Be32(base, layout + 28);
@@ -4433,14 +4886,30 @@ REX_HOOK_RAW(sub_823E3880) {  // r3 the crowd, r4 the layout: which blocks are 3
 REX_EXTERN(__imp__sub_823FC1B0);
 REX_HOOK_RAW(sub_823FC1B0) {  // r4 a block drawn as silhouettes
   if (t_far_flags && uint32_t(ctx.lr) == 0x82405128) t_far_blocks.push_back(ctx.r4.u32);
+  if (t_flip_cam && uint32_t(ctx.lr) == 0x82405128) CrowdFlipDrawn(base, ctx.r4.u32, 1, (ctx.r10.u32 & 0x80) != 0);
   __imp__sub_823FC1B0(ctx, base);
 }
 REX_EXTERN(__imp__sub_82404ED8);
 REX_EXTERN(sub_823E1A20);
+// Local change (20/12/2026, Tazz: « le compte de la foule se fera que si le log est à true ? »,
+// « Oui, fais-le »): the crowd's places counted in a release too, only when it writes a log file
+// (log_file set, read once: the SDK opens the file at the start only); its line « PGR4 crowd places ».
+bool CrowdCounted() {
+  static const bool logged = !REXCVAR_GET(log_file).empty();
+  return logged;
+}
 REX_HOOK_RAW(sub_82404ED8) {  // r3 the layout, r4 the camera (+96 its eye, its scale), r5 the drawing
   const uint32_t layout = ctx.r3.u32, camera = ctx.r4.u32, drawing = ctx.r5.u32;
   const bool on = FarFlagsWanted(), dev = g_pgr4_dev.load(std::memory_order_relaxed);
-  if (!on && !dev) {
+  const bool count = dev || CrowdCounted();
+  if (CrowdFlipProbed()) {  // the 3D/2D probe: this camera's render
+    std::lock_guard lock(g_flip.m);
+    auto& prev = g_flip.cam_prev[camera];
+    t_flip_prev = prev;
+    t_flip_render = prev = ++g_flip_renders;
+    t_flip_cam = camera, t_flip_layout = layout;
+  }
+  if (!on && !count) {
     __imp__sub_82404ED8(ctx, base);
     return;
   }
@@ -4453,6 +4922,10 @@ REX_HOOK_RAW(sub_82404ED8) {  // r3 the layout, r4 the camera (+96 its eye, its 
   t_far_blocks.clear();
   __imp__sub_82404ED8(ctx, base);
   t_far_flags = false;
+  if (t_flip_cam) {
+    CrowdFlipSummary(base, camera);
+    t_flip_cam = 0;
+  }
   if (on) FlagPut32(base, kFlagDistance, distance);
   const auto t0 = std::chrono::steady_clock::now();
   FarFlagProbe& p = g_far_probe;
@@ -4460,6 +4933,8 @@ REX_HOOK_RAW(sub_82404ED8) {  // r3 the layout, r4 the camera (+96 its eye, its 
   p.silhouettes += t_far_blocks.size();
   const uint32_t game = Be32(base, renderer + kFlagCount);
   p.game += game - before;
+  const uint32_t game_list = Be32(base, renderer + kCrowdListCount);
+  const bool keep = REXCVAR_GET(pgr4_crowd_flags_keep_crowd);
   FarFlags& f = g_far_flags;
   std::lock_guard lock(f.m);
   const bool made = f.layout == layout && f.blocks == Be32(base, layout + 32) && f.count == Be32(base, layout + 28) &&
@@ -4499,6 +4974,8 @@ REX_HOOK_RAW(sub_82404ED8) {  // r3 the layout, r4 the camera (+96 its eye, its 
     for (const uint32_t pool : f.pools)
       std::memcpy(base + pool + kFlagFree + 4, base + manager + kFlagFree + 4, kFlagManager - kFlagFree - 4);
     const PPCContext after = ctx;
+    t_far_adding = keep;
+    t_far_dropped = 0;
     for (const Far& b : distant) {
       if (Be32(base, renderer + kFlagCount) >= 500) {
         ++p.no_room;
@@ -4512,17 +4989,40 @@ REX_HOOK_RAW(sub_82404ED8) {  // r3 the layout, r4 the camera (+96 its eye, its 
       ++p.ours;
       p.farthest = std::max(p.farthest, std::sqrt(b.d2));
     }
+    t_far_adding = false;
+    p.dropped += t_far_dropped;
     ctx = after;
   }
+  const uint32_t list = Be32(base, renderer + kCrowdListCount);
+  if (count || (keep && list > game_list)) {
+    // The meshes' list: ours from the first place that would go past it are left out.
+    uint32_t meshes = 0, place = 0;
+    for (; place < std::min(game_list, kCrowdPlaces); ++place) meshes += CrowdMeshes(base, renderer, place);
+    p.game_meshes = std::max(p.game_meshes, meshes);
+    for (; place < std::min(list, kCrowdPlaces); ++place) {
+      const uint32_t n = CrowdMeshes(base, renderer, place);
+      if (keep && meshes + n > kCrowdMeshes) {
+        p.cut += list - place;
+        FlagPut32(base, renderer + kCrowdListCount, place);
+        break;
+      }
+      meshes += n;
+    }
+    p.meshes = std::max(p.meshes, meshes);
+    p.game_list = std::max(p.game_list, game_list);
+    p.game_over += game_list > kCrowdPlaces;
+    if (list > kCrowdPlaces) p.replaced += list - std::max(game_list, kCrowdPlaces);
+  }
+  if (count) NearCrowdProbe(base, layout, camera, drawing, p);
   const uint32_t all = Be32(base, renderer + kFlagCount);
   p.added += all - game;
-  p.most = std::max(p.most, all), p.list = std::max(p.list, Be32(base, renderer + 0x22A4));
+  p.most = std::max(p.most, all), p.list = std::max(p.list, list);
   const auto now = std::chrono::steady_clock::now();
   const double ms = std::chrono::duration<double, std::milli>(now - t0).count();
   p.ms += ms, p.ms_max = std::max(p.ms_max, ms);
-  if (!dev || now - p.last < std::chrono::seconds(2)) return;
+  if (!count || now - p.last < std::chrono::seconds(2)) return;
   const double n = double(p.passes);
-  REXLOG_INFO(
+  if (dev) REXLOG_INFO(
       "PGR4 crowd flags: {} (pgr4_crowd_flags_far {}), passes {}; a pass: blocks as silhouettes {:.0f}, with objects "
       "{:.1f} (loaded {:.1f}), drawn by us {:.1f}, up to {:.0f} m; flags: the game's {:.1f}, ours {:.1f}, most in the "
       "pass {} of 500; blocks without room {}{}, without their copy {}{}; the crowd's list up to {} of 880{}; {:.3f} ms "
@@ -4530,6 +5030,15 @@ REX_HOOK_RAW(sub_82404ED8) {  // r3 the layout, r4 the camera (+96 its eye, its 
       on ? "on" : "off", REXCVAR_GET(pgr4_crowd_flags_far), p.passes, p.silhouettes / n, p.holders / n, p.loaded / n,
       p.ours / n, p.farthest, p.game / n, p.added / n, p.most, p.no_room, p.no_room ? " FAULT" : "", p.no_copy,
       p.no_copy ? " FAULT" : "", p.list, p.list > 880 ? " FAULT" : "", p.ms / n, p.ms_max);
+  REXLOG_INFO(
+      "PGR4 crowd places{}: pgr4_crowd_flags_keep_crowd {}; the 3D list: the game's up to {} of 880 (passes past it "
+      "{}), with ours {}, the game's replaced by ours {}, ours left out {}; their meshes: the game's up to {} of "
+      "7040, with ours {}, ours left out {}; near spectators in view no longer in the game's list {}{}",
+      p.game_over || p.replaced || p.meshes > kCrowdMeshes || p.vanished ? " FAULT" : "", keep, p.game_list,
+      p.game_over, p.list, p.replaced, p.dropped, p.game_meshes, p.meshes, p.cut, p.vanished,
+      p.vanished ? fmt::format(" (block {}, {} people, {:.0f} m, cell {}, eye {:.0f} {:.0f} {:.0f})", p.vanished_block,
+                               p.vanished_people, p.vanished_m, int32_t(p.vanished_cell), eye[0], eye[1], eye[2])
+                 : std::string());
   p = FarFlagProbe{};
   p.last = now;
 }

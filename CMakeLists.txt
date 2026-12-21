@@ -64,6 +64,9 @@ target_include_directories(pgr4 SYSTEM PRIVATE
     "${PGR4_FIDELITYFX_SDK}/Kits/FidelityFX/upscalers/include"
     "${PGR4_FIDELITYFX_SDK}/Kits/FidelityFX/framegeneration/include"
     "${PGR4_STREAMLINE_SDK}/include"
+    # NGX's parameter interface (native/neural_rendering.cpp).
+    "${PGR4_STREAMLINE_SDK}/external/ngx-sdk/include"
+    "${PGR4_STREAMLINE_SDK}/external/nvapi"  # the GPU's series (the same file)
     "${PGR4_XESS_SDK}/inc"
     "${PGR4_REXGLUE_SDK_SRC}/thirdparty/imgui/backends")
 
@@ -86,9 +89,19 @@ add_custom_command(TARGET pgr4 POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:pgr4>/licenses"
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PGR4_XEGTAO}/LICENSE"
         "$<TARGET_FILE_DIR:pgr4>/licenses/XeGTAO-LICENSE.txt"
+    # DLSS 5's composition (native/neural_rendering.cpp): RenoDX's luminance rule (20/12/2026), MIT.
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/RenoDX/LICENSE"
+        "$<TARGET_FILE_DIR:pgr4>/licenses/RenoDX-LICENSE.txt"
     # Intel XeSS's license (Intel Simplified Software License) with its DLLs (branch xe).
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PGR4_XESS_SDK}/LICENSE.txt"
         "$<TARGET_FILE_DIR:pgr4>/licenses/XeSS-LICENSE.txt")
+# The DLSS 5 model's caller (src/nr_relay/nr_relay.cpp, 20/12/2026): our own code, no NVIDIA file;
+# of no use, and nothing offered, without the player's nvngx_dlssnr.dll.
+add_library(pgr4_nr_relay SHARED "${PGR4_NATIVE_SRC}/nr_relay/nr_relay.cpp")
+set_target_properties(pgr4_nr_relay PROPERTIES PREFIX "" OUTPUT_NAME "nvngx.dll_pgr4"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}" MSVC_RUNTIME_LIBRARY "MultiThreaded")
+add_dependencies(pgr4 pgr4_nr_relay)
 include("${PGR4_NATIVE_SRC}/native/shader_xlate.cmake")
 target_link_libraries(pgr4 PRIVATE pgr4_shader_xlate)
 
@@ -178,8 +191,8 @@ target_compile_definitions(pgr4_launcher PRIVATE UNICODE _UNICODE
 target_compile_options(pgr4_launcher PRIVATE -Wno-c23-extensions)
 # Local change (05/12/2026): the release's version, the one its GitHub release is tagged with
 # (v<version>): the launcher compares it with the latest release's and offers that one when newer.
-# Raise it with each release (the title screen's "V1.90 (TAZZ)", src/pgr4_menu.cpp, is apart).
-set(PGR4_VERSION "1.90")
+# Raise it with each release (the title screen's "V1.95 (TAZZ)", src/pgr4_menu.cpp, is apart).
+set(PGR4_VERSION "1.95")
 target_compile_definitions(pgr4_launcher PRIVATE PGR4_VERSION="${PGR4_VERSION}")
 # The release's zip inflated with stb_image's zlib decoder (public domain, the SDK's copy).
 target_include_directories(pgr4_launcher PRIVATE "${PGR4_REXGLUE_SDK_SRC}/thirdparty/stb")

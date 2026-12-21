@@ -800,6 +800,11 @@ REXCVAR_DEFINE_BOOL(pgr4_native_fog_ending_fast_parse, true, "PGR4 native",
 // Development: the fast parse checked against std::regex (1 shader in 16), the race loading's probe.
 static std::atomic<uint64_t> g_fog_parse_checked{0}, g_fog_parse_different{0},
     g_fog_parse_check_us{0};
+// Local change (21/12/2026, Tazz: the menus' texts deform when moving with frame generation): read
+// at each HUD draw (HudLayerDraw).
+REXCVAR_DEFINE_BOOL(pgr4_native_fg_hud_mask_own_flag, true, "PGR4 native",
+                    "Frame generation: a HUD draw judged on its own motion flag for the HUD mask "
+                    "(off: on the one an older draw left in its packet, most of the HUD missed)");
 // Local change (24/11/2026, branch cpu_thread): the draws on two threads (DrawRenderer::Impl
 // EncodePacket, EncodeWorker), read at each frame's first draw. Off: in line, the same code.
 REXCVAR_DEFINE_BOOL(pgr4_native_draw_encode_thread, true, "PGR4 native",
@@ -1146,6 +1151,49 @@ REXCVAR_DEFINE_BOOL(pgr4_native_car_no_wait, true, "PGR4 native",
                     "A car's replaced shader still compiling: drawn with the game's shader, the frame not held");
 REXCVAR_DEFINE_BOOL(pgr4_native_paint_prepare, true, "PGR4 native",
                     "A car's paint first seen: its other variants compiled quietly in the background");
+// Local change (21/12/2026, Tazz: the crowd's flat sprites blurry, sharp all at once as they turn 3D).
+// The game filters its crowd sprites by hand (psCrowdSprite, psCrowdSpriteSilhouette): four point
+// taps at +-0.5 texel on tf0, blended by getWeights2D on tf2, a second fetch constant of the same
+// atlas (sub_823F6380) that the shader never fetches from, so it has no texture binding. At a draw
+// resolution scale above 1 the atlas, a resolve, is bound scaled (TextureBinding::aliased): tf0's
+// taps go to the scaled texels (textures_resolution_scaled), tf2's weights stayed on the guest
+// texels, a mis-weighted blend the console never made. A fetch constant the shader binds nothing
+// for, describing the same image (address, format, size) as one of its scaled textures, gets the
+// bit too: the weights then match the taps, as on the console.
+REXCVAR_DEFINE_BOOL(pgr4_native_scaled_weights, true, "PGR4 native",
+                    "getWeights on a fetch constant of the same image as a scaled texture the shader "
+                    "reads: weighed on the scaled texels too (the crowd's sprites; false: on the guest's)");
+uint32_t SameImageScaled(const uint32_t* (*fetch)(const void*, uint32_t), const void* state, uint32_t scaled,
+                         uint32_t used, uint64_t vs_hash, uint64_t ps_hash) {
+  uint32_t added = 0;
+  for (uint32_t g = 0; g < 32; ++g) {
+    if ((scaled | used) >> g & 1) continue;
+    const uint32_t* fg = fetch(state, g);
+    if ((fg[0] & 3) != 2) continue;  // not a texture fetch constant (FetchConstantType::kTexture)
+    for (uint32_t m = scaled; m; m &= m - 1) {
+      const uint32_t* ff = fetch(state, uint32_t(std::countr_zero(m)));
+      // dword_1: the format (bits 0-5) and the base address (12-31); dword_2: the size.
+      if ((fg[1] & 0xFFFFF03Fu) == (ff[1] & 0xFFFFF03Fu) && fg[2] == ff[2]) {
+        added |= 1u << g;
+        break;
+      }
+    }
+  }
+  // Development: each shader pair and fetch constant it applies to, once, with the image.
+  if (added && g_pgr4_dev.load(std::memory_order_relaxed)) {
+    static std::mutex m;
+    static std::set<std::tuple<uint64_t, uint64_t, uint32_t>> seen;
+    std::lock_guard lock(m);
+    if (seen.size() < 64 && seen.insert({vs_hash, ps_hash, added}).second) {
+      const uint32_t* f = fetch(state, uint32_t(std::countr_zero(added)));
+      REXLOG_INFO("PGR4 scaled weights: vs {:016X} ps {:016X}, fetch constants {:08X} of the scaled ones {:08X}: "
+                  "image {:08X} format {} {}x{}",
+                  vs_hash, ps_hash, added, scaled, f[1] & 0xFFFFF000u, f[1] & 0x3F, (f[2] & 0x1FFF) + 1,
+                  (f[2] >> 13 & 0x1FFF) + 1);
+    }
+  }
+  return added;
+}
 REXCVAR_DEFINE_DOUBLE(pgr4_native_alpha_cut, 0.375, "PGR4 native",
                       "One sample per pixel: the threshold of the game's alpha to mask, the same on all pixels (0: its grid)");
 REXCVAR_DEFINE_INT32(pgr4_native_view_limit, 0, "PGR4 native",
@@ -3120,7 +3168,9 @@ struct DrawRenderer::Impl {
   // (the draw queue, not the background one; a draw before its pipeline is ready is missed).
   void HudLayerDraw(EncodePacket& pk, const PipelineKey& key, const DxbcShader::Translation& vs,
                     const DxbcShader::Translation* ps, const RenderTarget* target,
-                    ID3D12GraphicsCommandList* list, uint64_t frame);
+                    ID3D12GraphicsCommandList* list, uint64_t frame, bool motion);
+  // Local change (21/12/2026): the HUD draws whose packet still held an older draw's motion flag.
+  uint64_t hud_stale = 0;
   uint64_t hud_generation = 0;          // the renderer's latest generation
   bool hud_mark = false;                // the next draw is the HUD's
   uint64_t hud_cleared_generation = 0;  // the generation the layer holds
@@ -7953,7 +8003,8 @@ void DrawRenderer::Impl::MirrorLayerDraw(EncodePacket& pk, const PipelineKey& ke
 void DrawRenderer::Impl::HudLayerDraw(EncodePacket& pk, const PipelineKey& key,
                                       const DxbcShader::Translation& vs,
                                       const DxbcShader::Translation* ps, const RenderTarget* target,
-                                      ID3D12GraphicsCommandList* list, uint64_t frame) {
+                                      ID3D12GraphicsCommandList* list, uint64_t frame,
+                                      bool motion) {
   ++hud_draws;
   if (!target || !target->resource || target->samples != 1) {
     ++hud_skipped;
@@ -8010,9 +8061,14 @@ void DrawRenderer::Impl::HudLayerDraw(EncodePacket& pk, const PipelineKey& key,
     ++hud_added;
     return;
   }
-  if (pk.motion || !pk.shaders_selected) {
+  // Local change (21/12/2026): the draw's own motion flag (`motion`). The packet's is written after
+  // this call and still held an older draw's of the same slot, a scene's: 99.7 % of the HUD draws
+  // were missed (run.log 21/12 01:24).
+  if (pk.motion != motion) ++hud_stale;
+  if (!REXCVAR_GET(pgr4_native_fg_hud_mask_own_flag)) motion = pk.motion;
+  if (motion || !pk.shaders_selected) {
     ++hud_skipped;
-    ++hud_why[pk.motion ? 1 : 2];  // local change (02/12/2026): why, the probe's
+    ++hud_why[motion ? 1 : 2];  // local change (02/12/2026): why, the probe's
     return;
   }
   // The draw's pipeline with that target: its alpha as the source over, no depth.
@@ -10550,6 +10606,11 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
   const uint32_t n_desc_vs = BindTextures(bind, *vs, desc_vs);
   const uint32_t n_desc_ps = ps ? BindTextures(bind, *ps, desc_ps) : 1;
   if (!ps) desc_ps[0] = 0;
+  // Local change (21/12/2026): getWeights' fetch constants of a scaled image (SameImageScaled).
+  if (resolution_scaled && REXCVAR_GET(pgr4_native_scaled_weights))
+    resolution_scaled |= SameImageScaled(
+        [](const void* state, uint32_t slot) { return static_cast<const DrawState*>(state)->fetch(slot); }, &s,
+        resolution_scaled, used_textures, vs->ucode_data_hash(), ps ? ps->ucode_data_hash() : 0);
   if (car_shadow_probe_draw)  // development (10/12/2026, issue 49)
     CarShadowNote(s, prep, regs, list, ps_generic, ps, mods.pixel, key, pso, vs != vs_selected,
                   car_shadow_fog, fog_in_shader, Upscaler::IsScene(sdr.rb_surface_info), vp);
@@ -11995,7 +12056,8 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
     if (rain_draw && pk.flare_pso) ++rain_drawn;
   }
   pk.hud_pso = nullptr;
-  if (hud_mark) HudLayerDraw(pk, key, *vst, pst, targets.color[0], list, r.frame_index());
+  if (hud_mark)
+    HudLayerDraw(pk, key, *vst, pst, targets.color[0], list, r.frame_index(), motion);
   pk.mirror_pso = nullptr;
   if (mirror_mark && g_pgr4_scene_view == 0 && ps_generic &&
       IsCarMirrorShader(ps_generic->ucode_data_hash()))
@@ -12906,7 +12968,11 @@ std::string DrawRenderer::MaskMisses() {
                                    "{}, pipeline compiling {}",
                                    m.flare_why[0], m.flare_why[1], m.flare_why[2], m.flare_why[3]);
   std::fill(std::begin(m.flare_why), std::end(m.flare_why), 0);
-  return "flares missed: " + flares + "; HUD missed: " + why(m.hud_why);
+  return "flares missed: " + flares + "; HUD missed: " + why(m.hud_why) +
+         fmt::format("; HUD draws with an older draw's motion flag in their packet {} ({})",
+                     std::exchange(m.hud_stale, 0),
+                     REXCVAR_GET(pgr4_native_fg_hud_mask_own_flag) ? "not read"
+                                                                   : "READ, switch off");
 }
 
 void DrawRenderer::RainCounts(uint64_t& front, uint64_t& other, uint64_t& drawn) {

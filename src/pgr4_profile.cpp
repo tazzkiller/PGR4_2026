@@ -76,6 +76,7 @@ REXCVAR_DECLARE(std::string, keybind_dpad_down);
 REXCVAR_DECLARE(std::string, keybind_dpad_left);
 REXCVAR_DECLARE(std::string, keybind_dpad_right);
 REXCVAR_DECLARE(bool, pgr4_native_dlss_fg);
+REXCVAR_DECLARE(bool, pgr4_native_dlss_mfg_unlock);  // pgr4-native mfg_unlock.cpp
 REXCVAR_DECLARE(bool, pgr4_native_frame_generation);
 REXCVAR_DECLARE(double, pgr4_native_gtao_radius);     // pgr4-native scene_effects.cpp
 REXCVAR_DECLARE(double, pgr4_native_gtao_intensity);
@@ -96,6 +97,14 @@ REXCVAR_DECLARE(double, pgr4_native_volumetric_light_strength);  // pgr4-native 
 REXCVAR_DECLARE(double, pgr4_native_volumetric_light_cone);
 REXCVAR_DECLARE(double, pgr4_native_volumetric_light_cone_around);
 REXCVAR_DECLARE(double, pgr4_native_volumetric_fog_variation);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_guard);  // pgr4-native neural_rendering.cpp
+REXCVAR_DECLARE(double, pgr4_native_dlss5_tone);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_colour);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_intensity);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_structure);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_look_darken);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_look_shadows);
+REXCVAR_DECLARE(int32_t, pgr4_native_dlss5_style);
 // Local change (16/11/2026): the version of the settings in pgr4.toml, for Pgr4MigrateSettings.
 // A change of default reaches a pgr4.toml an earlier version wrote once, then the version is
 // raised: a value the player sets afterwards, the old default included, stays.
@@ -602,7 +611,7 @@ void Pgr4MigrateSettings() {
   // Local change (16/11/2026): each step once, for a pgr4.toml older than it (pgr4_settings_version;
   // pgr4.default.toml has the current one). Before, the steps ran at every start: a player who
   // chose the GTAO's old values again had them replaced at the next.
-  constexpr int32_t kSettingsVersion = 16;
+  constexpr int32_t kSettingsVersion = 20;
   const int32_t from = REXCVAR_GET(pgr4_settings_version);
   if (from >= kSettingsVersion) return;
   if (from < 1) MigrateToVersion1();
@@ -742,16 +751,8 @@ void Pgr4MigrateSettings() {
                   variation);
     }
   }
-  // Version 13 (29/11/2026, Tazz, issue 34: an RTX 4070's GPU hangs went away with the unlock off):
-  // MFG Unlocker's patches off by default (pgr4-native mfg_unlock.cpp), their line shown in
-  // pgr4.toml to switch them on. Never there before (its default true came from the code), so a
-  // pgr4.toml has it only if the player wrote it: that one stays.
-  if (from < 13 && !HasSetting("pgr4_native_dlss_mfg_unlock")) {
-    SaveSetting("pgr4_native_dlss_mfg_unlock", "false",
-                "# DLSS Multi Frame Generation (x3 and more) on an RTX 40, through MFG Unlocker's "
-                "patches: off (GPU hangs seen with it). true to try it; restart the game to apply.");
-    REXLOG_INFO("PGR4 settings: pgr4_native_dlss_mfg_unlock = false added to pgr4.toml");
-  }
+  // Version 13 (29/11/2026, issue 34): wrote pgr4_native_dlss_mfg_unlock = false where the line was
+  // missing. Nothing any more since version 20: the default is true again.
   // Version 14 (05/12/2026): brought the withdrawn ARCADE back to ON; the setting itself is gone
   // since (08/12/2026), so nothing any more.
   // Version 15 (08/12/2026 17:35, Tazz: « par defaut on mets dur en fait »): DUALSENSE EFFECTS'
@@ -772,6 +773,80 @@ void Pgr4MigrateSettings() {
     SaveSetting("pgr4_cockpit_body_follow", "false",
                 "# Cockpit view: the eye held to the drawn car, off the new default (src/pgr4_profile.cpp).");
     REXLOG_INFO("PGR4 settings: pgr4_cockpit_body_follow in pgr4.toml from true to false");
+  }
+  // Version 17 (20/12/2026): nothing (the RTX 40's MFG unlock, on for a day, never published). The
+  // number stays used: pgr4.toml files at 17 exist.
+  // Version 18 (21/12/2026, Tazz: « j'ai fait mes réglages, enregistre-les comme valeurs par
+  // défaut »): DLSS 5's new defaults (pgr4-native neural_rendering.cpp); the same rule as versions 4
+  // and 5: exactly the former default gets the new one. Not the preset: 0 there is LIGHT chosen in
+  // the menu. The look's settings were never saved with their former defaults outside development.
+  if (from < 18) {
+    constexpr const char* kWhy = "# DLSS 5: Tazz's choice as the new default (src/pgr4_profile.cpp).";
+    if (REXCVAR_GET(pgr4_native_dlss5_style) == 1) {
+      REXCVAR_SET(pgr4_native_dlss5_style, 0);
+      SaveSetting("pgr4_native_dlss5_style", "0", kWhy);
+      REXLOG_INFO("PGR4 settings: pgr4_native_dlss5_style in pgr4.toml from 1 to 0");
+    }
+    if (REXCVAR_GET(pgr4_native_dlss5_tone) == 0.0) {
+      REXCVAR_SET(pgr4_native_dlss5_tone, 1.0);
+      SaveSetting("pgr4_native_dlss5_tone", "1.000000", kWhy);
+      REXLOG_INFO("PGR4 settings: pgr4_native_dlss5_tone in pgr4.toml from 0 to 1");
+    }
+    if (REXCVAR_GET(pgr4_native_dlss5_guard) == 2.0) {
+      REXCVAR_SET(pgr4_native_dlss5_guard, 4.5);
+      SaveSetting("pgr4_native_dlss5_guard", "4.500000", kWhy);
+      REXLOG_INFO("PGR4 settings: pgr4_native_dlss5_guard in pgr4.toml from 2 to 4.5");
+    }
+  }
+  // Version 19 (21/12/2026, Tazz: « prends les nouvelles valeurs pour le DLSS 5 que j'ai enregistrées,
+  // tu les mets par défaut »): the same rule, from version 18's defaults (or those just set above).
+  if (from < 19) {
+    constexpr const char* kWhy = "# DLSS 5: Tazz's choice as the new default (src/pgr4_profile.cpp).";
+    if (REXCVAR_GET(pgr4_native_dlss5_colour) == 1.0) {
+      REXCVAR_SET(pgr4_native_dlss5_colour, 0.0);
+      SaveSetting("pgr4_native_dlss5_colour", "0.000000", kWhy);
+      REXLOG_INFO("PGR4 settings: pgr4_native_dlss5_colour in pgr4.toml from 1 to 0");
+    }
+    if (REXCVAR_GET(pgr4_native_dlss5_guard) == 4.5) {
+      REXCVAR_SET(pgr4_native_dlss5_guard, 2.0);
+      SaveSetting("pgr4_native_dlss5_guard", "2.000000", kWhy);
+      REXLOG_INFO("PGR4 settings: pgr4_native_dlss5_guard in pgr4.toml from 4.5 to 2");
+    }
+    if (REXCVAR_GET(pgr4_native_dlss5_intensity) == 1.0) {
+      REXCVAR_SET(pgr4_native_dlss5_intensity, 2.0);
+      SaveSetting("pgr4_native_dlss5_intensity", "2.000000", kWhy);
+      REXLOG_INFO("PGR4 settings: pgr4_native_dlss5_intensity in pgr4.toml from 1 to 2");
+    }
+    if (REXCVAR_GET(pgr4_native_dlss5_structure) == 1.0) {
+      REXCVAR_SET(pgr4_native_dlss5_structure, 1.15);
+      SaveSetting("pgr4_native_dlss5_structure", "1.150000", kWhy);
+      REXLOG_INFO("PGR4 settings: pgr4_native_dlss5_structure in pgr4.toml from 1 to 1.15");
+    }
+    if (REXCVAR_GET(pgr4_native_dlss5_tone) == 1.0) {
+      REXCVAR_SET(pgr4_native_dlss5_tone, 1.35);
+      SaveSetting("pgr4_native_dlss5_tone", "1.350000", kWhy);
+      REXLOG_INFO("PGR4 settings: pgr4_native_dlss5_tone in pgr4.toml from 1 to 1.35");
+    }
+    if (REXCVAR_GET(pgr4_native_dlss5_look_darken) == 0.7) {
+      REXCVAR_SET(pgr4_native_dlss5_look_darken, 0.8);
+      SaveSetting("pgr4_native_dlss5_look_darken", "0.800000", kWhy);
+      REXLOG_INFO("PGR4 settings: pgr4_native_dlss5_look_darken in pgr4.toml from 0.7 to 0.8");
+    }
+    if (REXCVAR_GET(pgr4_native_dlss5_look_shadows) == 0.5) {
+      REXCVAR_SET(pgr4_native_dlss5_look_shadows, 1.0);
+      SaveSetting("pgr4_native_dlss5_look_shadows", "1.000000", kWhy);
+      REXLOG_INFO("PGR4 settings: pgr4_native_dlss5_look_shadows in pgr4.toml from 0.5 to 1");
+    }
+  }
+  // Version 20 (21/12/2026, Tazz: « tu vas remettre le MFG à true »): the RTX 40's MFG unlock on, the
+  // default again (pgr4-native mfg_unlock.cpp). The false version 13 wrote and one the player wrote
+  // look the same: both become true, once; a false written after that stays.
+  if (from < 20 && !REXCVAR_GET(pgr4_native_dlss_mfg_unlock)) {
+    REXCVAR_SET(pgr4_native_dlss_mfg_unlock, true);
+    SaveSetting("pgr4_native_dlss_mfg_unlock", "true",
+                "# DLSS Multi Frame Generation (x3 and more) on an RTX 40: on, the default. false if "
+                "the game freezes or the GPU hangs; restart the game to apply.");
+    REXLOG_INFO("PGR4 settings: pgr4_native_dlss_mfg_unlock in pgr4.toml from false to true");
   }
   REXCVAR_SET(pgr4_settings_version, kSettingsVersion);
   SaveSetting("pgr4_settings_version", std::to_string(kSettingsVersion),

@@ -19,9 +19,10 @@
 #pragma comment(lib, "bcrypt.lib")
 #pragma comment(lib, "version.lib")
 
-// Local change (29/11/2026, issue 34: an RTX 4070's GPU hangs went away with it off): off by
-// default, the line in pgr4.default.toml (settings version 13) to switch it on.
-REXCVAR_DEFINE_BOOL(pgr4_native_dlss_mfg_unlock, false, "PGR4 native",
+// Local change: off by default from 29/11/2026 (issue 34: an RTX 4070's GPU hangs went away with it
+// off), on again since 21/12/2026 (Tazz; settings version 20). The line in pgr4.default.toml
+// switches it off.
+REXCVAR_DEFINE_BOOL(pgr4_native_dlss_mfg_unlock, true, "PGR4 native",
                     "On an RTX 40, patch the loaded sl.dlss_g.dll and nvngx_dlssg.dll in memory "
                     "for DLSS Multi Frame Generation, as MFG Unlocker does (mfg_unlock.h); "
                     "restart to apply")

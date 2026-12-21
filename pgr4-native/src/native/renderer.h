@@ -66,6 +66,7 @@ class Resolver;
 class TextureCache;
 class Upscaler;
 class SceneEffects;
+class NeuralRendering;
 class Volumetrics;
 struct ClearCall;
 struct DrawPrep;
@@ -384,6 +385,7 @@ class NativeRenderer {
   std::string parked_key_;
   // Local change: the effects over the scene (scene_effects.h).
   std::unique_ptr<SceneEffects> scene_effects_;
+  std::unique_ptr<NeuralRendering> neural_;  // local change (20/12/2026): DLSS 5
   std::unique_ptr<Volumetrics> volumetrics_;  // local change (20/11/2026)
   // Local change: DLSS-G's HUD-less image (hudless.h), with Streamline's frame generation.
   std::unique_ptr<HudlessCapture> hudless_capture_;

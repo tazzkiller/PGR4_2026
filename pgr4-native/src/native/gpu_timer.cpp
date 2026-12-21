@@ -137,7 +137,13 @@ std::string GpuTimer::Describe(uint64_t key) const {
     case kEffects: {
       static constexpr const char* kSteps[] = {"targets ready", "depth copy",
                                                "occlusion", "blur", "apply to the scene"};
-      const uint32_t step = uint32_t(key >> kFieldShift) & 7;
+      const uint32_t step = uint32_t(key >> kFieldShift) & 15;
+      // Local change (20/12/2026): DLSS 5 (neural_rendering.cpp), steps 8 to 12.
+      static constexpr const char* kNeural[] = {"DLSS 5: image copied", "DLSS 5: the model",
+                                                "DLSS 5: put over the image",
+                                                "DLSS after DLSS 5",
+                                                "DLSS 5: its changes reshaped"};
+      if (step >= 8 && step < 13) return kNeural[step - 8];
       std::snprintf(s, sizeof(s), "GTAO: %s", step < 5 ? kSteps[step] : "?");
       return s;
     }
@@ -349,7 +355,7 @@ uint64_t GpuTimer::KeyPresent() { return KeyWriter(kPresent).key(); }
 
 uint64_t GpuTimer::KeySubmit() { return KeyWriter(kSubmit).key(); }
 
-uint64_t GpuTimer::KeyEffects(uint32_t step) { return KeyWriter(kEffects).Put(step, 3).key(); }
+uint64_t GpuTimer::KeyEffects(uint32_t step) { return KeyWriter(kEffects).Put(step, 4).key(); }
 
 uint64_t GpuTimer::KeyDrawShaders(const uint32_t* regs, uint64_t vs_hash, uint64_t ps_hash) {
   const uint32_t surface_info = regs[XE_GPU_REG_RB_SURFACE_INFO];

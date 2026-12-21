@@ -1,5 +1,6 @@
 // Local change (pgr4 project): the in-game settings overlay (overlay.h).
 #include "overlay.h"
+#include "neural_rendering.h"
 #include "scene_effects.h"
 #include "shader_replace.h"
 
@@ -22,6 +23,34 @@
 #include <sstream>
 
 REXCVAR_DECLARE(bool, pgr4_native_dlss);
+// Local change (20/12/2026): DLSS 5 (neural_rendering.cpp).
+REXCVAR_DECLARE(bool, pgr4_native_dlss5);
+REXCVAR_DECLARE(bool, pgr4_native_dlss5_before_upscale);
+REXCVAR_DECLARE(bool, pgr4_native_dlss5_skin_mask);
+REXCVAR_DECLARE(int32_t, pgr4_native_dlss5_resolution);
+REXCVAR_DECLARE(int32_t, pgr4_native_dlss5_enlarge);
+REXCVAR_DECLARE(int32_t, pgr4_native_dlss5_preset);
+REXCVAR_DECLARE(int32_t, pgr4_native_dlss5_style);
+REXCVAR_DECLARE(int32_t, pgr4_native_dlss5_view);
+REXCVAR_DECLARE(int32_t, pgr4_native_dlss5_compare);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_detail);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_colour);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_guard);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_intensity);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_structure);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_tone);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_skin);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_motion);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_split);
+REXCVAR_DECLARE(bool, pgr4_native_dlss5_look);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_look_strength);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_look_brighten);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_look_darken);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_look_saturation);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_look_hue);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_look_shadows);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_look_midtones);
+REXCVAR_DECLARE(double, pgr4_native_dlss5_look_highlights);
 REXCVAR_DECLARE(bool, pgr4_freeze_car);  // src/pgr4_hooks.cpp
 REXCVAR_DECLARE(std::string, pgr4_native_dlss_mode);
 REXCVAR_DECLARE(std::string, pgr4_native_fsr_mode);  // upscaler.cpp
@@ -237,6 +266,52 @@ std::string SaveRendererSettings(bool upscaler_on) {
       {"pgr4_native_dlss_mode", quoted(REXCVAR_GET(pgr4_native_dlss_mode))},
       {"pgr4_native_fsr_mode", quoted(REXCVAR_GET(pgr4_native_fsr_mode))},
       {"pgr4_native_dlss_preset", quoted(REXCVAR_GET(pgr4_native_dlss_preset))},
+      // Local change (20/12/2026): DLSS 5 (neural_rendering.cpp), not its comparisons.
+      {"pgr4_native_dlss5", REXCVAR_GET(pgr4_native_dlss5) ? "true" : "false"},
+      {"pgr4_native_dlss5_before_upscale",
+       REXCVAR_GET(pgr4_native_dlss5_before_upscale) ? "true" : "false"},
+      {"pgr4_native_dlss5_skin_mask", REXCVAR_GET(pgr4_native_dlss5_skin_mask) ? "true" : "false"},
+      {"pgr4_native_dlss5_resolution",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_resolution")},
+      {"pgr4_native_dlss5_enlarge",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_enlarge")},
+      {"pgr4_native_dlss5_preset",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_preset")},
+      {"pgr4_native_dlss5_style",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_style")},
+      {"pgr4_native_dlss5_detail",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_detail")},
+      {"pgr4_native_dlss5_colour",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_colour")},
+      {"pgr4_native_dlss5_guard",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_guard")},
+      {"pgr4_native_dlss5_intensity",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_intensity")},
+      {"pgr4_native_dlss5_structure",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_structure")},
+      {"pgr4_native_dlss5_tone",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_tone")},
+      {"pgr4_native_dlss5_skin",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_skin")},
+      {"pgr4_native_dlss5_motion",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_motion")},
+      {"pgr4_native_dlss5_look", REXCVAR_GET(pgr4_native_dlss5_look) ? "true" : "false"},
+      {"pgr4_native_dlss5_look_strength",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_look_strength")},
+      {"pgr4_native_dlss5_look_brighten",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_look_brighten")},
+      {"pgr4_native_dlss5_look_darken",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_look_darken")},
+      {"pgr4_native_dlss5_look_saturation",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_look_saturation")},
+      {"pgr4_native_dlss5_look_hue",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_look_hue")},
+      {"pgr4_native_dlss5_look_shadows",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_look_shadows")},
+      {"pgr4_native_dlss5_look_midtones",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_look_midtones")},
+      {"pgr4_native_dlss5_look_highlights",
+       rex::cvar::GetFlagByName("pgr4_native_dlss5_look_highlights")},
       {"pgr4_native_dlss_fg", REXCVAR_GET(pgr4_native_dlss_fg) ? "true" : "false"},
       {"pgr4_native_dlss_fg_frames", rex::cvar::GetFlagByName("pgr4_native_dlss_fg_frames")},
       {"pgr4_native_frame_generation", REXCVAR_GET(pgr4_native_frame_generation) ? "true" : "false"},
@@ -1112,6 +1187,191 @@ Overlay::Actions Overlay::Build(const Info& info) {
   }
   ImGui::TextDisabled("Scale : pipeline refait (pause d'un instant). Anisotropie : samplers seuls");
 
+    ImGui::EndTabItem();
+  }
+  // Local addition (20/12/2026, Tazz: « ajoute dans l'overlay un onglet dlss5 »): DLSS 5's Neural
+  // Rendering (neural_rendering.h), every setting the model has and how its answer is put over the
+  // image.
+  if (tabs && ImGui::BeginTabItem("DLSS 5")) {
+    const NeuralRendering::Status& st = NeuralRendering::status();
+    const bool dlss_now = info.upscaler_on && info.dlss;
+    if (!NeuralRendering::Available()) {
+      ImGui::TextWrapped("%s", NeuralRendering::RightGpu()
+                                   ? "Indisponible : nvngx_dlssnr.dll (et nvngx.dll_pgr4.dll) doivent "
+                                     "etre a cote de pgr4.exe au lancement."
+                                   : "Indisponible : il faut une GeForce RTX 40 ou 50.");
+    } else {
+      bool on = REXCVAR_GET(pgr4_native_dlss5);
+      if (ImGui::Checkbox("DLSS 5 (rendu neuronal)", &on)) REXCVAR_SET(pgr4_native_dlss5, on);
+      if (!dlss_now) {
+        ImGui::TextDisabled("Il faut DLSS comme upscaler.");
+      } else if (st.failed) {
+        ImGui::TextWrapped("Arrete : %s", st.text.c_str());
+        if (ImGui::Button("Reessayer")) NeuralRendering::Retry();
+      } else if (st.running) {
+        ImGui::Text("En marche %s : image %ux%u, modele %ux%u, %u Mo",
+                    st.before ? "avant upscale" : "apres upscale", st.width, st.height, st.work_width,
+                    st.work_height, st.memory_mb);
+        if (NeuralRendering::Alone())
+          ImGui::TextDisabled(NeuralRendering::SharpeningOut()
+                                  ? "GTAO et nettete coupes pendant ce temps (reglages gardes)."
+                                  : "GTAO coupe pendant ce temps (reglage garde).");
+      } else if (on) {
+        ImGui::TextDisabled("En attente d'une scene 3D.");
+      }
+      const auto slider = [](const char* label, float value, float least, float most,
+                             const char* format, const char* help) {
+        const bool changed = ImGui::SliderFloat(label, &value, least, most, format);
+        ImGui::SetItemTooltip("%s", help);
+        return std::pair<bool, double>(changed, double(value));
+      };
+      ImGui::SeparatorText("Cout");
+      bool before5 = REXCVAR_GET(pgr4_native_dlss5_before_upscale);
+      if (ImGui::Checkbox("Avant upscale (sur l'image de rendu)", &before5))
+        REXCVAR_SET(pgr4_native_dlss5_before_upscale, before5);
+      ImGui::SetItemTooltip(
+          "Moins cher quand DLSS agrandit l'image. Ce que le jeu dessine apres sa scene n'y est pas.");
+      int resolution = REXCVAR_GET(pgr4_native_dlss5_resolution);
+      if (ImGui::SliderInt("Resolution du modele", &resolution, 25, 100, "%d %%"))
+        REXCVAR_SET(pgr4_native_dlss5_resolution, std::clamp(resolution, 25, 100));
+      ImGui::SetItemTooltip("Plus bas : plus rapide, moins precis. 100 %% : toute l'image.");
+      static const int kEnlarge[] = {1, 0};
+      static const char* const kEnlargeLabels[] = {"Garde la nettete de l'image",
+                                                   "Image du modele agrandie"};
+      int32_t enlarge = REXCVAR_GET(pgr4_native_dlss5_enlarge);
+      if (IntCombo("En dessous de 100 %", enlarge, kEnlarge, kEnlargeLabels, 2))
+        REXCVAR_SET(pgr4_native_dlss5_enlarge, enlarge);
+      ImGui::SeparatorText("Modele (refait une demi-seconde apres le changement)");
+      static const int kNumbers[] = {0, 1, 2, 3};
+      static const char* const kPresetNames[] = {"Defaut (leger)", "1 (complet)", "2", "3"};
+      static const char* const kStyleNames[] = {"Defaut", "Naturel", "Cinema"};
+      int32_t preset5 = REXCVAR_GET(pgr4_native_dlss5_preset),
+              style5 = REXCVAR_GET(pgr4_native_dlss5_style);
+      if (IntCombo("Preset", preset5, kNumbers, kPresetNames, 4))
+        REXCVAR_SET(pgr4_native_dlss5_preset, preset5);
+      if (IntCombo("Style", style5, kNumbers, kStyleNames, 3))
+        REXCVAR_SET(pgr4_native_dlss5_style, style5);
+      if (auto [c, v] = slider("Intensite", float(REXCVAR_GET(pgr4_native_dlss5_intensity)), 0.0f,
+                               2.0f, "%.2f", "La force generale du modele.");
+          c)
+        REXCVAR_SET(pgr4_native_dlss5_intensity, v);
+      if (auto [c, v] = slider("Details fins", float(REXCVAR_GET(pgr4_native_dlss5_structure)), 0.0f,
+                               2.0f, "%.2f", "La force des details et des matieres.");
+          c)
+        REXCVAR_SET(pgr4_native_dlss5_structure, v);
+      if (auto [c, v] = slider("Lumieres et ombres", float(REXCVAR_GET(pgr4_native_dlss5_tone)), 0.0f,
+                               2.0f, "%.2f", "La force des changements de lumiere.");
+          c)
+        REXCVAR_SET(pgr4_native_dlss5_tone, v);
+      if (auto [c, v] = slider("Details de la peau", float(REXCVAR_GET(pgr4_native_dlss5_skin)), -1.0f,
+                               2.0f, "%.2f", "-1 : comme les details fins.");
+          c)
+        REXCVAR_SET(pgr4_native_dlss5_skin, v);
+      bool skin_mask = REXCVAR_GET(pgr4_native_dlss5_skin_mask);
+      if (ImGui::Checkbox("Trouve la peau tout seul", &skin_mask))
+        REXCVAR_SET(pgr4_native_dlss5_skin_mask, skin_mask);
+      ImGui::SeparatorText("Melange avec l'image du jeu (immediat)");
+      if (auto [c, v] = slider("Force du detail", float(REXCVAR_GET(pgr4_native_dlss5_detail)), 0.0f,
+                               2.0f, "%.2f", "0 : l'image du jeu. 1 : celle du modele.");
+          c)
+        REXCVAR_SET(pgr4_native_dlss5_detail, v);
+      if (auto [c, v] = slider("Force de la couleur", float(REXCVAR_GET(pgr4_native_dlss5_colour)),
+                               0.0f, 1.0f, "%.2f", "0 : garde les couleurs du jeu.");
+          c)
+        REXCVAR_SET(pgr4_native_dlss5_colour, v);
+      if (auto [c, v] = slider("Limite des ecarts", float(REXCVAR_GET(pgr4_native_dlss5_guard)), 1.0f,
+                               8.0f, "%.1fx", "Un pixel n'est jamais eclairci ou assombri de plus.");
+          c)
+        REXCVAR_SET(pgr4_native_dlss5_guard, v);
+      if (auto [c, v] = slider("Vecteurs de mouvement", float(REXCVAR_GET(pgr4_native_dlss5_motion)),
+                               0.0f, 2.0f, "%.2fx", "1 : comme DLSS. A bouger si l'image bave.");
+          c)
+        REXCVAR_SET(pgr4_native_dlss5_motion, v);
+      // Local addition (21/12/2026, Tazz: « Oui, ajoute-les »): RenoDX's own settings.
+      ImGui::SeparatorText("Doser ce que DLSS 5 a change (immediat)");
+      bool look5 = REXCVAR_GET(pgr4_native_dlss5_look);
+      if (ImGui::Checkbox("Utiliser ces reglages", &look5))
+        REXCVAR_SET(pgr4_native_dlss5_look, look5);
+      ImGui::SetItemTooltip("Decoche, ou tout a 1 : la reponse de DLSS 5 telle quelle.");
+      ImGui::BeginDisabled(!look5);
+      if (auto [c, v] = slider("Changement general", float(REXCVAR_GET(pgr4_native_dlss5_look_strength)), 0.0f, 2.0f,
+                               "%.2f", "Tout ce que DLSS 5 a change. 0 : rien, 2 : le double.");
+          c)
+        REXCVAR_SET(pgr4_native_dlss5_look_strength, v);
+      if (auto [c, v] = slider("Eclaircissement", float(REXCVAR_GET(pgr4_native_dlss5_look_brighten)), 0.0f, 2.0f,
+                               "%.2f", "Ce que DLSS 5 a eclairci. 0 : retire, 2 : le double.");
+          c)
+        REXCVAR_SET(pgr4_native_dlss5_look_brighten, v);
+      if (auto [c, v] = slider("Assombrissement", float(REXCVAR_GET(pgr4_native_dlss5_look_darken)), 0.0f, 2.0f,
+                               "%.2f", "Ce que DLSS 5 a assombri. 0 : retire, 2 : le double.");
+          c)
+        REXCVAR_SET(pgr4_native_dlss5_look_darken, v);
+      if (auto [c, v] = slider("Saturation", float(REXCVAR_GET(pgr4_native_dlss5_look_saturation)), 0.0f, 2.0f,
+                               "%.2f", "0 : garde la saturation du jeu, 2 : double son changement.");
+          c)
+        REXCVAR_SET(pgr4_native_dlss5_look_saturation, v);
+      if (auto [c, v] = slider("Teinte", float(REXCVAR_GET(pgr4_native_dlss5_look_hue)), 0.0f, 2.0f,
+                               "%.2f", "0 : garde les teintes du jeu, 2 : double leur changement.");
+          c)
+        REXCVAR_SET(pgr4_native_dlss5_look_hue, v);
+      if (auto [c, v] = slider("Zones sombres", float(REXCVAR_GET(pgr4_native_dlss5_look_shadows)), 0.0f, 2.0f,
+                               "%.2f", "Le changement la ou l'image du jeu est sombre.");
+          c)
+        REXCVAR_SET(pgr4_native_dlss5_look_shadows, v);
+      if (auto [c, v] = slider("Tons moyens", float(REXCVAR_GET(pgr4_native_dlss5_look_midtones)), 0.0f, 2.0f,
+                               "%.2f", "Le changement dans les tons moyens du jeu.");
+          c)
+        REXCVAR_SET(pgr4_native_dlss5_look_midtones, v);
+      if (auto [c, v] = slider("Zones claires", float(REXCVAR_GET(pgr4_native_dlss5_look_highlights)), 0.0f, 2.0f,
+                               "%.2f", "Le changement la ou l'image du jeu est claire.");
+          c)
+        REXCVAR_SET(pgr4_native_dlss5_look_highlights, v);
+      ImGui::EndDisabled();
+      ImGui::SeparatorText("Comparer (pas enregistre)");
+      static const char* const kCompareNames[] = {"Non", "Cote a cote", "Image coupee en deux"};
+      int32_t compare5 = REXCVAR_GET(pgr4_native_dlss5_compare),
+              view5 = REXCVAR_GET(pgr4_native_dlss5_view);
+      if (IntCombo("Sans / avec", compare5, kNumbers, kCompareNames, 3))
+        REXCVAR_SET(pgr4_native_dlss5_compare, compare5);
+      if (compare5 == 2) {
+        if (auto [c, v] = slider("Coupure", float(REXCVAR_GET(pgr4_native_dlss5_split)), 0.0f, 1.0f,
+                                 "%.2f", "A gauche sans, a droite avec.");
+            c)
+          REXCVAR_SET(pgr4_native_dlss5_split, v);
+      }
+      static const char* const kViewNames[] = {"Image finale", "Ce que recoit le modele",
+                                               "Reponse brute du modele", "Changements x20"};
+      if (IntCombo("Afficher", view5, kNumbers, kViewNames, 4))
+        REXCVAR_SET(pgr4_native_dlss5_view, view5);
+      if (ImGui::Button("Valeurs par defaut")) {
+        REXCVAR_SET(pgr4_native_dlss5_before_upscale, true);
+        REXCVAR_SET(pgr4_native_dlss5_resolution, 100);
+        REXCVAR_SET(pgr4_native_dlss5_enlarge, 1);
+        REXCVAR_SET(pgr4_native_dlss5_preset, 1);
+        REXCVAR_SET(pgr4_native_dlss5_style, 0);
+        REXCVAR_SET(pgr4_native_dlss5_intensity, 2.0);
+        REXCVAR_SET(pgr4_native_dlss5_structure, 1.15);
+        REXCVAR_SET(pgr4_native_dlss5_tone, 1.35);
+        REXCVAR_SET(pgr4_native_dlss5_skin, -1.0);
+        REXCVAR_SET(pgr4_native_dlss5_skin_mask, true);
+        REXCVAR_SET(pgr4_native_dlss5_detail, 1.0);
+        REXCVAR_SET(pgr4_native_dlss5_colour, 0.0);
+        REXCVAR_SET(pgr4_native_dlss5_guard, 2.0);
+        REXCVAR_SET(pgr4_native_dlss5_motion, 1.0);
+        REXCVAR_SET(pgr4_native_dlss5_look, true);
+        REXCVAR_SET(pgr4_native_dlss5_look_strength, 1.0);
+        REXCVAR_SET(pgr4_native_dlss5_look_brighten, 1.0);
+        REXCVAR_SET(pgr4_native_dlss5_look_darken, 0.8);
+        REXCVAR_SET(pgr4_native_dlss5_look_saturation, 1.0);
+        REXCVAR_SET(pgr4_native_dlss5_look_hue, 0.5);
+        REXCVAR_SET(pgr4_native_dlss5_look_shadows, 1.0);
+        REXCVAR_SET(pgr4_native_dlss5_look_midtones, 1.0);
+        REXCVAR_SET(pgr4_native_dlss5_look_highlights, 1.0);
+        REXCVAR_SET(pgr4_native_dlss5_compare, 0);
+        REXCVAR_SET(pgr4_native_dlss5_split, 0.5);
+        REXCVAR_SET(pgr4_native_dlss5_view, 0);
+      }
+    }
     ImGui::EndTabItem();
   }
   // Local change (21/11/2026, Tazz: "a tab for everything volumetric"): the volumetric fog, its

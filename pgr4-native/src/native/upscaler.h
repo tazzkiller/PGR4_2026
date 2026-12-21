@@ -37,6 +37,8 @@
 namespace pgr4::native {
 
 class FrameGeneration;
+class GpuTimer;
+class NeuralRendering;
 
 class Upscaler {
  public:
@@ -135,6 +137,17 @@ class Upscaler {
   bool upscaled_this_frame() const { return upscaled_frame_ == frame_; }
   RenderTarget* Upscale(ID3D12GraphicsCommandList* list, RenderTargets& targets,
                         const SurfaceRegs& regs);
+  // Local change (20/12/2026, neural_rendering.h): what DLSS was given this frame, still readable
+  // (NON_PIXEL_SHADER_RESOURCE): the depth (R32_FLOAT, inverted) and the motion vectors (in parts
+  // of the image), the render size they cover from (0, 0), and whether the history started over.
+  // Null pointers on a frame DLSS did not upscale.
+  struct FrameGuides {
+    ID3D12Resource* depth = nullptr;
+    ID3D12Resource* motion = nullptr;
+    uint32_t width = 0, height = 0;
+    bool reset = false;
+  };
+  FrameGuides frame_guides() const;
   // Local change (pgr4 project): the reactive mask of the scene's transparent draws (smoke,
   // sparks, glass), which keep the motion and depth of what is behind them. Before the first of
   // a run of blended draws without depth writes, the scene's color is copied (SnapshotOpaque);
@@ -146,6 +159,12 @@ class Upscaler {
   void DropOpaque() { opaque_frame_ = UINT64_MAX; }
   // Frame generation's inputs, recorded by each Upscale; nullptr: none.
   void set_frame_generation(FrameGeneration* fg) { frame_generation_ = fg; }
+  // Local change (21/12/2026, pgr4_native_dlss5_before_upscale): DLSS 5 on the scene before DLSS, when
+  // it asks (NeuralRendering::Before); nullptr: none. Given at each frame's start.
+  void set_neural(NeuralRendering* neural, GpuTimer* timer) {
+    neural_ = neural;
+    neural_timer_ = timer;
+  }
   // Local change (28/11/2026, pgr4_native_fg_mirror_mask): called in Upscale with the scene's
   // final depth readable (NON_PIXEL_SHADER_RESOURCE) and its render size; the list's compute state
   // may change.
@@ -210,6 +229,8 @@ class Upscaler {
   ID3D12Device* device_ = nullptr;
   const FfxApi* api_ = nullptr;
   FrameGeneration* frame_generation_ = nullptr;
+  NeuralRendering* neural_ = nullptr;  // local change (21/12/2026)
+  GpuTimer* neural_timer_ = nullptr;
   SceneDepthHook scene_depth_hook_ = nullptr;  // local change (pgr4_native_fg_mirror_mask)
   void* scene_depth_ctx_ = nullptr;
   const FfxCamera* camera_ = nullptr;  // the renderer's
@@ -247,6 +268,7 @@ class Upscaler {
   int32_t phase_count_ = 0;
   float jitter_[2] = {};
   bool reset_ = true;
+  bool upscaled_reset_ = false;  // reset_ as the frame's Upscale used it (FrameGuides)
   bool debug_view_ = false;
   bool debug_context_ = false;  // context_ has debug visualization
   // DLSS in place of FSR (local change): the options last given to Streamline, as their render

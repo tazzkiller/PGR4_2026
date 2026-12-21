@@ -18,6 +18,7 @@
 #include <wrl/client.h>
 
 #include <cstdint>
+#include <string>
 
 #include "d3d12_device.h"
 
@@ -61,8 +62,22 @@ class LightMaskPass {
   // Local change (28/11/2026, pgr4_native_fg_hud_mask): `hud` (or null), the HUD's coverage
   // (draw.h HudLayerToRead, its alpha; the flare layer's pixels: to_flares, flare_origin).
 
+  // Development (21/12/2026, pgr4_native_fg_hud_probe): what the HUD layer covered since the last
+  // call and how far the HUD-less copy was from the image there before the mask; empty without a
+  // frame read back. `drawn`: the HUD draws repeated meanwhile (FAULT: some, and nothing covered).
+  std::string HudProbeText(uint64_t drawn);
+
  private:
+  bool EnsureHudProbe();
+  void ReadHudProbe(uint32_t slot);
   D3D12Device& device_;
+  // The HUD probe's: the pass compiled with its counts, their buffer, zeros and readback.
+  static constexpr uint32_t kProbeWords = 5;
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> probe_pso_;
+  Microsoft::WRL::ComPtr<ID3D12Resource> probe_, probe_zero_, probe_read_;
+  bool probe_failed_ = false, probe_pending_[D3D12Device::kFramesInFlight] = {};
+  uint64_t probe_sum_[kProbeWords] = {}, probe_frames_ = 0;
+  double probe_least_ = 100.0, probe_most_ = 0.0;
   Microsoft::WRL::ComPtr<ID3D12RootSignature> signature_;
   Microsoft::WRL::ComPtr<ID3D12PipelineState> pso_;
   // Local change (02/12/2026): the HUD-less image readable through its UAV (typed loads of

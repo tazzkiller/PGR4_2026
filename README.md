@@ -13,6 +13,8 @@ on the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) and the D3D12 rende
   fullscreen; resolution scale, MSAA, anisotropic filtering, sharpness, brightness, motion blur.
 - **NVIDIA DLSS, AMD FSR and Intel XeSS**, with frame generation (DLSS multi frame generation
   also on RTX 40 cards).
+- **DLSS 5** (Neural Rendering) on RTX 40 and 50 cards, with DLSS and your own `nvngx_dlssnr.dll`
+  beside the game: that file is NVIDIA's and is not included.
 - **Ambient occlusion** (XeGTAO), **volumetric fog and lights**, **ENHANCED EFFECTS** and
   **ENHANCED DETAILS** (more detail and draw distance, up to ULTRA+), optional **HD textures**.
 - **Custom race**: 11 more race modes from the game's own events (a line of the CHEATS menu turns
@@ -48,6 +50,7 @@ The build expects these folders side by side:
   thirdparty\streamline\       NVIDIA Streamline SDK 2.14.16 (+ patch)
   thirdparty\XeGTAO\           Intel XeGTAO (XeGTAO.h, XeGTAO.hlsli, LICENSE)
   thirdparty\xess\              Intel XeSS SDK 3.0.2
+  thirdparty\RenoDX\            RenoDX's LICENSE
 ```
 
 ## Build
@@ -83,6 +86,7 @@ Run every command from a *x64 Native Tools Command Prompt for VS 2022* with LLVM
    `thirdparty\streamline`, then make in `include\sl_pcl.h` the one-line change that
    `patches\streamline-sl_pcl-cxx23-to_underlying.diff` describes (`#if __cplusplus == 202302L`
    becomes `#if 0 && __cplusplus == 202302L`): the header does not compile in C++23 without it.
+   DLSS 5 also uses its `external\ngx-sdk\include` and `external\nvapi` headers.
 
 4. **XeGTAO** (ambient occlusion, built into `pgr4.exe`): from
    [GameTechDev/XeGTAO](https://github.com/GameTechDev/XeGTAO) (branch `master`), copy
@@ -93,10 +97,13 @@ Run every command from a *x64 Native Tools Command Prompt for VS 2022* with LLVM
    `XeSS_SDK_3.0.2.zip` from [intel/xess](https://github.com/intel/xess/releases/tag/v3.0.2) and
    unpack it into `thirdparty\xess` (`inc\`, `bin\`, `LICENSE.txt`).
 
-6. **The game's executables**: copy the disc's `default.xex` and Title Update 2's
+6. **RenoDX's license** (DLSS 5's composition and look settings come from it): copy `LICENSE` from
+   [clshortfuse/renodx](https://github.com/clshortfuse/renodx) into `thirdparty\RenoDX`.
+
+7. **The game's executables**: copy the disc's `default.xex` and Title Update 2's
    `default.xexp` into `pgr4\assets\`.
 
-7. **Code generation and build**:
+8. **Code generation and build**:
 
    ```
    cd pgr4
@@ -142,5 +149,8 @@ The optional HD texture pack (`textures_hd.pak`) is not part of this repository.
   FSR and MSAA).
 - [XeSS](https://github.com/intel/xess) by Intel (Intel Simplified Software License): the XeSS
   upscaler, its frame generation and XeLL; its DLLs and license ship beside the game.
+- [RenoDX](https://github.com/clshortfuse/renodx) by Carlos Lopez Jr. (MIT), and its DLSS 5 add-on
+  [RenoDX-DLSS5-Generic](https://github.com/Yukikaze20170315/RenoDX-DLSS5-Generic) (MIT): the
+  luminance rule and the look settings of DLSS 5 (`pgr4-native/src/native/neural_rendering.cpp`).
 - [PGR4-ReGPU](https://github.com/zer0ducksgiven/PGR4-ReGPU) (MIT): the cars' projected shadow fix
   and the method of recording the driver's calls on their own thread.

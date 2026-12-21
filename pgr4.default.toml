@@ -36,9 +36,9 @@ pgr4_native_dlss_jitter_sign = 1
 pgr4_native_dlss_fg_mvec_x = 1
 pgr4_native_dlss_fg_mvec_y = 1
 pgr4_native_dlss_fg_frames = 1
-# DLSS Multi Frame Generation (x3 and more) on an RTX 40, through MFG Unlocker's patches: off
-# (GPU hangs seen with it). true to try it; restart the game to apply.
-pgr4_native_dlss_mfg_unlock = false
+# DLSS Multi Frame Generation (x3 and more) on an RTX 40, through MFG Unlocker's patches: on.
+# false if the game freezes or the GPU hangs (seen on an RTX 4070); restart the game to apply.
+pgr4_native_dlss_mfg_unlock = true
 # With DLSS Frame Generation, wait for the GPU at the end of every frame (CPU and GPU in step):
 # against a wrong sky in the cars' reflections, at the cost of some frames per second. Off.
 pgr4_native_gpu_serialize_fg = false

@@ -11,6 +11,7 @@
 #include "guest_memory.h"
 #include "hook_args.h"
 #include "log.h"
+#include "neural_rendering.h"
 #include "scene_effects.h"
 #include "volumetrics.h"
 #include "texture_layout.h"
@@ -1172,7 +1173,10 @@ Resolver::Image* Resolver::GetImage(const ResolveParams& p, Destination& dest, u
              "resolve destination texture"))
     return nullptr;
   if (depth) {
-    d.Format = DXGI_FORMAT_R32_FLOAT;
+    // Typeless (local change, 20/12/2026): GuestSize reads and writes its bits through R32_UINT
+    // views, which on an R32_FLOAT texture remove the device (887A0001, work\essai_uav; Tazz's crash
+    // at a race's load). Every other view of it names its format.
+    d.Format = DXGI_FORMAT_R32_TYPELESS;
     if (Failed(device_->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d,
                                                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, nullptr,
                                                 IID_PPV_ARGS(&img->depth_r32f)),
@@ -1303,6 +1307,7 @@ bool Resolver::Resolve(ID3D12GraphicsCommandList* list, const ResolveParams& p, 
       }
       effects_->set_fog_volume(fv);
       effects_->Apply(list, *targets_, p.regs, frame_, timer_, /*defer=*/upscaler_ == nullptr);
+      NeuralRendering::CountOther(/*sharpening=*/false);  // local change (20/12/2026): its probe
     }
     // The draws bind their state again after a pass of another's (compute_passes()).
     if (scene_end_ && scene_end_(list, *targets_, p.regs)) ++compute_passes_;

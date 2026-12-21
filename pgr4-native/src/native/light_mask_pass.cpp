@@ -5,9 +5,20 @@
 #include "log.h"
 
 #include <d3dcompiler.h>
+#include <fmt/format.h>
+#include <rex/cvar.h>
 #include <rex/logging.h>
 
+#include <algorithm>
+#include <atomic>
+#include <cstring>
 #include <utility>
+
+// Development (g_pgr4_dev only), read at each Swap.
+REXCVAR_DEFINE_BOOL(pgr4_native_fg_hud_probe, true, "PGR4 native",
+                    "Development: what the frame generation's HUD mask covers, counted on the GPU");
+
+extern std::atomic<bool> g_pgr4_dev;  // draw.cpp: the development build's probes
 
 namespace pgr4::native {
 
@@ -42,7 +53,13 @@ cbuffer Constants : register(b0) {
   uint has_mirrors;
   uint3 pad2;
 };
+#ifdef PROBE
+RWByteAddressBuffer sums : register(u1);  // pixels; the HUD's; |image - copy| there; under 16; 64
+groupshared uint group_sums[5];
+void Mask(uint3 id) {
+#else
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID) {
+#endif
   if (id.x >= uint(rect.z) || id.y >= uint(rect.w)) return;
   bool lit = false;
   if (has_mask != 0) {
@@ -64,6 +81,22 @@ cbuffer Constants : register(b0) {
   }
   const int2 p = int2(id.xy) + rect.xy;
   const float3 f = image_f.Load(int3(p, 0)).rgb;
+#ifdef PROBE
+  InterlockedAdd(group_sums[0], 1);
+  if (has_hud != 0) {
+    const int2 h = clamp(flare_origin + int2((float2(id.xy) + 0.5) * to_flares), int2(0, 0), hud_max);
+    if (hud.Load(int3(h, 0)).a > hud_threshold) {
+      InterlockedAdd(group_sums[1], 1);
+      if (match > 0.0) {  // the copy readable
+        const float3 g = abs(f - hudless[p].rgb);
+        const uint apart = uint(saturate(max(g.r, max(g.g, g.b))) * 255.0 + 0.5);
+        InterlockedAdd(group_sums[2], apart);
+        if (apart < 16) InterlockedAdd(group_sums[3], 1);
+        if (apart < 64) InterlockedAdd(group_sums[4], 1);
+      }
+    }
+  }
+#endif
   // Local change (02/12/2026, pgr4_native_fg_match_mask): a pixel where the copy (taken before the
   // tone map) equals the frame's image only by chance: made unlike it too, as the rest of the
   // image the copy differs from, which the generation takes from the frame.
@@ -74,6 +107,15 @@ cbuffer Constants : register(b0) {
   if (!lit) return;
   hudless[p] = float4(frac(f + 0.5), 1.0);
 }
+#ifdef PROBE
+[numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID, uint at : SV_GroupIndex) {
+  if (at < 5) group_sums[at] = 0;
+  GroupMemoryBarrierWithGroupSync();
+  Mask(id);
+  GroupMemoryBarrierWithGroupSync();
+  if (at < 5) sums.InterlockedAdd(at * 4, group_sums[at]);
+}
+#endif
 )";
 
 struct Constants {
@@ -142,12 +184,14 @@ bool LightMaskPass::Initialize() {
       {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 5, 0, 0, 0},
       {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 5},
   };
-  D3D12_ROOT_PARAMETER params[2] = {};
+  D3D12_ROOT_PARAMETER params[3] = {};
+  params[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV;  // the HUD probe's counts (its shader's)
+  params[2].Descriptor = {1, 0};
   params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
   params[0].DescriptorTable = {2, ranges};
   params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
   params[1].Constants = {0, 0, sizeof(Constants) / 4};
-  const D3D12_ROOT_SIGNATURE_DESC rs = {2, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
+  const D3D12_ROOT_SIGNATURE_DESC rs = {3, params, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE};
   ComPtr<ID3DBlob> blob, err;
   const D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                                          kViews * D3D12Device::kFramesInFlight,
@@ -283,6 +327,93 @@ void LightMaskPass::MirrorCompare(ID3D12GraphicsCommandList* list, uint32_t slot
   mirror_mask_frame_ = frame;
 }
 
+bool LightMaskPass::EnsureHudProbe() {
+  if (probe_pso_) return true;
+  if (probe_failed_) return false;
+  probe_failed_ = true;  // tried once
+  const auto buffer = [&](D3D12_HEAP_TYPE type, uint64_t size, D3D12_RESOURCE_FLAGS flags,
+                          D3D12_RESOURCE_STATES state, ComPtr<ID3D12Resource>& out) {
+    D3D12_HEAP_PROPERTIES hp = {};
+    hp.Type = type;
+    D3D12_RESOURCE_DESC d = {};
+    d.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+    d.Width = size;
+    d.Height = d.DepthOrArraySize = d.MipLevels = 1;
+    d.SampleDesc.Count = 1;
+    d.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+    d.Flags = flags;
+    return !Failed(device_.device()->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &d, state,
+                                                             nullptr, IID_PPV_ARGS(&out)),
+                   "HUD mask probe");
+  };
+  constexpr uint64_t size = kProbeWords * 4;
+  if (!buffer(D3D12_HEAP_TYPE_UPLOAD, size, D3D12_RESOURCE_FLAG_NONE,
+              D3D12_RESOURCE_STATE_GENERIC_READ, probe_zero_) ||
+      !buffer(D3D12_HEAP_TYPE_READBACK, size * D3D12Device::kFramesInFlight,
+              D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, probe_read_) ||
+      !buffer(D3D12_HEAP_TYPE_DEFAULT, size, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+              D3D12_RESOURCE_STATE_COMMON, probe_))
+    return false;
+  void* data = nullptr;
+  if (FAILED(probe_zero_->Map(0, nullptr, &data))) return false;
+  std::memset(data, 0, size);
+  probe_zero_->Unmap(0, nullptr);
+  const pD3DCompile compile = D3DCompiler();
+  const D3D_SHADER_MACRO defines[] = {{"PROBE", "1"}, {nullptr, nullptr}};
+  ComPtr<ID3DBlob> code, error;
+  if (!compile || FAILED(compile(kLightMaskHlsl, sizeof(kLightMaskHlsl) - 1,
+                                 "pgr4_light_mask_probe.hlsl", defines, nullptr, "main", "cs_5_0",
+                                 D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &code, &error))) {
+    REXLOG_ERROR("PGR4 native HUD mask probe: {}",
+                 error ? static_cast<const char*>(error->GetBufferPointer()) : "?");
+    return false;
+  }
+  D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+  pd.pRootSignature = signature_.Get();
+  pd.CS = {code->GetBufferPointer(), code->GetBufferSize()};
+  if (Failed(device_.device()->CreateComputePipelineState(&pd, IID_PPV_ARGS(&probe_pso_)),
+             "HUD mask probe")) {
+    probe_pso_.Reset();
+    return false;
+  }
+  return true;
+}
+
+void LightMaskPass::ReadHudProbe(uint32_t slot) {
+  if (!std::exchange(probe_pending_[slot], false)) return;
+  const D3D12_RANGE range = {slot * size_t(kProbeWords) * 4, (slot + 1) * size_t(kProbeWords) * 4};
+  void* data = nullptr;
+  if (FAILED(probe_read_->Map(0, &range, &data))) return;
+  uint32_t v[kProbeWords];
+  std::memcpy(v, static_cast<const uint8_t*>(data) + range.Begin, sizeof(v));
+  const D3D12_RANGE none = {};
+  probe_read_->Unmap(0, &none);
+  for (uint32_t i = 0; i < kProbeWords; ++i) probe_sum_[i] += v[i];
+  const double part = v[0] ? 100.0 * double(v[1]) / double(v[0]) : 0.0;
+  probe_least_ = std::min(probe_least_, part);
+  probe_most_ = std::max(probe_most_, part);
+  ++probe_frames_;
+}
+
+std::string LightMaskPass::HudProbeText(uint64_t drawn) {
+  if (!probe_frames_) return {};
+  const double pixels = double(std::max<uint64_t>(probe_sum_[0], 1));
+  const double hud = double(std::max<uint64_t>(probe_sum_[1], 1));
+  std::string s = fmt::format(
+      "{} frames read, the HUD layer over {:.2f} % of the image ({:.2f} to {:.2f}); under it the "
+      "copy {:.1f} / 255 from the image before the mask{}, {:.1f} % of it closer than 16, {:.1f} % "
+      "closer than 64{}",
+      probe_frames_, 100.0 * double(probe_sum_[1]) / pixels, probe_least_, probe_most_,
+      double(probe_sum_[2]) / hud, typed_load_ ? "" : " (not readable)",
+      100.0 * double(probe_sum_[3]) / hud, 100.0 * double(probe_sum_[4]) / hud,
+      drawn && !probe_sum_[1] ? " FAULT: HUD drawn again and nothing covered" : "");
+  for (uint64_t& v : probe_sum_) v = 0;
+  probe_frames_ = 0;
+  probe_least_ = 100.0;
+  probe_most_ = 0.0;
+  return s;
+}
+
 void LightMaskPass::Apply(ID3D12GraphicsCommandList* list, uint32_t slot, ID3D12Resource* image,
                           ID3D12Resource* hudless, ID3D12Resource* mask, uint32_t mask_w,
                           uint32_t mask_h, const int32_t rect[4], float threshold,
@@ -366,8 +497,30 @@ void LightMaskPass::Apply(ID3D12GraphicsCommandList* list, uint32_t slot, ID3D12
   gpu.ptr += uint64_t(first) * stride_;
   list->SetComputeRootDescriptorTable(0, gpu);
   list->SetComputeRoot32BitConstants(1, sizeof(c) / 4, &c, 0);
-  list->SetPipelineState(pso_.Get());
+  // Development (21/12/2026): the same pass, counting what the HUD layer covers.
+  const bool probe = g_pgr4_dev.load(std::memory_order_relaxed) &&
+                     REXCVAR_GET(pgr4_native_fg_hud_probe) && EnsureHudProbe();
+  const uint32_t at = slot % D3D12Device::kFramesInFlight;
+  const auto move = [&](D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to) {
+    const D3D12_RESOURCE_BARRIER b = TransitionBarrier(probe_.Get(), from, to);
+    list->ResourceBarrier(1, &b);
+  };
+  if (probe) {
+    ReadHudProbe(at);
+    move(D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+    list->CopyBufferRegion(probe_.Get(), 0, probe_zero_.Get(), 0, kProbeWords * 4);
+    move(D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    list->SetComputeRootUnorderedAccessView(2, probe_->GetGPUVirtualAddress());
+  }
+  list->SetPipelineState(probe ? probe_pso_.Get() : pso_.Get());
   list->Dispatch((uint32_t(rect[2]) + 7) / 8, (uint32_t(rect[3]) + 7) / 8, 1);
+  if (probe) {
+    move(D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    list->CopyBufferRegion(probe_read_.Get(), at * uint64_t(kProbeWords) * 4, probe_.Get(), 0,
+                           kProbeWords * 4);
+    move(D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON);
+    probe_pending_[at] = true;
+  }
   for (D3D12_RESOURCE_BARRIER& b : bs)
     std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
   list->ResourceBarrier(2, bs);

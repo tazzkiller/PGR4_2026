@@ -3,6 +3,7 @@
 
 #include "d3d12_device.h"
 #include "gpu_timer.h"
+#include "neural_rendering.h"
 #include "upscaler.h"
 #include "volumetrics.h"  // local change (25/11/2026): Pgr4ViewKey, the split screen's views
 
@@ -919,7 +920,9 @@ void SceneEffects::XeSetOwn(int weather, const XeTuning* t) {
 // Local change: only in a race, the garage, a replay and the photo mode (src/pgr4_menu.cpp); the
 // menus' scenes drew its shadows where nothing stands.
 bool SceneEffects::Enabled() {
-  return REXCVAR_GET(pgr4_native_gtao) && ::Pgr4GtaoScreen() && !OriginalLook();
+  // Local change (20/12/2026, Tazz): not under DLSS 5's image (NeuralRendering::Alone).
+  return REXCVAR_GET(pgr4_native_gtao) && ::Pgr4GtaoScreen() && !OriginalLook() &&
+         !NeuralRendering::Alone();
 }
 
 bool SceneEffects::Initialize(ID3D12Device* device) {

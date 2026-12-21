@@ -25,6 +25,7 @@
 #include "render_targets.h"
 #include "resolve.h"
 #include "scene_effects.h"
+#include "neural_rendering.h"
 #include "volumetrics.h"
 #include "textures.h"
 #include "upscaler.h"
@@ -977,6 +978,10 @@ bool NativeRenderer::CreatePipeline() {
     REXLOG_ERROR("PGR4 native: scene effects (GTAO) unavailable");
     scene_effects_.reset();
   }
+  // Local change (20/12/2026): DLSS 5 (neural_rendering.h), only on an RTX 40 or 50 with the model's
+  // file there; it makes nothing before it is switched on.
+  NeuralRendering::Detect(device_->device());
+  if (NeuralRendering::Available()) neural_ = std::make_unique<NeuralRendering>(*device_);
   // Local change (20/11/2026): the volumetric light (volumetrics.h). Local change (22/11/2026):
   // only with the launcher's VOLUMETRIC EFFECTS on (pgr4_native_volumetric_effects); off, none made.
   mark[3] = NowNs();
@@ -1057,6 +1062,7 @@ bool NativeRenderer::RebuildPipeline() {
   parked_upscaler_.reset();  // local change: the one kept goes too (another scale)
   upscaler_on_ = false;
   m[k++] = NowNs();  // 1 upscalers
+  neural_.reset();  // local change (20/12/2026), the GPU idle
   hudless_capture_.reset();
   frame_generation_.reset();
   m[k++] = NowNs();  // 2 hud-less image, frame generation
@@ -1522,6 +1528,9 @@ void NativeRenderer::BeginFrameModules() {
   resolver_->BeginFrame(frame_index_, fence, done);
   if (Upscaler* u = upscaler(); u && u->BeginFrame(frame_index_, device_->gpu_busy_ns()))
     rt_->SetSceneScale(u->scale());
+  if (neural_)  // local change (20/12/2026)
+    neural_->BeginFrame(frame_index_, upscaler(), resolver_.get());
+  if (Upscaler* u = upscaler()) u->set_neural(neural_.get(), gpu_timer_);  // (21/12/2026)
   frame_begun_ = true;
 }
 
@@ -2309,6 +2318,13 @@ void NativeRenderer::ExecuteDraw(const DrawState& state, const DrawPrep* prep) {
       (upscaler_ || frame_generation_ || SceneEffects::Enabled() || Volumetrics::Enabled()))
     FindCamera(state);
   if (REXCVAR_GET(pgr4_native_camera_diag)) DiagCamera(state);
+  // Local change (20/12/2026): DLSS 5 over the finished image, before the HUD's first draw and
+  // before the HUD-less copies below (neural_rendering.h).
+  if (neural_ &&
+      neural_->AtDraw(state.regs, prep ? DrawRenderer::ShaderHashes(*prep).second : 0)) {
+    neural_->Apply(device_->command_list(), *rt_, *upscaler_, gpu_timer_);
+    draw_->InvalidateListState();
+  }
   bool hudless_copied = false;
   // Local change (28/11/2026): the HUD-less copy after the frame's last composite (frame_generation.h,
   // hudless.h), read at each draw.
@@ -2548,6 +2564,11 @@ void NativeRenderer::ExecuteResolve(const ResolveParams& p) {
     scene_resolves_ += fmt::format(" [pass {} src {} {},{}-{},{} -> {:08X} {}x{} fmt {}]",
                                    scene_passes_, p.source, p.x0, p.y0, p.x1, p.y1, p.dest_base,
                                    p.dest_width, p.dest_height, p.dest_format);
+  // Local change (20/12/2026): DLSS 5 on a frame without HUD (neural_rendering.h).
+  if (neural_ && neural_->AtResolve(p)) {
+    neural_->Apply(device_->command_list(), *rt_, *upscaler_, gpu_timer_);
+    draw_->InvalidateListState();
+  }
   if (gpu_timer_) gpu_timer_->Pass(device_->command_list(), GpuTimer::KeyResolve(p));
   draw_->LogResolve(p);
   if (frame_generation_) frame_generation_->OnResolve(p);
@@ -3092,6 +3113,10 @@ void NativeRenderer::ExecuteSwap(const SwapCall& swap) {
                     REXCVAR_GET(pgr4_native_fg_light_mask_sun) ? "in" : "out", light_mask_hud_,
                     hdraws, hdrawn, hskipped, hskipped ? " MISSED" : "", hadded,
                     hud_composites_last_);
+        // Local change (21/12/2026): what the HUD's mask covers (light_mask_pass.h).
+        if (light_mask_)
+          if (const std::string covered = light_mask_->HudProbeText(hdrawn); !covered.empty())
+            REXLOG_INFO("PGR4 native frame generation HUD mask over 2 s: {}", covered);
         light_mask_fsr_ = light_mask_dlssg_ = light_mask_none_ = light_mask_flares_ = 0;
         light_mask_hud_ = 0;
       }
@@ -3195,6 +3220,7 @@ void NativeRenderer::ExecuteSwap(const SwapCall& swap) {
   }
   if (fg) fg->OnSwap(present_->front_buffer_base());
   if (hudless_capture_) hudless_capture_->OnSwap(present_->front_buffer_base());
+  if (neural_) neural_->OnSwap(present_->front_buffer_base());  // local change (20/12/2026)
   ID3D12Resource* generated = nullptr;
   if (generate) {
     const ImageRect& r = present_->image_rect();

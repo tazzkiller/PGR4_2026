@@ -5,7 +5,7 @@
 // through sub_82883CC0, which finds a file by name, and sub_82883D30, which reads it like fread
 // for lua_load). The game's Options\Graphics.lua only shows a test card; here the game gets our
 // own page in its place (upscaler, quality mode, frame generation, definition, MSAA, anisotropy;
-// the DLSS preset is pgr4_native_dlss_preset's, E), Lua source generated each time it opens with the current settings, made
+// the DLSS preset's row E, K, L, M), Lua source generated each time it opens with the current settings, made
 // like Options\General.lua (SetupVariableSpinner rows, UIButtons.AddItem/SetSelection).
 //
 // Saving (A) asks for the screen "Options\PN_<one digit per row>.lua" (the upscaler's page:
@@ -17,6 +17,7 @@
 
 #include <windows.h>
 
+#include "native/neural_rendering.h"
 #include "native/overlay.h"
 #include "native/render_targets.h"
 #include "native/renderer.h"
@@ -97,6 +98,9 @@ REXCVAR_DECLARE(int32_t, pgr4_native_details);  // pgr4-native tunables.cpp
 REXCVAR_DECLARE(bool, pgr4_native_volumetric);  // pgr4-native volumetrics.cpp (off by default)
 REXCVAR_DECLARE(bool, pgr4_native_volumetric_effects);  // volumetrics.cpp: the launcher's choice
 REXCVAR_DECLARE(double, pgr4_native_sharpen_dlss);  // pgr4-native upscaler.cpp
+REXCVAR_DECLARE(bool, pgr4_native_dlss5);  // pgr4-native neural_rendering.cpp
+REXCVAR_DECLARE(int32_t, pgr4_native_dlss5_preset);
+REXCVAR_DECLARE(bool, pgr4_native_dlss5_before_upscale);
 REXCVAR_DECLARE(double, pgr4_native_sharpen_fsr);
 
 // pgr4_profile.cpp: Back + Start asked for player 2's sign-out (once), and the sign-out.
@@ -114,6 +118,8 @@ constexpr uint32_t kTextBase = 0x7F5E0000;
 
 const char* const kModes[] = {"auto", "dlaa", "quality", "balanced", "performance",
                               "ultra_performance"};
+// DLSS Super Resolution's presets offered (pgr4_native_dlss_preset), as kPresetE and the next.
+const char* const kDlssPresets[] = {"E", "K", "L", "M"};
 const int kMsaa[] = {1, 2, 4, 8};
 const int kAniso[] = {1, 2, 4, 8, 16};
 // The image format's render heights (pgr4_render_height): 0 the screen's shape, then 1280 x 720
@@ -299,6 +305,22 @@ enum Text : uint32_t {
   // Local change (20/12/2026, Tazz: « tu vas mettre ces modifs dans un ultra+ que tu ajouteras au menu »):
   // the enhanced details' fourth choice, the same in every language as ORIGINAL, HIGH and ULTRA.
   kDetailUltraPlus,
+  // Local change (20/12/2026, Tazz: « ajoute l'option pour l'activer, désactiver dans le menu dlss »):
+  // DLSS 5 (pgr4_native_dlss5), the same word in every language: off, then its two models
+  // (pgr4_native_dlss5_preset), the light one (0) and the full one (1, the default).
+  kDlss5Row,
+  kDlss5Light,
+  kDlss5Full,
+  // Local change (21/12/2026, Tazz: « tu ajouteras une option on / off après dlss5 dans le menu »):
+  // DLSS 5 before the upscale (pgr4_native_dlss5_before_upscale), off / on.
+  kDlss5BeforeRow,
+  // Local change (20/12/2026, Tazz: « après qualité tu vas ajouter un choix preset »): DLSS Super
+  // Resolution's preset, the same in every language.
+  kPresetRow,
+  kPresetE,
+  kPresetK,
+  kPresetL,
+  kPresetM,
   kTextCount
 };
 // IDS_OVER_A_SYSTEM_LINK_HELP (PGR4UIStrings.loc), the Multiplayer menu's system link line:
@@ -320,7 +342,7 @@ const char16_t* const kTexts[kTextCount] = {
     nullptr,  nullptr,  nullptr,  nullptr,  nullptr,  nullptr,  nullptr, nullptr,
     nullptr,  u"X2",    u"X3",    u"X4",    u"X5",    u"X6",    u"MSAA",
     u"DLSS FRAME GENERATION", u"FSR FRAME GENERATION", nullptr, u"60%", u"70%", u"80%", u"90%",
-    u"100%", u"110%", u"120%", u"130%", u"140%", u"150%", u"V1.90 (TAZZ)",
+    u"100%", u"110%", u"120%", u"130%", u"140%", u"150%", u"V1.95 (TAZZ)",
 };
 
 // The others, in each of the game's languages (the loc folders' order), every glyph one the game's
@@ -1421,6 +1443,35 @@ const char16_t* TextIn(Lang lang, Text t) {
   if (t == kDetailHigh) return u"HIGH";
   if (t == kDetailUltra) return u"ULTRA";
   if (t == kDetailUltraPlus) return u"ULTRA+";
+  if (t == kDlss5Row) return u"DLSS 5";
+  // Every glyph checked against the game's own texts (work/loc_dump/check_dlss5_modes.py, all ok).
+  if (t == kDlss5Light) {
+    static constexpr const char16_t* kName[kLangCount] = {
+        u"LEHKÝ", u"LEICHT", u"LIGHT", u"LIGERO", u"LÉGER",  u"KÖNNYŰ", u"LEGGERO",
+        u"軽量",  u"경량",   u"LEKKI", u"ЛЕГКИЙ", u"轻量", u"輕量"};
+    return kName[lang];
+  }
+  if (t == kDlss5Full) {
+    static constexpr const char16_t* kName[kLangCount] = {
+        u"PLNÝ", u"VOLL", u"FULL",  u"COMPLETO", u"COMPLET", u"TELJES", u"COMPLETO",
+        u"フル", u"전체", u"PEŁNY", u"ПОЛНЫЙ",   u"完整",    u"完整"};
+    return kName[lang];
+  }
+  // (work/loc_dump/check_dlss5_before.py, all ok.)
+  if (t == kDlss5BeforeRow) {
+    static constexpr const char16_t* kName[kLangCount] = {
+        u"DLSS 5 PŘED UPSCALE", u"DLSS 5 VOR UPSCALE", u"DLSS 5 BEFORE UPSCALE",
+        u"DLSS 5 ANTES DE UPSCALE", u"DLSS 5 AVANT UPSCALE", u"DLSS 5 UPSCALE ELŐTT",
+        u"DLSS 5 PRIMA DI UPSCALE", u"UPSCALEの前にDLSS 5", u"UPSCALE 전에 DLSS 5",
+        u"DLSS 5 PRZED UPSCALE", u"DLSS 5 ДО UPSCALE", u"DLSS 5 在 UPSCALE 之前",
+        u"DLSS 5 在 UPSCALE 之前"};
+    return kName[lang];
+  }
+  if (t == kPresetRow) return u"PRESET";
+  if (t == kPresetE) return u"E";
+  if (t == kPresetK) return u"K";
+  if (t == kPresetL) return u"L";
+  if (t == kPresetM) return u"M";
   if (t == kAspect169) return u"16:9";
   if (t == kAspect1610) return u"16:10";
   if (t == kAspect219) return u"21:9";
@@ -1478,6 +1529,9 @@ struct Values {
   int res = 0;     // index in ScreenModes (fullscreen_resolution)
   int dlssfg = 0;  // DLSS-G off, or its frames generated (the dlssfg row, MfgRow)
   int xefg = 0;    // XeSS-FG off, or its frames generated (the xefg row, XessMfgRow; 13/12/2026)
+  int dlss5 = 0;   // DLSS 5 off, light, full (pgr4_native_dlss5, pgr4_native_dlss5_preset)
+  int dlss5_before = 0;  // DLSS 5 before the upscale, off / on (pgr4_native_dlss5_before_upscale)
+  int preset = 0;  // index in kDlssPresets (pgr4_native_dlss_preset)
   int bright = 4;  // index in kBrightLevels (pgr4_native_brightness)
   int fps = 0;     // index in FpsChoices (pgr4_native_present_interval, pgr4_native_fps_limit)
   int vsync = 1;   // off / on (d3d12_present_vsync)
@@ -1550,6 +1604,11 @@ Values CurrentValues() {
                ? std::clamp(REXCVAR_GET(pgr4_native_xess_fg_frames), 1,
                             int(std::min(3u, pgr4::native::xess::MaxGeneratedFrames())))
                : 0;
+  v.dlss5 = !REXCVAR_GET(pgr4_native_dlss5) ? 0 : REXCVAR_GET(pgr4_native_dlss5_preset) == 1 ? 2 : 1;
+  v.dlss5_before = REXCVAR_GET(pgr4_native_dlss5_before_upscale) ? 1 : 0;
+  // Another preset (set in pgr4.toml or the overlay) shows as E, kept unless the row is changed.
+  for (int i = 0; i < int(std::size(kDlssPresets)); ++i)
+    if (_stricmp(REXCVAR_GET(pgr4_native_dlss_preset).c_str(), kDlssPresets[i]) == 0) v.preset = i;
   v.scale = std::clamp(REXCVAR_GET(pgr4_native_resolution_scale), 1, 4) - 1;
   v.aspect = IndexOf(kAspects, int(REXCVAR_GET(pgr4_render_height)), 0);
   v.split = REXCVAR_GET(pgr4_split_side_by_side) ? 1 : 0;
@@ -1665,14 +1724,16 @@ std::vector<Row> RowsFor(Page page, const Values& v) {
     return rows;
   }
   rows.push_back({"upscaler", kUpscaler, upscalers, upscaler});
-  // The quality mode, DLSS's or FSR's (Upscaler::Initialize), each its own; the DLSS preset is the
-  // setting's (E).
+  // The quality mode, DLSS's or FSR's (Upscaler::Initialize), each its own.
   const int kind = ShownKind(v);
   rows.push_back({"mode",
                   kQuality,
                   {kModeAuto, kModeDlaa, kModeQuality, kModeBalanced, kModePerformance,
                    kModeUltra},
                   v.mode[kind]});
+  // Local addition (20/12/2026, Tazz): DLSS's preset, with DLSS (PN_Shows).
+  if (pgr4::native::streamline::Active())
+    rows.push_back({"preset", kPresetRow, {kPresetE, kPresetK, kPresetL, kPresetM}, v.preset});
   // The upscaler's sharpening (Upscaler::Sharpen, its CAS after DLSS or FSR), one per upscaler:
   // the one chosen on the page gets it. Restored 31/10/2026 (only in the overlay since the
   // per-upscaler settings, absent from both menus).
@@ -1680,6 +1741,12 @@ std::vector<Row> RowsFor(Page page, const Values& v) {
     std::vector<Text> items;
     for (int i = 0; i <= 20; ++i) items.push_back(Text(kSharp0 + i));
     rows.push_back({"sharp", kSharpRow, items, v.sharp[kind]});
+  }
+  // Local addition (20/12/2026): DLSS 5, with DLSS (PN_Shows), on an RTX 40 or 50 with the
+  // model's file beside the game.
+  if (pgr4::native::NeuralRendering::Available()) {
+    rows.push_back({"dlss5", kDlss5Row, {kBlurOff, kDlss5Light, kDlss5Full}, v.dlss5});
+    rows.push_back({"dlss5before", kDlss5BeforeRow, {kBlurOff, kBlurOn}, v.dlss5_before});
   }
   // Frame generation with the upscaler's own: DLSS-G with DLSS, FidelityFX's with FSR, XeSS-FG
   // with XeSS (branch xe).
@@ -1736,6 +1803,9 @@ Values DecodePage(const std::string& digits) {
     else if (name == "framegen") v.framegen[ShownKind(v)] = d;
     else if (name == "dlssfg") v.dlssfg = d;
     else if (name == "xefg") v.xefg = d;
+    else if (name == "dlss5") v.dlss5 = d;
+    else if (name == "dlss5before") v.dlss5_before = d;
+    else if (name == "preset") v.preset = d;
     else if (name == "scale") v.scale = d;
     else if (name == "aspect") v.aspect = d;
     else if (name == "split") v.split = d;
@@ -1935,6 +2005,9 @@ function PN_Shows(name)
   if name == "mode_ID" then return kind ~= 0 end
   if name == "sharp_ID" then return kind ~= 0 end
   if name == "framegen_ID" then return kind ~= 0 and PN_fg[kind] == true and not (kind == 1 and PN_mfg) and not (kind == 3 and PN_xmfg) end
+  if name == "dlss5_ID" then return kind == 1 end
+  if name == "dlss5before_ID" then return kind == 1 end
+  if name == "preset_ID" then return kind == 1 end
   if name == "dlssfg_ID" then return kind == 1 and PN_mfg end
   if name == "xefg_ID" then return kind == 3 and PN_xmfg end
   if name == "msaa_ID" then return kind == 0 end
@@ -2182,6 +2255,9 @@ std::string PageChanges(const Values& opened, const Values& want) {
   note("dlss sharpening", opened.sharp[1], want.sharp[1]);
   note("fsr sharpening", opened.sharp[2], want.sharp[2]);
   note("xess sharpening", opened.sharp[3], want.sharp[3]);
+  note("dlss 5", opened.dlss5, want.dlss5);
+  note("dlss 5 before the upscale", opened.dlss5_before, want.dlss5_before);
+  note("dlss preset", opened.preset, want.preset);
   note("dlss-g", opened.framegen[1], want.framegen[1]);
   note("fsr frame generation", opened.framegen[2], want.framegen[2]);
   note("xess frame generation", opened.framegen[3], want.framegen[3]);
@@ -2265,6 +2341,13 @@ void ApplyPage(const Values& want, const Values& opened, bool restart = false) {
     REXCVAR_SET(pgr4_native_volumetric, want.volumetric != 0);
   // Read at each frame (pgr4-native renderer.cpp ApplyMotionBlurRule: a race and its replay).
   if (want.blur != opened.blur) REXCVAR_SET(pgr4_disable_motion_blur, want.blur == 0);
+  // Read at each frame (pgr4-native neural_rendering.cpp).
+  if (want.dlss5 != opened.dlss5) {
+    REXCVAR_SET(pgr4_native_dlss5, want.dlss5 != 0);
+    if (want.dlss5) REXCVAR_SET(pgr4_native_dlss5_preset, want.dlss5 == 2 ? 1 : 0);
+  }
+  if (want.dlss5_before != opened.dlss5_before)
+    REXCVAR_SET(pgr4_native_dlss5_before_upscale, want.dlss5_before != 0);
   // Read at each upscale: each upscaler's own sharpening.
   if (want.sharp[1] != opened.sharp[1])
     REXCVAR_SET(pgr4_native_sharpen_dlss, want.sharp[1] * 0.05);
@@ -2292,6 +2375,11 @@ void ApplyPage(const Values& want, const Values& opened, bool restart = false) {
       REXCVAR_SET(pgr4_native_dlss_mode, std::string(kModes[want.mode[1]]));
       if (want.upscaler == 1) recreate = true;
     }
+    // Read at each upscale: Streamline makes DLSS again with it at the next one, no restart
+    // (upscaler.cpp EvaluateDlss, its options_key; sl.dlss dlssEntry.cpp, modeOrSizeOrPresetChanged).
+    if (want.preset != opened.preset)
+      REXCVAR_SET(pgr4_native_dlss_preset,
+                  std::string(kDlssPresets[std::clamp(want.preset, 0, int(std::size(kDlssPresets)) - 1)]));
     if (want.mode[2] != opened.mode[2]) {
       REXCVAR_SET(pgr4_native_fsr_mode, std::string(kModes[want.mode[2]]));
       if (want.upscaler == 2) recreate = true;
