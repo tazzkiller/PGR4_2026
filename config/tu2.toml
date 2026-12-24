@@ -541,6 +541,23 @@ name = "Pgr4MenuRepeatStepHook"
 registers = ["f13"]
 after_instruction = true
 
+# The photo camera's zoom (sub_827D2400): lfs f13,-30176(r11) loads the 0.1 of the fov it moves by
+# each frame; f28 the stick, f29 the frame's time (1/30 s at the most), r31 the camera (local
+# addition, 23/12/2026, pgr4_photo_zoom_time).
+[[midasm_hook]]
+address = 0x827D2780
+name = "Pgr4PhotoZoomHook"
+registers = ["f13", "f28", "f29", "r31"]
+after_instruction = true
+
+# A menu slider moved with the left stick (sub_8288E368): lfs f0,40(r26) loads the stick, times the
+# slider's step added each frame (local addition, 23/12/2026, pgr4_menu_stick_slider_time).
+[[midasm_hook]]
+address = 0x8288E6EC
+name = "Pgr4MenuStickSliderHook"
+registers = ["f0"]
+after_instruction = true
+
 [[midasm_hook]]
 address = 0x829D703C  # li r11,1: HDR enabled -> 0 (pgr4_disable_hdr)
 name = "Pgr4HdrFlagHook"
@@ -569,4 +586,60 @@ after_instruction = true
 address = 0x8238AE74  # vmsum4fp128 v31,v0,v123 (loop 0x8238AE30)
 name = "Pgr4HungEntryPlaneHook"
 registers = ["r30", "v31", "f30", "v113", "v118", "v119", "v120", "v121", "v122"]
+after_instruction = true
+
+# The 3D spectators in groups (local addition, pgr4_crowd_groups, src/pgr4_hooks.cpp): how many copies of a
+# crowd mesh its index buffer holds (sub_823F4820), so how many spectators one draw can have. The game
+# works it out (0x8000 / (indices + 1), stored at the mesh's +48), then brings it back to 1 just above.
+[[midasm_hook]]
+address = 0x823F4878  # addi r8,r11,-1 (r11 the copies, r31 the mesh)
+name = "Pgr4CrowdGroupHook"
+registers = ["r11", "r31"]
+
+# All the spectators within the 3D distance in 3D (local addition, pgr4_crowd_all_3d, src/pgr4_hooks.cpp): the
+# crowd's stores larger, by the game's own rules. The size its people's manager is made with (sub_82402DA0).
+[[midasm_hook]]
+address = 0x82402F58  # ori r3,r3,30672
+name = "Pgr4CrowdPeopleRoomHook"
+registers = ["r3"]
+after_instruction = true
+
+# The people made, compared with 330 (sub_823E8678).
+[[midasm_hook]]
+address = 0x823E8694  # lwz r11,0(r29) (r30 the manager)
+name = "Pgr4CrowdPeopleHook"
+registers = ["r11", "r30"]
+after_instruction = true
+
+# A pose buffer's size (sub_823F4490).
+[[midasm_hook]]
+address = 0x823F44B4  # ori r3,r3,25152 (r29 the poses)
+name = "Pgr4CrowdPoseBufferHook"
+registers = ["r3", "r29"]
+after_instruction = true
+
+# The table of the shared poses, 420 entries (sub_823F3BF0): not used once full.
+[[midasm_hook]]
+address = 0x823F3C70  # lbz r11,32(r11) (r31 the poses)
+name = "Pgr4CrowdPoseTableHook"
+registers = ["r11", "r31"]
+after_instruction = true
+
+# The list of the 3D spectators made into pieces (sub_823FDCA8): its places, a piece's address, a shadow's.
+[[midasm_hook]]
+address = 0x823FDCD8  # li r11,880 (r30 the renderer)
+name = "Pgr4CrowdPlacesHook"
+registers = ["r11", "r30"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x823FDEB0  # add r11,r11,r30
+name = "Pgr4CrowdPieceHook"
+registers = ["r11", "r30"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x823FDF34  # rlwinm r9,r9,1,0,30
+name = "Pgr4CrowdShadowHook"
+registers = ["r9", "r30"]
 after_instruction = true

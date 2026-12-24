@@ -42,6 +42,17 @@ REXCVAR_DEFINE_BOOL(pgr4_native_resolve_specialize, true, "PGR4 native",
 // Local change (pgr4 project).
 REXCVAR_DEFINE_STRING(pgr4_native_resolve_readback_dump, "", "PGR4 native",
                       "Development: folder the read-back resolves' texels are written to");
+// Local change (24/12/2026, a dark line at the top and left of the photos taken, not on the screen
+// before): the shutter adds its sub-images up with a rectangle from -1 to 1 (sub_824B8318,
+// sub_824B7D88) drawn with pixel centers at 0, half a pixel of the game's to the right and down. At
+// the scale 1 it still covers every pixel's center; at the scale N it starts at N / 2 host pixels and
+// leaves the first N / 2 (rounded down) rows and columns black. The Xenos plugin fills that gap in
+// its resolves with the first pixel surely covered (resolve_resolution_scale_fill_half_pixel_offset,
+// on by default; rex/graphics/util/draw.cpp GetResolveInfo, the same condition). Here for the photo's
+// texture only (*0x82AB413C); every other resolve as before. Read at each resolve.
+REXCVAR_DEFINE_BOOL(pgr4_native_photo_edge_fill, true, "PGR4 native",
+                    "The photo taken has no dark line at its top and left edges at a resolution "
+                    "scale above 1 (filled with the pixel next to it, as the Xenos plugin does)");
 REXCVAR_DEFINE_BOOL(pgr4_native_b5g6r5_staged, true, "PGR4 native",
                     "Without a typed UAV store of B5G6R5 (NVIDIA), resolve k_5_6_5 / k_6_5_5 "
                     "through an R16_UINT image; off skips those resolves (the textures keep "
@@ -200,7 +211,8 @@ cbuffer Params : register(b0) {
                         // also the converted color into dst_float
   int cb_exp_bias;
   uint cb_dest_layout;  // DestLayout of dst
-  uint pad;
+  uint cb_first;        // the first host texel copied from its own pixel on each axis, those before
+                        // it from that one (the photo's edge, the generic shader only; 0: none)
   float2 src_scale;     // host pixels of the render target per guest pixel (RenderScale)
   uint2 dest_scale;     // host texels of the image per guest texel (DrawResolutionScale)
 };
@@ -406,7 +418,11 @@ void main(uint3 id : SV_DispatchThreadID) {
   float4 floats;
   // The host pixel under the host texel's center, in guest pixels (the guest pixel's center at
   // scales of 1).
-  float2 g = float2(src_origin) + (float2(id.xy) + 0.5) / float2(dest_scale);
+  uint2 from = id.xy;
+#if !SPECIALIZED
+  from = max(from, cb_first.xx);
+#endif
+  float2 g = float2(src_origin) + (float2(from) + 0.5) / float2(dest_scale);
   uint4 v = PackPixel(int2(g * src_scale), floats);
   uint2 p = dest_origin * dest_scale + id.xy;
 #if DEPTH
@@ -429,7 +445,7 @@ struct ShaderConstants {
   uint32_t dest_origin[2];
   uint32_t dest_format, src_format, flags;  // flags: kShader's cb_flags
   int32_t exp_bias;
-  uint32_t dest_layout, pad;
+  uint32_t dest_layout, first;
   float src_scale[2];
   uint32_t dest_scale[2];
 };
@@ -573,6 +589,11 @@ bool DecodeResolve(const uint8_t* base, const HookArgs& args, ResolveParams* out
   }
   p.dest_base += lv->array_slice_stride_bytes * slice;
   p.dest_tiled = key.tiled;
+  // Local change (24/12/2026): the photo's texture, pixel centers at 0 (PA_SU_VTX_CNTL, 0x2302, bit
+  // 0 clear) as in the plugin's rule.
+  p.fill_edge = tex == Load32(base, 0x82AB413Cu) &&
+                !(Load32(base, device + kDevShadow2300 + 4 * (0x2302 - 0x2300)) & 1) &&
+                REXCVAR_GET(pgr4_native_photo_edge_fill);
   p.dest_pitch_blocks = lv->row_pitch_bytes >> DestBppLog2(p.dest_format);
   p.dest_extent_bytes = lv->array_slice_data_extent_bytes;
 
@@ -1491,10 +1512,15 @@ bool Resolver::Copy(ID3D12GraphicsCommandList* list, const ResolveParams& p, Ren
   c.src_scale[0] = rt->scale.factor(0);
   c.src_scale[1] = rt->scale.factor(1);
   c.dest_scale[0] = c.dest_scale[1] = img->view.scale;
+  // Local change (24/12/2026): the photo's edge, with the generic shader (nothing to compile).
+  if (p.fill_edge && src.left == 0 && src.top == 0 && dx == 0 && dy == 0 &&
+      rt->scale.factor(0) == float(img->view.scale) && rt->scale.factor(1) == float(img->view.scale))
+    c.first = img->view.scale >> 1;
   ID3D12DescriptorHeap* heaps[] = {heap_.Get()};
   list->SetDescriptorHeaps(1, heaps);
   list->SetComputeRootSignature(pipelines_->root_signature.Get());
-  list->SetPipelineState(pipelines_->Get(PipelineSpec::Of(depth, rt->samples > 1, c)));
+  list->SetPipelineState(c.first ? pipelines_->generic[(depth ? 2 : 0) + (rt->samples > 1 ? 1 : 0)].Get()
+                                 : pipelines_->Get(PipelineSpec::Of(depth, rt->samples > 1, c)));
   list->SetComputeRoot32BitConstants(0, sizeof(c) / 4, &c, 0);
   list->SetComputeRootDescriptorTable(1, gpu);
   if (timer_) timer_->Pass(list, GpuTimer::KeyResolve(p, GpuTimer::kResolveCopy));

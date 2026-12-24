@@ -55,6 +55,10 @@ pgr4_native_texture_hd = true
 # Our shaders of the cars, the water and the wet roads (GRAPHICS, ENHANCED REFLECTIONS): off by default.
 pgr4_native_enhanced_reflections = true
 pgr4_native_details = 0
+# All the spectators near the camera in 3D, none left as a flat picture (GRAPHICS, ENHANCED CROWD): off by default.
+pgr4_crowd_all_3d = false
+# The cars' headlights' flares (GRAPHICS, CAR FLARE EFFECT): 0 full, the game's (1), 1 medium (0.75), 2 light (0.5).
+pgr4_native_car_flare = 0
 pgr4_native_brightness = 100
 pgr4_native_present_interval = 1
 pgr4_native_fps_limit = 0

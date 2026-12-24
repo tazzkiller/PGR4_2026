@@ -201,6 +201,8 @@ REXCVAR_DECLARE(double, pgr4_native_upscaler_lod_offset);
 REXCVAR_DECLARE(double, pgr4_native_msaa_texture_soften);  // draw.cpp
 REXCVAR_DECLARE(double, pgr4_camera_shake_scale);  // src/pgr4_hooks.cpp
 REXCVAR_DECLARE(double, pgr4_crowd_3d_radius);     // src/pgr4_hooks.cpp
+REXCVAR_DECLARE(bool, pgr4_crowd_all_3d);          // src/pgr4_hooks.cpp (the GRAPHICS page)
+REXCVAR_DECLARE(int32_t, pgr4_native_car_flare);   // shader_replace.cpp (the GRAPHICS page)
 REXCVAR_DECLARE(bool, pgr4_car_shadow_fix);         // src/pgr4_hooks.cpp
 REXCVAR_DECLARE(bool, pgr4_native_alpha_to_coverage);  // draw.cpp
 REXCVAR_DECLARE(double, pgr4_native_coplanar_bias);     // draw.cpp
@@ -435,6 +437,8 @@ std::string SaveRendererSettings(bool upscaler_on) {
       {"pgr4_native_reactive_scale", rex::cvar::GetFlagByName("pgr4_native_reactive_scale")},
       {"pgr4_native_reactive_max", rex::cvar::GetFlagByName("pgr4_native_reactive_max")},
       {"pgr4_crowd_3d_radius", rex::cvar::GetFlagByName("pgr4_crowd_3d_radius")},
+      {"pgr4_crowd_all_3d", REXCVAR_GET(pgr4_crowd_all_3d) ? "true" : "false"},
+      {"pgr4_native_car_flare", std::to_string(REXCVAR_GET(pgr4_native_car_flare))},
       {"pgr4_car_shadow_fix", REXCVAR_GET(pgr4_car_shadow_fix) ? "true" : "false"},
       {"pgr4_native_alpha_to_coverage",
        REXCVAR_GET(pgr4_native_alpha_to_coverage) ? "true" : "false"},
@@ -457,6 +461,12 @@ std::string SaveRendererSettings(bool upscaler_on) {
       {"pgr4_native_tune_flare_halo", rex::cvar::GetFlagByName("pgr4_native_tune_flare_halo")},
       {"pgr4_native_tune_flare_car", rex::cvar::GetFlagByName("pgr4_native_tune_flare_car")},
       {"pgr4_native_tune_flare_car_halo", rex::cvar::GetFlagByName("pgr4_native_tune_flare_car_halo")},
+      {"pgr4_native_tune_flare_car_no_fog",
+       rex::cvar::GetFlagByName("pgr4_native_tune_flare_car_no_fog")},
+      {"pgr4_native_tune_flare_car_dlss5",
+       rex::cvar::GetFlagByName("pgr4_native_tune_flare_car_dlss5")},
+      {"pgr4_native_tune_flare_car_dlss5_no_fog",
+       rex::cvar::GetFlagByName("pgr4_native_tune_flare_car_dlss5_no_fog")},
       {"pgr4_native_tune_glass_reflect",
        rex::cvar::GetFlagByName("pgr4_native_tune_glass_reflect")},
       {"pgr4_native_tune_glass_sky", rex::cvar::GetFlagByName("pgr4_native_tune_glass_sky")},

@@ -90,6 +90,7 @@ REXCVAR_DECLARE(int32_t, pgr4_native_dlss_fg_mvec_y);
 REXCVAR_DECLARE(double, pgr4_native_tune_flare);       // pgr4-native shader_replace.cpp
 REXCVAR_DECLARE(double, pgr4_native_tune_flare_halo);
 REXCVAR_DECLARE(double, pgr4_native_tune_flare_car);  // pgr4-native shader_replace.cpp
+REXCVAR_DECLARE(double, pgr4_native_tune_flare_car_no_fog);
 REXCVAR_DECLARE(std::string, pgr4_native_tune_water_light_rain);
 REXCVAR_DECLARE(std::string, pgr4_native_xegtao_fog);   // pgr4-native scene_effects.cpp
 REXCVAR_DECLARE(double, pgr4_native_xegtao_intensity);
@@ -611,7 +612,7 @@ void Pgr4MigrateSettings() {
   // Local change (16/11/2026): each step once, for a pgr4.toml older than it (pgr4_settings_version;
   // pgr4.default.toml has the current one). Before, the steps ran at every start: a player who
   // chose the GTAO's old values again had them replaced at the next.
-  constexpr int32_t kSettingsVersion = 20;
+  constexpr int32_t kSettingsVersion = 21;
   const int32_t from = REXCVAR_GET(pgr4_settings_version);
   if (from >= kSettingsVersion) return;
   if (from < 1) MigrateToVersion1();
@@ -847,6 +848,23 @@ void Pgr4MigrateSettings() {
                 "# DLSS Multi Frame Generation (x3 and more) on an RTX 40: on, the default. false if "
                 "the game freezes or the GPU hangs; restart the game to apply.");
     REXLOG_INFO("PGR4 settings: pgr4_native_dlss_mfg_unlock in pgr4.toml from false to true");
+  }
+  // Version 21 (23/12/2026, Tazz: « tu mettras les valeurs des flares des phares à 1 partout »): the
+  // cars' headlights' flares the game's by default, with the volumetric fog (0.5 before) and without
+  // (0.75), GRAPHICS's CAR FLARE EFFECT over them; the same rule as versions 4 and 5: exactly the former
+  // defaults.
+  if (from < 21) {
+    constexpr const char* kWhy = "# The cars' headlights' flares, 1 the game's (src/pgr4_profile.cpp).";
+    if (REXCVAR_GET(pgr4_native_tune_flare_car) == 0.5) {
+      REXCVAR_SET(pgr4_native_tune_flare_car, 1.0);
+      SaveSetting("pgr4_native_tune_flare_car", "1.000000", kWhy);
+      REXLOG_INFO("PGR4 settings: pgr4_native_tune_flare_car in pgr4.toml from 0.5 to 1");
+    }
+    if (REXCVAR_GET(pgr4_native_tune_flare_car_no_fog) == 0.75) {
+      REXCVAR_SET(pgr4_native_tune_flare_car_no_fog, 1.0);
+      SaveSetting("pgr4_native_tune_flare_car_no_fog", "1.000000", kWhy);
+      REXLOG_INFO("PGR4 settings: pgr4_native_tune_flare_car_no_fog in pgr4.toml from 0.75 to 1");
+    }
   }
   REXCVAR_SET(pgr4_settings_version, kSettingsVersion);
   SaveSetting("pgr4_settings_version", std::to_string(kSettingsVersion),

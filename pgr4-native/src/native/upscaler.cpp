@@ -125,6 +125,19 @@ REXCVAR_DEFINE_STRING(pgr4_native_dlss_preset, "E", "PGR4 native",
                       "next frame (EvaluateDlss)");
 // Local change (pgr4 project): DLSS's jitter offset is the draws' jitter times this (1 or -1):
 // Streamline's docs give no sign convention.
+// Local change (23/12/2026, Tazz: a black screen after a change to DLAA at 4K; fiche 131): out of memory
+// (Windows' commit limit), NGX could not make DLSS and was asked again at every frame, 373 times in 5 s,
+// each time taking all the memory left before failing, until a thread of the game was refused (Win32
+// error 1455) and the game waited for it for ever. Now asked once per set of options; the renderer then
+// goes back to the last quality mode and preset that ran, or to FSR without one (as when DLSS is not
+// available). Read at each upscale and at each frame's start (renderer.cpp).
+REXCVAR_DEFINE_BOOL(pgr4_native_dlss_failure_fallback, true, "PGR4 native",
+                    "DLSS: when NGX fails to make it, the last settings that ran taken back (or "
+                    "FSR), not asked again at every frame (off: asked again at every frame)");
+// Development: the next this many makings of DLSS taken as failed, to see the return to the last
+// settings without filling the memory.
+REXCVAR_DEFINE_INT32(pgr4_native_dev_dlss_fail, 0, "PGR4 native",
+                     "Development: the next this many times DLSS is made are taken as failed");
 REXCVAR_DEFINE_INT32(pgr4_native_dlss_jitter_sign, 1, "PGR4 native",
                      "DLSS: sign of the jitter offset given to DLSS against the draws' (1 or -1)");
 REXCVAR_DEFINE_INT32(pgr4_native_motion_dump, 0, "PGR4 native",
@@ -459,6 +472,7 @@ Upscaler::~Upscaler() {
 
 bool Upscaler::Initialize(ID3D12Device* device) {
   device_ = device;
+  dlss_mode_ = REXCVAR_GET(pgr4_native_dlss_mode);
   max_width_ = RenderExtent(REXCVAR_GET(pgr4_native_upscaler_width), kSceneWidth);
   max_height_ = RenderExtent(REXCVAR_GET(pgr4_native_upscaler_height), SceneHeight());
   // Local addition (11/12/2026, branch xe): XeSS Super Resolution (xess.h), its render size from
@@ -1216,6 +1230,10 @@ RenderTarget* Upscaler::Upscale(ID3D12GraphicsCommandList* list, RenderTargets& 
   if (upscaled_frame_ == frame_) return upscaled_ ? &output_ : nullptr;
   upscaled_frame_ = frame_;
   upscaled_ = false;
+  // Local change (23/12/2026, pgr4_native_dlss_failure_fallback): failed with these options.
+  if (dlss_ && dlss_failed_ && REXCVAR_GET(pgr4_native_dlss_failure_fallback) &&
+      DlssOptionsKey() == dlss_options_)
+    return nullptr;
 
   RenderTarget* color = targets.GetColor(regs, 0, SceneHeight());
   RenderTarget* depth = targets.GetDepth(regs, SceneHeight());
@@ -1557,6 +1575,13 @@ ID3D12Resource* Upscaler::FloatDepth(ID3D12GraphicsCommandList* list, RenderTarg
   return depth_resource;
 }
 
+// Local change (moved out of EvaluateDlss on 23/12/2026, unchanged).
+uint64_t Upscaler::DlssOptionsKey() const {
+  return (uint64_t(render_width_) | uint64_t(render_height_) << 16 | uint64_t(OutputWidth()) << 32 |
+          uint64_t(OutputHeight()) << 48) ^
+         std::hash<std::string>{}(REXCVAR_GET(pgr4_native_dlss_preset));
+}
+
 // Local change (pgr4 project): DLSS Super Resolution through Streamline (streamline.h).
 bool Upscaler::EvaluateDlss(ID3D12GraphicsCommandList* list, RenderTarget* depth) {
   const streamline::Api& sl_api = streamline::api();
@@ -1572,9 +1597,7 @@ bool Upscaler::EvaluateDlss(ID3D12GraphicsCommandList* list, RenderTarget* depth
 
   // The options when the render or output size changed: the mode from their ratio.
   // (And the preset's, which the overlay changes live: overlay.h.)
-  const uint64_t options_key = (uint64_t(render_width_) | uint64_t(render_height_) << 16 |
-                                uint64_t(OutputWidth()) << 32 | uint64_t(OutputHeight()) << 48) ^
-                               std::hash<std::string>{}(REXCVAR_GET(pgr4_native_dlss_preset));
+  const uint64_t options_key = DlssOptionsKey();
   if (options_key != dlss_options_) {
     const float ratio = std::max(float(OutputWidth()) / float(render_width_),
                                  float(OutputHeight()) / float(render_height_));
@@ -1604,6 +1627,8 @@ bool Upscaler::EvaluateDlss(ID3D12GraphicsCommandList* list, RenderTarget* depth
                   preset == sl::DLSSPreset::eDefault ? '-' : char('A' + int(preset) - 1),
                   s.renderWidthMin, s.renderHeightMin, s.renderWidthMax, s.renderHeightMax);
     dlss_options_ = options_key;
+    dlss_made_ = dlss_failed_ = false;
+    dlss_preset_ = REXCVAR_GET(pgr4_native_dlss_preset);
   }
 
   // The camera (UpdateCamera, at the start of Upscale).
@@ -1682,8 +1707,18 @@ bool Upscaler::EvaluateDlss(ID3D12GraphicsCommandList* list, RenderTarget* depth
     return false;
   }
   const sl::BaseStructure* inputs[] = {&viewport};
-  if (const sl::Result r = sl_api.evaluateFeature(sl::kFeatureDLSS, *token, inputs,
-                                                   uint32_t(std::size(inputs)), list);
+  // Development (pgr4_native_dev_dlss_fail): this making taken as failed.
+  const bool asked_to_fail =
+      g_pgr4_dev && !dlss_made_ && REXCVAR_GET(pgr4_native_dev_dlss_fail) > 0;
+  if (asked_to_fail) {
+    REXCVAR_SET(pgr4_native_dev_dlss_fail, REXCVAR_GET(pgr4_native_dev_dlss_fail) - 1);
+    REXLOG_INFO("PGR4 native DLSS: a failure asked for (pgr4_native_dev_dlss_fail), {} left",
+                REXCVAR_GET(pgr4_native_dev_dlss_fail));
+  }
+  if (const sl::Result r =
+          asked_to_fail ? sl::Result::eErrorNGXFailed
+                        : sl_api.evaluateFeature(sl::kFeatureDLSS, *token, inputs,
+                                                 uint32_t(std::size(inputs)), list);
       r != sl::Result::eOk) {
     // Local change (28/11/2026, pgr4_native_dlss_vram_warning, streamline.cpp): 39 is returned after
     // a successful evaluate: the output is there, the frame goes on (its DLSS-G tags, MarkScene).
@@ -1691,9 +1726,14 @@ bool Upscaler::EvaluateDlss(ID3D12GraphicsCommandList* list, RenderTarget* depth
       PGR4_WARN_ONCE("PGR4 native DLSS: slEvaluateFeature: out of video memory (39), output kept");
     } else {
       PGR4_WARN_ONCE("PGR4 native DLSS: slEvaluateFeature failed ({})", int(r));
+      // NGX could not make it (the other results are a frame's: its token, tags or constants). One
+      // already made that fails to run is asked again at the next frame, as before: nothing is made
+      // again then.
+      if (r == sl::Result::eErrorNGXFailed && !dlss_made_) dlss_failed_ = true;
       return false;
     }
   }
+  dlss_made_ = true;
   // DLSS-G (viewport 0, read at the present): the same camera, its motion vector factors, and
   // the depth and motion.
   if (streamline::FrameGenerationActive()) {

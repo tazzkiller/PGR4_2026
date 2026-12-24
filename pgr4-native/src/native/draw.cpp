@@ -35,6 +35,10 @@
 #include "upscaler.h"
 #include "volumetrics.h"
 #include "fg_probe.h"  // development (28/11/2026): the frame generation probe's draws
+#include "copy_probe.h"  // development (23/12/2026): the copies and the first draws after them
+#include "neural_rendering.h"  // local change (23/12/2026): Shown, for the cars' flares
+#include "road_probe.h"  // development (23/12/2026): the road's flicker with DLSS-G
+#include "streamline.h"  // local change (23/12/2026): FrameGenerationChosen
 
 #include <functional>  // local change: the race loading's probe (g_prewarm_snap)
 #include <map>
@@ -272,6 +276,23 @@ REXCVAR_DEFINE_BOOL(pgr4_native_volumetric_view_probe, true, "PGR4 native",
 // Development (22/11/2026): the game's view mode (its view camera's +496: 256 to 259 in a race),
 // set by pgr4_hooks.cpp at each update of that camera (NoteCameraCut).
 std::atomic<uint32_t> g_pgr4_view_mode{0};
+// Development (23/12/2026, first made on 23/11/2026): the photo mode's focus and motion blur at each
+// of their draws (Impl::Draw), with the capture dir only. Read at each draw.
+REXCVAR_DEFINE_BOOL(pgr4_native_dof_probe, true, "PGR4 native",
+                    "Development: the game's depth of field (the photo mode's focus) and its motion "
+                    "blur: textures at the game's and the host's size, constants, tap step, the "
+                    "shader drawn, and whether DLSS 5 ran before them (the capture dir set only)");
+REXCVAR_DECLARE(bool, pgr4_native_dlss5_photo_before);  // neural_rendering.cpp
+REXCVAR_DECLARE(bool, pgr4_native_dof_scale_taps);      // shader_replace.cpp
+// Local change (24/12/2026, Tazz, the photo mode's focus: the dashboard's blur made of separate
+// copies, then « oui comble »): the gaps between the depth of field's five taps are read too, over
+// the same extent (shaders/63995FAA5051473E.ps.hlsl, told by pgr4_dirt.z). Not the game's look: its
+// copies show on the console too. Only in the photo mode (Pgr4PhotoModeActive): the game's other
+// cameras may have a focus of their own (sub_824BF840), which stays the game's. Read at each draw.
+REXCVAR_DEFINE_BOOL(pgr4_native_dof_fill, true, "PGR4 native",
+                    "The photo mode's focus: a smooth blur, the gaps between the game's five copies "
+                    "filled over the same extent (off: the five copies, as on the console); only "
+                    "with pgr4_native_dof_scale_taps on");
 // Development (10/12/2026, issue 49): the cars' shadow draws seen by the probe (CarShadowNote,
 // skipped ones included), read by the shadow pass's probe (pgr4_hooks.cpp sub_82438418): cars
 // given a shadow by the game and none drawn is a fault.
@@ -661,6 +682,11 @@ static void ReplacedInputsProbe(uint64_t vs, uint64_t ps, uint64_t modification,
 }
 static bool VolProbes() { return g_pgr4_dev && REXCVAR_GET(pgr4_native_volumetric_probes); }
 // Development (22/11/2026): the process's private memory in MB (the race probe, the prewarm's lines).
+static uint64_t WindowsFreeMb() {  // what Windows can still commit (RAM and page file), 23/12/2026
+  MEMORYSTATUSEX m = {};
+  m.dwLength = sizeof(m);
+  return GlobalMemoryStatusEx(&m) ? uint64_t(m.ullAvailPageFile) >> 20 : 0;
+}
 static uint64_t ProcessPrivateMb() {
   PROCESS_MEMORY_COUNTERS_EX pmc = {};
   pmc.cb = sizeof(pmc);
@@ -722,6 +748,45 @@ REXCVAR_DEFINE_BOOL(pgr4_native_library_bypass_unlocked, true, "PGR4 native",
 REXCVAR_DEFINE_BOOL(pgr4_native_library_save_wait, true, "PGR4 native",
                     "A save of the pipeline library waits for the one in progress on another thread; "
                     "off: the precompile may exit while its library is being written, as before");
+// Local change (23/12/2026, Tazz: "Garde la copie"): the sky of the cars' reflection cube drawn with a
+// second pipeline of the same description, the first set just before it. With DLSS-G and the GPU
+// saturated the cube's top face came out with the menus' sky exposure (c97.x 1.8198 drawn, 0.88 in
+// the constant buffer the GPU reads), only when nothing is drawn between the first two faces'
+// skies. Those frames, counted with the game's window in front (RTX 4070 Ti, driver 32.0.16.2147):
+//   the one pipeline, as made: 12 065 wrong of 27 215;
+//   the first set, then the second drawn with, on the cube only: 0 of 20 413 as a test; as here, from
+//   the menus on: 0 of 2 953 (three races, x2 and x3);
+//   the second one alone, the screen's sky too: 137 of 219.
+// What the menus' sky is drawn with decides: after menus drawn as here, either pipeline alone stayed
+// right in the race. A way around it: its cause is not known. Making the second one is decided as
+// the first is made (the next start), its use once a frame, and only with DLSS-G chosen.
+REXCVAR_DEFINE_BOOL(pgr4_native_sky_second_pipeline, true, "PGR4 native",
+                    "The sky in the cars' reflections drawn with a second pipeline, the first set just "
+                    "before, only with DLSS frame generation chosen (it could keep the menus' sky); "
+                    "off: with one, as everything else");
+// Local change (23/12/2026, Tazz: "ça clignote à Québec, on dirait qu'il applique la lumière de Shanghai"):
+// the same for the blur of the lamps' halos (psBlur, its two passes), which the wet road reflects. With
+// DLSS-G and the GPU saturated, in Quebec's storm after a race in Shanghai, the map the road reads
+// (0CBA4000, 320x180) held one and the same image, whatever the camera, in 58 frames (mean red 0.57700,
+// highest 0.8788; 0.11 to 0.22 in the frames around them): the road turned orange for those. The two
+// races give the map another address (0A404000, 0CBA4000). As the sky's, both passes' draws come right
+// after a copy of their target. Made with the first pipeline, used only with DLSS-G chosen.
+REXCVAR_DEFINE_BOOL(pgr4_native_halo_second_pipeline, true, "PGR4 native",
+                    "The blur of the street lamps' halos (reflected by the wet roads) drawn with a "
+                    "second pipeline, the first set just before, only with DLSS frame generation "
+                    "chosen (it could keep the race before's); off: with one, as everything else");
+// Local change (24/12/2026, Tazz: in the photo mode the focus blinks for some seconds, without end with
+// DLSS 5 on): the same for the photo mode's focus (63995FAA5051473E, sub_8283D2A8: a pass along x, a
+// copy of its target, a pass along y). Filmed at 165 a second on his game (DLAA, DLSS-G x3, DLSS 5):
+// the frames drawn go between two images, the generated ones between them. The blur along x is the same
+// in both; along y, one has the near car sharp and the far wall soft, the other the near car soft and the
+// wall sharper: that pass with another focus distance, while the game's (Camera.Photo.InvDepth) stays
+// constant. As the two above, a draw right after a copy, DLSS-G on and the GPU loaded (DLSS 5 loads it
+// more). In the photo mode only.
+REXCVAR_DEFINE_BOOL(pgr4_native_focus_second_pipeline, true, "PGR4 native",
+                    "The photo mode's focus drawn with a second pipeline, the first set just before, "
+                    "only with DLSS frame generation chosen (it could keep the focus before's); off: "
+                    "with one, as everything else");
 // Development (20/12/2026): the precompile's end held this long before its own save, so that its
 // worker's save (after 3 s without work) is in progress then. Dev build only.
 REXCVAR_DEFINE_INT32(pgr4_native_precompile_save_test_ms, 0, "PGR4 native",
@@ -810,6 +875,12 @@ REXCVAR_DEFINE_BOOL(pgr4_native_fg_hud_mask_own_flag, true, "PGR4 native",
 REXCVAR_DEFINE_BOOL(pgr4_native_draw_encode_thread, true, "PGR4 native",
                     "The draws on two threads: the render thread decides, a second one packs the "
                     "constants and records the draws (off: all on the render thread, as before)");
+// Local change (23/12/2026): the repeated scenery's copies prepared once (DrawRenderer::Impl::AddCopy),
+// read at each frame. Off: every copy prepared on its own, as before.
+REXCVAR_DEFINE_BOOL(pgr4_native_scenery_groups, true, "PGR4 native",
+                    "The copies of one scenery model that the game draws in a row (they differ only "
+                    "by the constants of their place and light) prepared once, then drawn one by one "
+                    "as before (off: each copy prepared on its own)");
 // Local change (24/11/2026, the CPU audit's T2): the fog's answers of a pixel shader kept in its
 // PsTraits (DrawRenderer::Impl FogEndingOf ...), read at each frame.
 REXCVAR_DEFINE_BOOL(pgr4_native_draw_memo_fog, true, "PGR4 native",
@@ -950,6 +1021,7 @@ bool g_pgr4_game_paused = false;
 // scene copy's depth to a readback buffer; read once the GPU is done (EndFrame), the value and the
 // frame it came in, for src/pgr4_hooks.cpp's hook of sub_824B8CE0 (Pgr4PhotoFocusDepth).
 bool Pgr4PhotoModeActive();
+extern std::atomic<bool> g_pgr4_photo_shutter;  // src/pgr4_hooks.cpp: its shutter running
 std::atomic<float> g_pgr4_photo_focus_depth{0.0f};
 std::atomic<uint64_t> g_pgr4_photo_focus_frame{0};
 std::atomic<uint64_t> g_pgr4_draw_frame{0};
@@ -1051,6 +1123,12 @@ REXCVAR_DEFINE_DOUBLE(pgr4_native_coplanar_bias, 0.0, "PGR4 native",
 REXCVAR_DEFINE_BOOL(pgr4_native_photo_focus_depth, true, "PGR4 native",
                     "The photo mode's focus reads the scene's depth at the screen's centre from "
                     "the GPU (it read an old value: the focus did not follow)");
+// Local change (24/12/2026, Tazz: the focus stuck in the cockpit's photo mode): src/pgr4_hooks.cpp
+// Pgr4PhotoModeActive. Read at each frame.
+REXCVAR_DEFINE_BOOL(pgr4_native_photo_any_view, true, "PGR4 native",
+                    "The photo mode known by the game's own mark, from any view, the cockpit's "
+                    "included: its focus and DLSS 5 before its effects (false: with the free "
+                    "camera only)");
 REXCVAR_DEFINE_BOOL(pgr4_native_alpha_to_coverage, false, "PGR4 native",
                     "The scene's alpha-tested draws with alpha to coverage under MSAA (their "
                     "edges smoothed by the samples)");
@@ -1129,6 +1207,7 @@ REXCVAR_DECLARE(bool, pgr4_native_water_live);       // shader_replace.cpp
 REXCVAR_DECLARE(bool, pgr4_native_volumetric);       // volumetrics.cpp (its fog probe, below)
 REXCVAR_DECLARE(bool, pgr4_native_volumetric_effects);  // volumetrics.cpp: the launcher's choice
 REXCVAR_DECLARE(bool, pgr4_native_tune_flare_car_apart);  // shader_replace.cpp (the flare probe)
+REXCVAR_DECLARE(int32_t, pgr4_native_car_flare);  // shader_replace.cpp (the flare probe)
 REXCVAR_DECLARE(bool, pgr4_native_fg_flash_mask);  // renderer.cpp (the flare layer)
 REXCVAR_DECLARE(bool, pgr4_native_fg_rain_mask);   // renderer.cpp (the flare layer)
 // Local change (21/11/2026): the volumetric fog's copy of the game's fog, from the draws whose
@@ -1214,6 +1293,8 @@ uint32_t MsaaSoftenQuarters() {
 }
 // The enhanced reflections (shader_replace.cpp): the water's and wet roads' own, below.
 bool EnhancedReflections();
+// The light flares' factor (shader_replace.cpp): a car's, full size, under DLSS 5.
+float LightFlareFactor(bool car, bool full, bool dlss5);
 
 namespace xenos = rex::graphics::xenos;
 namespace reg = rex::graphics::reg;
@@ -1272,6 +1353,8 @@ constexpr uint64_t kRainSlowVs = 0x16610A1EF7C5BE27ull;
 constexpr uint64_t kRainScriptVs = 0x0462CAD6511F1FA6ull;
 constexpr uint32_t kRainSlowVertices = 1900;
 constexpr uint32_t kRainGoneFrames = 120;
+constexpr uint64_t kHaloBlurShader = 0xCB3D611BFD4219FCull;  // psBlur: the lamps' halos' two passes
+constexpr uint64_t kFocusShader = 0x63995FAA5051473Eull;     // the depth of field's two passes
 bool IsSkyShader(uint64_t ps_hash) {
   switch (ps_hash) {
     case 0x25E956077772CC47ull:
@@ -2360,6 +2443,11 @@ struct DrawRenderer::Impl {
     D3D12_RENDER_TARGET_BLEND_DESC made_rt0 = {};
     const DxbcShader::Translation* await_ps = nullptr;
     D3D12_GRAPHICS_PIPELINE_STATE_DESC await_desc = {};
+    // Local change (23/12/2026): a sky's or the lamps' halos' blur's pipeline's second one, from
+    // the same description. Written before the state says ready.
+    ComPtr<ID3D12PipelineState> second_pso;
+    // Development (23/12/2026, road_probe.h): a road pipeline's description, written with it.
+    std::unique_ptr<D3D12_GRAPHICS_PIPELINE_STATE_DESC> road_desc;
   };
   std::unordered_map<uint64_t, std::unique_ptr<Pipeline>> pipelines;
   // Local change (pgr4 project): by a replaced pixel shader's pipeline key (its hash untagged),
@@ -2671,11 +2759,16 @@ struct DrawRenderer::Impl {
     uint64_t hash = 0;
     ID3D12PipelineState* pso = nullptr;
     bool ours = false;  // local change (25/11/2026, the road pipelines' probe): made with our HLSL
+    ID3D12PipelineState* second_pso = nullptr;  // local change (23/12/2026): Pipeline::second_pso
+    const D3D12_GRAPHICS_PIPELINE_STATE_DESC* road_desc = nullptr;  // development: Pipeline's
   };
   PsoMemo pso_memo[1024];
   // Development (10/12/2026, the cars' shadow probe): the pipeline SelectPipeline returned last
   // (null: none ready, or a memo hit with the probe off).
   Pipeline* selected_pipeline = nullptr;
+  // Local change (23/12/2026): SelectPipeline's last one's Pipeline::second_pso, else null.
+  ID3D12PipelineState* selected_second_pso = nullptr;
+  const D3D12_GRAPHICS_PIPELINE_STATE_DESC* selected_road_desc = nullptr;  // development (23/12/2026)
 
   // Draw path counters, logged every 300 frames with --pgr4_native_profile.
   struct Diag {
@@ -3202,6 +3295,8 @@ struct DrawRenderer::Impl {
   // waits for it now.
   void PromotePipeline(Pipeline* p);
   void ResumeAwaiting(Pipeline* p);  // local change: Pipeline::awaiting_hlsl
+  // Local change (23/12/2026): pgr4_native_sky_second_pipeline.
+  void MakeSecondPipeline(Pipeline& p, const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc);
   // Local change (pgr4 project): the paints seen, and their variants made in the background.
   bool IsCarShader(uint64_t hash);
   void PreparePaints();
@@ -3517,6 +3612,16 @@ struct DrawRenderer::Impl {
     D3D12_VIEWPORT viewport{};
     D3D12_RECT scissor{};
     ID3D12PipelineState* pso = nullptr;
+    // Local change (23/12/2026): the cars' cube's sky's or the lamps' halos' blur's second, else null.
+    ID3D12PipelineState* second_pso = nullptr;
+    // Development (23/12/2026, road_probe.h): a road draw of the scene that the probe draws again.
+    struct Road {
+      const RoadFlickerProbe::Twins* twins = nullptr;
+      ID3D12Resource* color = nullptr;
+      DXGI_FORMAT resource = DXGI_FORMAT_UNKNOWN, view = DXGI_FORMAT_UNKNOWN,
+                  srv = DXGI_FORMAT_UNKNOWN;
+      uint32_t scene_view = 0;
+    } road;
     D3D_PRIMITIVE_TOPOLOGY topology = D3D_PRIMITIVE_TOPOLOGY_UNDEFINED;
     float depth_bias = 0.0f, slope_bias = 0.0f;
     bool stencil_back = false;          // the back face's stencil reference
@@ -3546,7 +3651,19 @@ struct DrawRenderer::Impl {
     float guest_per_host = 1.0f;
     uint32_t snap_now = 0, draw_index = 0;  // the targets' snapshot (in line only)
     BoundTargets targets;
+    // Local change (23/12/2026, pgr4_native_scenery_groups): the draws after this one that are
+    // copies of it (AddCopy): the register writes of each, which are all that differs.
+    struct Copy {
+      const RegWrite* writes = nullptr;
+      uint32_t count = 0;
+    };
+    std::vector<Copy> copies;
   };
+  // Development (23/12/2026, road_probe.h). RoadProbePacket: A's; the others the encoding thread's.
+  void RoadProbePacket(EncodePacket& pk, ID3D12PipelineState* pso, bool scene, float depth_bias,
+                       float slope_bias, const BoundTargets& targets);
+  void RoadProbeAdd(const EncodePacket& p, const uint32_t* raw, bool follows);
+  void RoadProbeEnd(ID3D12GraphicsCommandList* list);
   static constexpr uint32_t kEncodeSlots = 256;
   std::unique_ptr<EncodePacket[]> enc_slots;
   EncodePacket inline_packet;                // in line (off): the same Encode
@@ -3561,6 +3678,66 @@ struct DrawRenderer::Impl {
   bool enc_on = false;                       // A: this frame on two threads
   uint64_t enc_decided_frame = UINT64_MAX;
   bool enc_pending_reset = false;
+  // Local change (23/12/2026, pgr4_native_scenery_groups; Tazz: « regroupement des copies du décor »):
+  // the game draws every copy of a scenery model in a row (sub_823B3020), changing nothing between
+  // two but the vertex shader constants of its place and light (CopyRegister). Draw's answers for the
+  // first (shaders, pipeline, textures, targets, system constants) are then those of the others:
+  // the packet is kept (EndDrawSide), each copy adds its register writes to it (AddCopy), and Encode
+  // runs once for each, in order, from the register file of that draw, exactly as before. Whatever
+  // is not such a copy closes the group first (CloseCopies): another draw, a clear, a resolve, a
+  // query, a submission, the batch's end. In line, each copy is encoded at once, from inline_packet.
+  // A's alone.
+  bool copies_on = true;           // the switch, read once a frame (RefreshFrameFlags)
+  bool sky_second_on = false;      // local change (23/12/2026): A's, once a frame (RefreshFrameFlags)
+  bool halo_second_on = false;     // ... and the lamps' halos' blur
+  bool focus_second_on = false;    // ... and the photo mode's focus
+  struct CopiesLeader {
+    bool ok = false;               // Draw: a copy of this draw may follow it
+    bool open = false;             // ... and is taken (from EndDrawSide to CloseCopies)
+    bool held = false;             // its packet waits for its copies (two threads)
+    uint32_t copies = 0;           // taken so far
+    uint64_t epoch = 0;            // TextureCache::change_epoch before the draw
+    const DxbcShader* vs = nullptr;
+    const DxbcShader* ps = nullptr;
+    uint32_t primitive = 0, count = 0, index_address = 0, index_endian = 0, base_vertex = 0,
+             inline_vertices = 0;
+    bool indexed = false, index_32bit = false;
+  } copies_leader;
+  void PushPacket();
+  void CloseCopies();
+  bool AddCopy(const DrawState& s, const DrawPrep& prep, const RegWrite* writes, uint32_t n);
+  // Development: the groups' probe, every 2 s (SceneryProbeLog). One copy in 64 (by the frame's draw
+  // count) goes through Draw whole: its packet, field by field, against the one it would have shared
+  // (DIFFERENT), and B's register file against A's right after the copies before it (EncodeProbeLog).
+  enum CopiesEnd : uint32_t {
+    kCopiesOther,      // not a draw, a submission, the batch's end
+    kCopiesMesh,       // another mesh or primitive
+    kCopiesShaders,
+    kCopiesRegister,   // a register that is not a copy's
+    kCopiesTexture,    // a texture written, resolved or made since
+    kCopiesVertices,   // vertex data to copy first
+    kCopiesProbe,
+    kCopiesEnds
+  };
+  enum CopiesRefused : uint32_t {
+    kRefusedTextures,  // a texture missing or older than the game's
+    kRefusedVolume,    // the frame's fog volume not made yet
+    kRefusedShader,    // the road, the water, a night windscreen
+    kRefusedDebug,     // the draw log, a snapshot, the debug options
+    kRefusedKinds
+  };
+  struct SceneryProbe {
+    uint64_t frames = 0, leaders = 0, copies = 0, most = 0, ends[kCopiesEnds] = {},
+             refused[kRefusedKinds] = {}, not_drawn = 0, draws = 0;
+    uint64_t checked = 0, different = 0, ready_between = 0;
+    uint64_t copy_ticks = 0;
+    std::map<uint32_t, uint64_t> registers;  // the first register that closed a group
+  } scenery_probe;
+  CopiesEnd copies_end = kCopiesOther;
+  bool scenery_check = false;      // this draw is compared with scenery_packet
+  std::unique_ptr<EncodePacket> scenery_packet;
+  void SceneryCheck(const EncodePacket& pk);
+  void SceneryProbeLog();
   std::thread enc_thread;
   alignas(64) std::atomic<uint64_t> enc_head{0};       // packets pushed (A)
   alignas(64) std::atomic<uint64_t> enc_tail{0};       // packets done (B)
@@ -3585,7 +3762,7 @@ struct DrawRenderer::Impl {
   void StopEncode();
   void WaitEncodeIdle(EncodeWait why);
   void BeginDrawSide(const uint32_t* regs);
-  void EndDrawSide();
+  void EndDrawSide(bool copies);
   void FlushEncode(EncodeWait why = kWaitFlush);
   void ApplyEncodeWrites(const RegWrite* writes, uint32_t n);
   static void FlushFromSide(void* impl);
@@ -3609,6 +3786,13 @@ struct DrawRenderer::Impl {
     memo_guard = REXCVAR_GET(pgr4_native_bind_memo_guard);  // local change (20/11/2026), live
     memo_hd = REXCVAR_GET(pgr4_native_bind_memo_hd);        // local change (20/11/2026), live
     memo_fog = REXCVAR_GET(pgr4_native_draw_memo_fog);      // local change (24/11/2026, T2), live
+    copies_on = REXCVAR_GET(pgr4_native_scenery_groups);    // local change (23/12/2026), live
+    // Local change (23/12/2026, Tazz: « ces fix ne s'applique que si dlssg est actif »): DLSS-G the
+    // player's choice, in the menus too: their sky decides (pgr4_native_sky_second_pipeline).
+    sky_second_on = REXCVAR_GET(pgr4_native_sky_second_pipeline) && streamline::FrameGenerationChosen();
+    halo_second_on = REXCVAR_GET(pgr4_native_halo_second_pipeline) && streamline::FrameGenerationChosen();
+    focus_second_on =
+        REXCVAR_GET(pgr4_native_focus_second_pipeline) && streamline::FrameGenerationChosen();
     // Local change (20/11/2026), live: the memo switched on again starts empty (its entries were
     // not kept up to date meanwhile).
     if (const bool on = REXCVAR_GET(pgr4_native_bind_memo); on != bind_memo_on) {
@@ -4115,6 +4299,35 @@ bool DrawRenderer::Impl::Initialize() {
   return true;
 }
 
+// Local change (23/12/2026, pgr4_native_sky_second_pipeline, pgr4_native_halo_second_pipeline;
+// 24/12/2026, pgr4_native_focus_second_pipeline): a sky's, the halos' blur's or the depth of field's
+// pipeline just made from `desc`:
+// another from the same description, made by the driver itself (the library would only give the name's
+// one again). On any thread that makes pipelines, before the state says ready.
+void DrawRenderer::Impl::MakeSecondPipeline(Pipeline& p,
+                                            const D3D12_GRAPHICS_PIPELINE_STATE_DESC& desc) {
+  if (g_pgr4_dev && IsRoadReflectShader(p.ps_ucode_hash))  // development (23/12/2026, road_probe.h)
+    p.road_desc = std::make_unique<D3D12_GRAPHICS_PIPELINE_STATE_DESC>(desc);
+  const bool halo = p.ps_ucode_hash == kHaloBlurShader, focus = p.ps_ucode_hash == kFocusShader;
+  if (halo    ? !REXCVAR_GET(pgr4_native_halo_second_pipeline)
+      : focus ? !REXCVAR_GET(pgr4_native_focus_second_pipeline)
+              : !IsSkyShader(p.ps_ucode_hash) || !REXCVAR_GET(pgr4_native_sky_second_pipeline))
+    return;
+  ComPtr<ID3D12PipelineState> second;
+  const HRESULT hr = device->CreateGraphicsPipelineState(&desc, IID_PPV_ARGS(&second));
+  if (FAILED(hr)) {
+    PGR4_WARN_ONCE("PGR4 second pipeline: failed {:08X}: the first alone", uint32_t(hr));
+    return;
+  }
+  if (halo)
+    PGR4_LOG_FIRST(1, INFO, "PGR4 halo pipeline: the lamps' halos' blur with a second one");
+  else if (focus)
+    PGR4_LOG_FIRST(1, INFO, "PGR4 focus pipeline: the depth of field with a second one");
+  else
+    PGR4_LOG_FIRST(1, INFO, "PGR4 sky pipeline: the cars' reflections' sky with a second one");
+  p.second_pso = std::move(second);
+}
+
 void DrawRenderer::Impl::PipelineWorker(bool saves, bool on_wait) {
   std::call_once(library_open, [this] { library.Open(device, library_path, root_signature_hash); });
   std::unique_lock<std::mutex> lock(pso_mutex);
@@ -4223,6 +4436,7 @@ void DrawRenderer::Impl::PipelineWorker(bool saves, bool on_wait) {
                      job.target->prewarm_entry != PipelineStore::kNoEntry ? " (a prewarm promoted)"
                                                                            : "");
     if (SUCCEEDED(hr)) {
+      MakeSecondPipeline(*job.target, job.desc);  // local change (23/12/2026)
       job.target->pso = std::move(pso);
       job.target->state.store(kReady, std::memory_order_release);
     } else {
@@ -4897,6 +5111,48 @@ bool CrowdVertexShader(uint64_t vs_hash) {
          vs_hash == 0x01BD899300E132E4ull || vs_hash == 0x5919164FE3FF8DF6ull;    // TwoBone
 }
 
+// Local change (23/12/2026, pgr4_native_scenery_groups): the repeated scenery's vertex shaders
+// (vsSceneDiffuseInstanceSimple, vsSceneDiffuseInstance: shaders\shader_names.tsv), which the game
+// draws in sub_823B3020 (World.Instances.ShowInstances): the instances sorted by model, then, for
+// each piece of a model, every copy in a row.
+bool SceneryInstanceShader(uint64_t vs_hash) {
+  switch (vs_hash) {
+    case 0x003C9E5DA029E2B7ull:  // vsSceneDiffuseInstanceSimple
+    case 0x045973472311739Full:
+    case 0x13CA80CD48FAF95Dull:
+    case 0x1D61AA3D2950DA61ull:
+    case 0x212D7DCD7BED6706ull:
+    case 0x51E30EF3B460FD31ull:
+    case 0x62EAD674C0133917ull:
+    case 0xE0AF1EE25D7F0F69ull:
+    case 0xF458F9428FF446C2ull:
+    case 0x41931CE94214B6D1ull:  // vsSceneDiffuseInstance
+    case 0x490C3EF15D713FF8ull:
+    case 0x4988FC885F3314E1ull:
+    case 0x85BACC17EB68CDFAull:
+    case 0x96EFEB621489254Dull:
+    case 0x971972DC525120CBull:
+    case 0x99287D997E22AE15ull:
+    case 0xC55732B29B4315E2ull:
+    case 0xD4403E68D6422143ull:
+      return true;
+    default:
+      return false;
+  }
+}
+
+// The vertex shader constants the game writes for each copy, from its code: c0-c3 its place
+// (sub_823B3020: sub_826C9908(device, 0, .., 4)), c59 its light map's offset and its switches (device +
+// 0xB30), and its light (sub_823B1F50): c56-c58 (sub_826C9908(device, 0x38, .., 3)), c61 (device +
+// 0xB50), c64-c67 (sub_826C9908(device, 0x40, .., 4)). None is read by Draw for these shaders, once
+// the frame's fog volume is made (Draw's end, copies_leader).
+bool CopyRegister(uint32_t reg) {
+  const uint32_t c = (reg - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2;  // below the bank: past 127
+  constexpr uint64_t kLow = 0xFull | 1ull << 56 | 1ull << 57 | 1ull << 58 | 1ull << 59 | 1ull << 61;
+  constexpr uint64_t kHigh = 0xFull;
+  return c < 64 ? (kLow >> c) & 1 : c < 128 && ((kHigh >> (c - 64)) & 1);
+}
+
 // Local change (pgr4 project, 16/11/2026): the first register of a vertex shader's placement (its
 // object-to-world matrix, three registers, translation in .w) for BindPreviousConstants, from the
 // shaders' disassembly (work/shaders): c0-c3 in the scene's shaders; c48 in the animated
@@ -5354,6 +5610,7 @@ void DrawRenderer::Impl::ResumeAwaiting(Pipeline* p) {
     // Local change (05/12/2026): and one of the others for the launcher's precompile.
     if (g_precompile_all.load(std::memory_order_relaxed)) pso_wait_cv.notify_one();
   } else if (SUCCEEDED(device->CreateGraphicsPipelineState(&p->await_desc, IID_PPV_ARGS(&p->pso)))) {
+    MakeSecondPipeline(*p, p->await_desc);  // local change (23/12/2026)
     p->state.store(kReady, std::memory_order_relaxed);
   } else {
     p->state.store(kFailed, std::memory_order_relaxed);
@@ -5593,14 +5850,15 @@ void DrawRenderer::Impl::RaceProbeFrame(double total_ms, double held_ms, size_t 
         "for draws: compiled {} ({} fog variants, {} of them with their twin precompiled; longest "
         "{:.1f} ms), from the library {}, our HLSL awaited {}; {} draws skipped, {} frames held; "
         "library saved {} times ({:.0f} ms); {} textures evicted; prewarm {}/{}, fog variants "
-        "{}/{} ({} made); {} pipelines; video memory {} of {} MB{}",
+        "{}/{} ({} made); {} pipelines; video memory {} of {} MB; the process {} MB committed, "
+        "Windows can still give {} MB{}",
         volume ? "on" : "off", rp.frames, median, rp.worst_ms, rp.spikes, rp.made, rp.made_fog,
         rp.window_translations, rp.window_translate_us / 1000.0,
         rp.window_translate_max_us / 1000.0, rp.generic, rp.compiled, rp.fog,
         rp.fog_twin, rp.max_us / 1000.0, rp.loaded, rp.hlsl, rp.skipped, rp.held, rp.lib_saves,
         rp.lib_save_us / 1000.0, rp.evicted_window, prewarm_next, hot, prewarm_fog_next, hot,
         prewarm_fog_made, pipelines.size(), r.textures().video_usage() >> 20,
-        r.textures().video_budget() >> 20, flags);
+        r.textures().video_budget() >> 20, ProcessPrivateMb(), WindowsFreeMb(), flags);
     rp.window_start = now;
     rp.frames = rp.spikes = rp.compiled = rp.fog = rp.fog_twin = rp.loaded = rp.hlsl = 0;
     rp.skipped = rp.held = rp.lib_saves = rp.lib_save_us = rp.evicted_window = 0;
@@ -5787,6 +6045,7 @@ DrawRenderer::Impl::Pipeline* DrawRenderer::Impl::CreatePipeline(
     p->state.store(kFailed, std::memory_order_relaxed);
     return p;
   }
+  MakeSecondPipeline(*p, d);  // local change (23/12/2026)
   p->state.store(kReady, std::memory_order_relaxed);
   return p;
 }
@@ -7512,6 +7771,13 @@ void DrawRenderer::Impl::SyncListFrame() {
   list_frame = r.frame_index();
   opaque_taken = false;
   shared_state = D3D12_RESOURCE_STATE_COMMON;
+  // Development (23/12/2026, road_probe.h): the probe's views, set aside in the draws' heap once.
+  if (RoadFlickerProbe* const rp = RoadFlickerProbe::Active();
+      rp && !rp->HasViews(view_heap.Get()) &&
+      views_allocated + RoadFlickerProbe::kViews <= ViewLimit()) [[unlikely]] {
+    rp->SetViews(view_heap.Get(), views_allocated, view_stride);
+    views_allocated += RoadFlickerProbe::kViews;
+  }
   // The motion vector pass reads the previous frame's constants where that frame uploaded them.
   const bool keep_previous = r.upscaler() != nullptr;
   const bool prefetch = REXCVAR_GET(pgr4_native_motion_prefetch);
@@ -8206,7 +8472,11 @@ ID3D12PipelineState* DrawRenderer::Impl::SelectPipeline(
   }
   PsoMemo& pso_slot = pso_memo[key_hash & 1023];
   selected_pipeline = nullptr;  // development: the cars' shadow probe
+  selected_second_pso = nullptr;  // local change (23/12/2026)
+  selected_road_desc = nullptr;   // development (23/12/2026)
   if (pso_slot.pso && pso_slot.hash == key_hash) {
+    selected_second_pso = pso_slot.second_pso;  // local change (23/12/2026)
+    selected_road_desc = pso_slot.road_desc;    // development (23/12/2026)
     ++diag.pso_hits;
     if (CarShadowProbeOn() && ps_generic && IsCarShadowShader(ps_generic->ucode_data_hash()))
       if (const auto f = pipelines.find(key_hash); f != pipelines.end())
@@ -8364,8 +8634,10 @@ ID3D12PipelineState* DrawRenderer::Impl::SelectPipeline(
   }
   ID3D12PipelineState* const pso = use->pso.Get();
   selected_pipeline = use;  // development: the cars' shadow probe
+  selected_second_pso = use->second_pso.Get();  // local change (23/12/2026)
+  selected_road_desc = use->road_desc.get();    // development (23/12/2026)
   if (use == p) {
-    pso_slot = {key_hash, pso, use->made_with_ours};
+    pso_slot = {key_hash, pso, use->made_with_ours, use->second_pso.Get(), use->road_desc.get()};
   } else {
     // Bindings and constants follow the shaders the pipeline was built from.
     vs = vs_generic;
@@ -9311,6 +9583,9 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
   }
   const RegisterFile& regs = *reinterpret_cast<const RegisterFile*>(s.regs);
   const xenos::PrimitiveType prim = xenos::PrimitiveType(s.primitive);
+  // Local change (23/12/2026, pgr4_native_scenery_groups): whether this draw misses a texture.
+  const uint64_t textures_missing_before = stats.textures_missing,
+                 textures_stale_before = stats.textures_stale;
 
   // Shaders.
   if (!s.vs.ucode || !s.vs.dwords) {
@@ -11301,55 +11576,88 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
   const bool frost_weather = weather_known && g_pgr4_weather_kind >= 4;
   sys_sun.dirt[0] = float(REXCVAR_GET(pgr4_native_dirt_force));
   sys_sun.dirt[1] = frost_weather ? 1.0f : 0.0f;
-  // z: the light flares' draws (psLightFlare AB2BD72DF7FE8E7A): 1 a car's (its vertex shader not the
-  // scenery's vsSceneLightFlare 764E294E908A8A4A), its own tunings (shader_replace.cpp
-  // pgr4_native_tune_flare_car); 0 the others.
-  sys_sun.dirt[2] = ps_generic && ps_generic->ucode_data_hash() == 0xAB2BD72DF7FE8E7Aull &&
-                            vs_generic && vs_generic->ucode_data_hash() != 0x764E294E908A8A4Aull
-                        ? 1.0f
-                        : 0.0f;
-  // Probe (21/11/2026, the cars' flares apart; the capture dir set, development): every 2 s, the
-  // flare draws by vertex shader, full size (c12.y above 1) or the 320x180 halo, how many marked a
-  // car's, the four flare values as compiled, and the replacements failing to compile. Flagged:
-  // the scenery's marked (SCENERY MARKED), a vertex shader other than the three known (OTHER FLARE
-  // VS), a compilation failed since the last line (COMPILE FAILED).
-  if (capture_on && ps_generic && ps_generic->ucode_data_hash() == 0xAB2BD72DF7FE8E7Aull) {
-    struct FlareCount {
-      uint64_t full = 0, halo = 0, marked = 0;
-    };
-    static std::map<uint64_t, FlareCount> flare_counts;
-    static auto flare_mark_last = std::chrono::steady_clock::now();
-    static uint64_t failures_seen = 0;
+  // z: the light flares' draws' factor (psLightFlare AB2BD72DF7FE8E7A; shader_replace.cpp
+  // LightFlareFactor), a car's (its vertex shader not the scenery's vsSceneLightFlare
+  // 764E294E908A8A4A) its own. The game draws a car's flare twice: full size (on the 1280 wide target,
+  // RB_SURFACE_INFO 14000500; c12.y 6 at night, 1 by day) and in the 320 wide pass blurred into the glow
+  // (05020140; c12.y 1): told apart by the viewport's width, so by day too (23/12/2026: by c12.y alone,
+  // no flare was full size in a day city, and GRAPHICS's choice did nothing there).
+  // The depth of field's (63995FAA5051473E): 1 for its gaps filled, in the photo mode only.
+  sys_sun.dirt[2] = 0.0f;
+  if (ps_generic && ps_generic->ucode_data_hash() == 0x63995FAA5051473Eull &&
+      REXCVAR_GET(pgr4_native_dof_fill) && ::Pgr4PhotoModeActive())
+    sys_sun.dirt[2] = 1.0f;
+  if (ps_generic && ps_generic->ucode_data_hash() == 0xAB2BD72DF7FE8E7Aull) {
     const uint64_t fvs = vs_generic ? vs_generic->ucode_data_hash() : 0;
-    FlareCount& fc = flare_counts[fvs];
+    const bool car = vs_generic && fvs != 0x764E294E908A8A4Aull;
     const float c12y = regs.Get<float>(XE_GPU_REG_SHADER_CONSTANT_256_X + 12 * 4 + 1);
-    ++(c12y > 1.0f ? fc.full : fc.halo);
-    if (sys_sun.dirt[2] > 0.5f) ++fc.marked;
-    if (const auto now = std::chrono::steady_clock::now(); now - flare_mark_last >= std::chrono::seconds(2)) {
-      flare_mark_last = now;
-      std::string text, flags;
-      for (const auto& [h, n] : flare_counts) {
-        const char* name = h == 0x764E294E908A8A4Aull   ? "vsSceneLightFlare"
-                           : h == 0x246A313B2DFCE07Full ? "vsLightFlare"
-                           : h == 0x87B13831BF0A358Dull ? "headlights"
-                                                        : "?";
-        text += fmt::format(" | {:016X} {}: {} full, {} halo, {} marked a car's", h, name, n.full,
-                            n.halo, n.marked);
-        if (h == 0x764E294E908A8A4Aull && n.marked) flags += " SCENERY MARKED";
-        if (*name == '?') flags += " OTHER FLARE VS";
+    const float half_width = std::abs(regs.Get<float>(XE_GPU_REG_PA_CL_VPORT_XSCALE));
+    const bool full = c12y > 1.0f || half_width > 160.0f;
+    const bool dlss5 = NeuralRendering::Shown();
+    sys_sun.dirt[2] = LightFlareFactor(car, full, dlss5);
+    // Probe (21/11/2026, the cars' flares apart; the capture dir set, development): every 2 s, the
+    // flare draws by vertex shader: full size or the glow's pass, their c12.y and viewport's width, the
+    // factor given to each, the scenery's as compiled, and the replacements failing to compile. FAULT: a
+    // car's without its factor; SCENERY MARKED, a vertex shader other than the three known (OTHER FLARE
+    // VS), a compilation failed since the last line (COMPILE FAILED).
+    if (capture_on) {
+      struct Pass {
+        uint64_t draws = 0;
+        float width[2] = {1e9f, 0.0f}, c12y[2] = {1e9f, 0.0f}, given[2] = {1e9f, 0.0f};
+        void Add(float w, float c, float g) {
+          ++draws;
+          width[0] = std::min(width[0], w), width[1] = std::max(width[1], w);
+          c12y[0] = std::min(c12y[0], c), c12y[1] = std::max(c12y[1], c);
+          given[0] = std::min(given[0], g), given[1] = std::max(given[1], g);
+        }
+        std::string Text() const {
+          return draws ? fmt::format("{} ({:.0f}..{:.0f} wide, c12.y {:.2f}..{:.2f}, z {:.3f}..{:.3f})", draws,
+                                     width[0], width[1], c12y[0], c12y[1], given[0], given[1])
+                       : std::string("0");
+        }
+      };
+      struct FlareCount {
+        Pass full, glow;
+        uint64_t dlss5 = 0;
+      };
+      static std::map<uint64_t, FlareCount> flare_counts;
+      static auto flare_mark_last = std::chrono::steady_clock::now();
+      static uint64_t failures_seen = 0, faults = 0;
+      FlareCount& fc = flare_counts[fvs];
+      (full ? fc.full : fc.glow).Add(2.0f * half_width, c12y, sys_sun.dirt[2]);
+      fc.dlss5 += dlss5;
+      if (car && REXCVAR_GET(pgr4_native_tune_flare_car_apart) && sys_sun.dirt[2] < 1.0f) ++faults;
+      if (const auto now = std::chrono::steady_clock::now(); now - flare_mark_last >= std::chrono::seconds(2)) {
+        flare_mark_last = now;
+        std::string text, flags;
+        for (const auto& [h, n] : flare_counts) {
+          const char* name = h == 0x764E294E908A8A4Aull   ? "vsSceneLightFlare"
+                             : h == 0x246A313B2DFCE07Full ? "vsLightFlare"
+                             : h == 0x87B13831BF0A358Dull ? "headlights"
+                                                          : "?";
+          text += fmt::format(" | {:016X} {}: full size {}, glow {}, {} under DLSS 5", h, name, n.full.Text(),
+                              n.glow.Text(), n.dlss5);
+          if (h == 0x764E294E908A8A4Aull && EnhancedReflections() &&
+              std::max(n.full.given[1], n.glow.given[1]) > 0.0f)
+            flags += " SCENERY MARKED";
+          if (*name == '?') flags += " OTHER FLARE VS";
+        }
+        if (faults) flags += fmt::format(" FAULT ({} of a car without its factor)", faults);
+        faults = 0;
+        const uint64_t failures = replacer.failures();
+        if (failures != failures_seen)
+          flags += fmt::format(" COMPILE FAILED ({} since, the last {:016X})", failures - failures_seen,
+                               replacer.last_failure());
+        failures_seen = failures;
+        REXLOG_INFO("PGR4 flare tunings: GRAPHICS's choice {} (0 full, 1 medium, 2 light), the scenery's "
+                    "compiled kFlare{} kFlareHalo{} (volumetric {}, cars apart {}, enhanced effects {}){}{}",
+                    REXCVAR_GET(pgr4_native_car_flare), replacer.CompiledTuning("kFlare "),
+                    replacer.CompiledTuning("kFlareHalo "),
+                    REXCVAR_GET(pgr4_native_volumetric) ? "on" : "off",
+                    REXCVAR_GET(pgr4_native_tune_flare_car_apart) ? "on" : "off",
+                    EnhancedReflections() ? "on" : "off", text, flags);
+        flare_counts.clear();
       }
-      const uint64_t failures = replacer.failures();
-      if (failures != failures_seen)
-        flags += fmt::format(" COMPILE FAILED ({} since, the last {:016X})", failures - failures_seen,
-                             replacer.last_failure());
-      failures_seen = failures;
-      REXLOG_INFO("PGR4 flare tunings: compiled kFlare{} kFlareHalo{} kFlareCar{} kFlareCarHalo{} "
-                  "(volumetric {}, cars apart {}){}{}",
-                  replacer.CompiledTuning("kFlare "), replacer.CompiledTuning("kFlareHalo "),
-                  replacer.CompiledTuning("kFlareCar "), replacer.CompiledTuning("kFlareCarHalo "),
-                  REXCVAR_GET(pgr4_native_volumetric) ? "on" : "off",
-                  REXCVAR_GET(pgr4_native_tune_flare_car_apart) ? "on" : "off", text, flags);
-      flare_counts.clear();
     }
   }
   sys_sun.dirt[3] = float(REXCVAR_GET(pgr4_native_dirt_fine));
@@ -11956,6 +12264,151 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
   pk.scissor = targets.scale.Rect(
       {LONG(scissor.offset[0]), LONG(scissor.offset[1]),
        LONG(scissor.offset[0] + scissor.extent[0]), LONG(scissor.offset[1] + scissor.extent[1])});
+  // Development (pgr4_native_dof_probe, the capture dir only): the photo mode's focus, the game's
+  // pixel shader 63995FAA5051473E (sub_8283D2A8: a pass along x, then one along y; its calculation
+  // in shaders/63995FAA5051473E.ps.hlsl), and its motion blur, 27A3898925DDCAF7 (sub_82859FC0). In
+  // values: the focus's textures at the game's size and at the host's, its target's viewport, its
+  // constants and the tap step for a blur's size of 1 in the source's texels, the game's and the
+  // host's, the shader really drawn; for both, the game's view mode and whether DLSS 5 ran before
+  // them in this frame. At fault: the source finer than the game's image without our taps while they
+  // are asked for, the gaps filled outside the photo mode or not in it while they are asked for
+  // (pgr4_native_dof_fill), the second pipeline missing in it with DLSS-G
+  // (pgr4_native_focus_second_pipeline), or DLSS 5 shown and not run yet in the photo mode. A line at
+  // each change, the counts every 2 s.
+  constexpr uint64_t kMotionBlurShader = 0x27A3898925DDCAF7ull;
+  if (const uint64_t fx = g_pgr4_dev && ps_generic ? ps_generic->ucode_data_hash() : 0;
+      (fx == kFocusShader || fx == kMotionBlurShader) &&
+      REXCVAR_GET(pgr4_native_dof_probe)) [[unlikely]] {
+    struct State {
+      uint64_t last_key[3] = {}, draws[3] = {}, faults[3] = {}, last_log_ns = 0;
+    };
+    static State st;
+    const uint32_t view_mode = g_pgr4_view_mode.load(std::memory_order_relaxed);
+    const bool photo = ::Pgr4PhotoModeActive(), shown = NeuralRendering::Shown(),
+               after_model = NeuralRendering::RanFrame() == r.frame_index();
+    const bool late_model =
+        photo && shown && !after_model && REXCVAR_GET(pgr4_native_dlss5_photo_before);
+    const char* const model = !shown        ? "DLSS 5 not shown"
+                              : after_model ? "DLSS 5 ran before it"
+                                            : "DLSS 5 runs after it";
+    auto c = [&](uint32_t reg, uint32_t i) {
+      float f;
+      std::memcpy(&f, &s.regs[XE_GPU_REG_SHADER_CONSTANT_256_X + reg * 4 + i], 4);
+      return f;
+    };
+    uint64_t line_key = 0x9E3779B97F4A7C15ull;
+    auto mix = [&](uint64_t v) { line_key = (line_key ^ v) * 0x100000001B3ull; };
+    mix(view_mode);
+    mix(uint64_t(shown) | uint64_t(after_model) << 1);
+    mix(uint64_t(pk.viewport.Width) | uint64_t(pk.viewport.Height) << 32);
+    uint32_t which = 2;
+    if (fx == kMotionBlurShader) {
+      ++st.draws[2];
+      st.faults[2] += late_model;
+      // c159 the step per sample and the strength, c160 one of the game's texels.
+      for (uint32_t reg : {159u, 160u})
+        for (uint32_t i = 0; i < 4; ++i) mix(s.regs[XE_GPU_REG_SHADER_CONSTANT_256_X + reg * 4 + i]);
+      if (line_key != st.last_key[2])
+        REXLOG_INFO("PGR4 photo effects probe{}: frame {} motion blur, view mode {}{}: step {:.6g} "
+                    "{:.6g} {:.6g} {:.6g}, texel {:.6g} {:.6g}, viewport {:.0f}x{:.0f}; {}",
+                    late_model ? " FAULT" : "", r.frame_index(), view_mode, photo ? " (photo)" : "",
+                    c(159, 0), c(159, 1), c(159, 2), c(159, 3), c(160, 0), c(160, 1),
+                    pk.viewport.Width, pk.viewport.Height, model);
+    } else {
+      struct Tex {
+        TextureKey key;
+        bool valid = false, bound = false, aliased = false;
+        uint32_t host_w = 0, host_h = 0;
+      } t[2];
+      for (uint32_t i = 0; i < 2; ++i) {
+        t[i].valid = TextureKeyFromFetch(s.fetch(i), &t[i].key);
+        TextureBinding b;
+        if (t[i].valid && r.textures().Get(s.fetch(i), list, r.frame_fence(), &b,
+                                           prep ? prep->captured : TextureCache::kCapturedNow) &&
+            b.resource) {
+          const D3D12_RESOURCE_DESC d = b.resource->GetDesc();
+          t[i].bound = true;
+          t[i].aliased = b.aliased;
+          t[i].host_w = uint32_t(d.Width);
+          t[i].host_h = d.Height;
+        }
+      }
+      // The pass's axis: the taps' offsets along x (the first pass) or y.
+      const bool along_x = c(156, 0) != 0.0f || c(160, 0) != 0.0f;
+      const uint32_t a = along_x ? 0 : 1;
+      which = a;
+      const float step = c(157, a) - c(156, a);  // uv per tap for a blur's size of 1
+      const uint32_t guest_size = along_x ? t[0].key.width : t[0].key.height;
+      const uint32_t host_size = along_x ? t[0].host_w : t[0].host_h;
+      const float ratio = guest_size ? float(host_size) / float(guest_size) : 0.0f;
+      const bool asked = replacer.Has(kFocusShader);
+      const bool ours = asked && pst && replacer.Get(*pst) != nullptr;
+      const uint32_t taps_n = std::clamp(uint32_t(std::lround(ratio)), 1u, 4u);
+      const bool coarse =
+          ratio > 1.0f && REXCVAR_GET(pgr4_native_dof_scale_taps) && !OriginalLook() && !ours;
+      // The gaps' fill as this draw got it.
+      const bool filled = sys_sun.dirt[2] > 0.5f;
+      const bool bad_fill = ours && filled != (photo && REXCVAR_GET(pgr4_native_dof_fill));
+      // The second pipeline (pgr4_native_focus_second_pipeline), as the packet takes it below.
+      const bool second = photo && focus_second_on && selected_second_pso;
+      const bool no_second = photo && focus_second_on && !selected_second_pso;
+      ++st.draws[a];
+      st.faults[a] += late_model || coarse || bad_fill || no_second;
+      for (const Tex& x : t) {
+        mix(x.key.base_page);
+        mix(x.key.width | uint64_t(x.key.height) << 32);
+        mix(x.host_w | uint64_t(x.host_h) << 32);
+        mix(x.aliased);
+      }
+      for (uint32_t reg : {154u, 155u, 156u, 157u, 158u, 159u, 160u, 255u})
+        for (uint32_t i = 0; i < 4; ++i) mix(s.regs[XE_GPU_REG_SHADER_CONSTANT_256_X + reg * 4 + i]);
+      mix(uint64_t(asked) | uint64_t(ours) << 1 | uint64_t(filled) << 2 | uint64_t(second) << 3 |
+          uint64_t(no_second) << 4);
+      if (line_key != st.last_key[a]) {
+        auto tex = [](const Tex& x) {
+          if (!x.valid) return std::string("none");
+          return fmt::format("{:08X} {}x{} format {} at the host {}x{}{}{}", x.key.base_page << 12,
+                             x.key.width, x.key.height, uint32_t(x.key.format), x.host_w, x.host_h,
+                             x.bound ? "" : " (not bound)", x.aliased ? " (a resolved image)" : "");
+        };
+        REXLOG_INFO(
+            "PGR4 photo effects probe{}: frame {} focus along {}, view mode {}{}: tf0 {}; tf1 {}; the "
+            "target's viewport {}x{} at the guest, {:.0f}x{:.0f} at the host; c154 {:.6g} {:.6g}, "
+            "focus c155.x {:.6g} (1/{:.3g} m), offsets c156-c160 {:.6g} {:.6g} {:.6g} {:.6g} {:.6g}, "
+            "weight c255.x {:.6g}; the tap step for a blur's size of 1: {:.6g} uv, {:.3f} of the "
+            "game's texels, {:.3f} of the host's; the source at {:.2f} x the game's size, drawn by "
+            "{}; {}{}",
+            late_model || coarse || bad_fill || no_second ? " FAULT" : "", r.frame_index(), along_x ? "x" : "y", view_mode,
+            photo ? " (photo)" : "", tex(t[0]), tex(t[1]), vp.xy_extent[0], vp.xy_extent[1],
+            pk.viewport.Width, pk.viewport.Height, c(154, 0), c(154, 1), c(155, 0),
+            c(155, 0) != 0.0f ? 1.0f / c(155, 0) : 0.0f, c(156, a), c(157, a), c(158, a), c(159, a),
+            c(160, a), c(255, 0), step, step * float(guest_size), step * float(host_size), ratio,
+            ours && filled
+                ? fmt::format("our taps, the gaps filled: 1 to 64 samples each, one per host texel "
+                              "({:.1f} for a blur's size of 1)", step * float(host_size))
+            : ours ? fmt::format("our taps, {0}x{0} samples each ({1} a pixel)", taps_n,
+                               5 * taps_n * taps_n)
+            : asked ? std::string("the game's shader (ours compiling)")
+                    : std::string("the game's shader, 1 sample a tap (5 a pixel)"),
+            model,
+            second      ? "; with the second pipeline"
+            : no_second ? "; WITHOUT the second pipeline DLSS-G asks for"
+                        : "; one pipeline");
+      }
+    }
+    st.last_key[which] = line_key;
+    const uint64_t now = NowNs();
+    if (now - st.last_log_ns >= 2'000'000'000ull) {
+      if (st.last_log_ns)
+        REXLOG_INFO("PGR4 photo effects probe: in 2 s, focus along x {} draws, along y {}, motion blur "
+                    "{}; at fault {} {} {}; view mode {}; {}",
+                    st.draws[0], st.draws[1], st.draws[2], st.faults[0], st.faults[1], st.faults[2],
+                    view_mode, model);
+      st.last_log_ns = now;
+      for (uint64_t& v : st.draws) v = 0;
+      for (uint64_t& v : st.faults) v = 0;
+    }
+  }
   pk.draw_count = count;
   pk.first_index = 0;
   pk.draw_indexed = true;
@@ -12082,6 +12535,37 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
   std::memcpy(pk.desc_vs, desc_vs, n_desc_vs * 4);
   std::memcpy(pk.desc_ps, desc_ps, n_desc_ps * 4);
   pk.pso = pso;
+  // Local change (23/12/2026): the first pipeline set, the second draws. The sky on the cars' cube's
+  // surface only (pitch 280 at 4 EDRAM samples, as RenderTargets::OwnScale), as it was measured; the
+  // lamps' halos' blur wherever it is; the depth of field in the photo mode only (24/12/2026).
+  pk.second_pso = nullptr;
+  if (selected_second_pso) [[unlikely]] {
+    const RenderTarget* const c0 = targets.color[0];
+    const uint64_t second_ps = ps_generic ? ps_generic->ucode_data_hash() : 0;
+    if (second_ps == kHaloBlurShader ? halo_second_on
+        : second_ps == kFocusShader
+            ? focus_second_on && ::Pgr4PhotoModeActive()
+            : sky_second_on && c0 && c0->pitch == 280 && c0->edram_samples == 4)
+      pk.second_pso = selected_second_pso;
+  }
+  // Development (23/12/2026, copy_probe.h): the first draw after a copy, or another pass of ours.
+  if (CopyProbe::On() && CopyProbe::Count(pso)) [[unlikely]] {
+    CopyProbe::Draw cd;
+    cd.vs = vs ? vs->ucode_data_hash() : 0;
+    cd.ps = ps ? ps->ucode_data_hash() : 0;
+    cd.pso = pso;
+    cd.second = pk.second_pso != nullptr;
+    cd.views = desc_ps;
+    cd.n_views = n_desc_ps;
+    cd.texture = regs[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + 1] & 0xFFFFF000;
+    cd.used = ps ? ps->constant_register_map().float_bitmap : nullptr;
+    cd.constants = &regs[XE_GPU_REG_SHADER_CONSTANT_256_X];
+    cd.surface = sdr.rb_surface_info;
+    CopyProbe::First(cd);
+  }
+  pk.road.twins = nullptr;
+  if (g_pgr4_dev && ps_generic && Traits(ps_generic).road) [[unlikely]]
+    RoadProbePacket(pk, pso, Upscaler::IsScene(sdr.rb_surface_info), depth_bias, slope_bias, targets);
   pk.topology = topology;
   pk.depth_bias = depth_bias;
   pk.slope_bias = slope_bias;
@@ -12096,6 +12580,44 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
   pk.draw_index = draw_index;
   pk.targets = targets;
   pk.draw = true;
+  // Local change (23/12/2026, pgr4_native_scenery_groups): whether copies of this draw may follow it.
+  // Its textures as BindTextures' memo wants them to answer without asking again (none missing, none
+  // older than the game's), and none of the draws that read their place here: the road's (road_clip),
+  // the water's, a night windscreen's, and any of the scene's until the fog volume is made (its
+  // camera, from c0-c2).
+  if (scenery_check) [[unlikely]] SceneryCheck(pk);
+  if (copies_on && prep && SceneryInstanceShader(vs_generic->ucode_data_hash())) {
+    const Volumetrics* const volume = r.volumetrics();
+    const bool volume_wanted = Volumetrics::Enabled() &&
+                               (fog_in_shader || Upscaler::IsScene(sdr.rb_surface_info)) &&
+                               !(volume && volume->VolumeMade(r.frame_index()));
+    const bool textures_short = stats.textures_missing != textures_missing_before ||
+                                stats.textures_stale != textures_stale_before;
+    const bool own_place =
+        water_draw || night_windscreen || (ps_generic && Traits(ps_generic).road);
+    const bool debug = draw_log || snap_pending || debug_mask || debug_max_draws || debug_skip_to ||
+                       debug_hash_count;
+    CopiesLeader& l = copies_leader;
+    l.ok = !volume_wanted && !textures_short && !own_place && !debug && !fan && !prep->audit_count &&
+           !prep->regs_hash[0];
+    l.vs = prep->vs;
+    l.ps = prep->ps;
+    l.primitive = s.primitive;
+    l.count = s.count;
+    l.index_address = s.index_address;
+    l.index_endian = s.index_endian;
+    l.base_vertex = s.base_vertex;
+    l.inline_vertices = s.inline_vertices;
+    l.indexed = s.indexed;
+    l.index_32bit = s.index_32bit;
+    if (g_pgr4_dev) {
+      ++scenery_probe.leaders;
+      if (textures_short) ++scenery_probe.refused[kRefusedTextures];
+      if (volume_wanted) ++scenery_probe.refused[kRefusedVolume];
+      if (own_place) ++scenery_probe.refused[kRefusedShader];
+      if (debug) ++scenery_probe.refused[kRefusedDebug];
+    }
+  }
   if (!enc_packet) {
     Encode(pk, s.regs, list, stats, diag.draws);
     return;
@@ -12112,6 +12634,18 @@ void DrawRenderer::Impl::Encode(EncodePacket& p, const uint32_t* raw,
                                 ID3D12GraphicsCommandList* list, DrawRenderer::Stats& st,
                                 uint64_t& diag_draws) {
   const RegisterFile& regs = *reinterpret_cast<const RegisterFile*>(raw);
+  // Development (23/12/2026, road_probe.h): in line, the road's run over before this draw (on two
+  // threads EncodeWorker ended it before the draw's side commands).
+  bool road_follows = false;
+  if (RoadFlickerProbe* const rp = RoadFlickerProbe::Active()) [[unlikely]] {
+    if (rp->open() && !(p.road.twins && rp->open(p.road.color))) {
+      if (bound_rt_count && bound_rtv[0].ptr == p.rtv[0].ptr)
+        RoadProbeEnd(list);
+      else
+        rp->Drop();  // its target may already be in another state
+    }
+    road_follows = p.road.twins && bound_pso == p.pso;
+  }
   // Float constants packed by the shaders' maps (UpdateBindings), compared and staged in place.
   PackFloats(cb_float_vs, p.vs, raw, XE_GPU_REG_SHADER_CONSTANT_000_X);
   // Local change (pgr4 project): the render height's HUD; a menu's full-screen background keeps
@@ -12120,6 +12654,10 @@ void DrawRenderer::Impl::Encode(EncodePacket& p, const uint32_t* raw,
   PackFloats(cb_float_ps, p.ps, raw, XE_GPU_REG_SHADER_CONSTANT_256_X);
   profile::Mark(profile::kPack);
 
+  // Local change (23/12/2026, pgr4_native_sky_second_pipeline): the list state below in a lambda, set
+  // twice for the reflection cube's sky; once for every other draw, the same calls as before.
+  ID3D12PipelineState* use_pso = p.pso;
+  auto bind = [&]() -> bool {
   // Root state.
   if (list_dirty) {
     ID3D12DescriptorHeap* heaps[] = {view_heap.Get(), sampler_heap.Get()};
@@ -12145,10 +12683,7 @@ void DrawRenderer::Impl::Encode(EncodePacket& p, const uint32_t* raw,
                 list) &&
       UploadCbv(cb_desc_ps, p.desc_ps, p.n_desc_ps * 4, kBindlessRoot_DescriptorIndicesPixel,
                 list);
-  if (!ok) {
-    ++st.failed;
-    return;
-  }
+  if (!ok) return false;
   if (p.motion) {
     profile::Scope motion_scope(profile::kCbvMotion);  // local change
     DrawState ds;
@@ -12159,10 +12694,10 @@ void DrawRenderer::Impl::Encode(EncodePacket& p, const uint32_t* raw,
     BindPreviousConstants(ds, *p.vs_generic, p.vs, list);
   }
   profile::Mark(profile::kCbv);
-  if (bound_pso != p.pso) {
+  if (bound_pso != use_pso) {
     profile::Scope rec_pso(profile::kRecPso);  // local change
-    list->SetPipelineState(p.pso);
-    bound_pso = p.pso;
+    list->SetPipelineState(use_pso);
+    bound_pso = use_pso;
     // SetPipelineState loads the pipeline's depth bias, dynamic or not (DirectX-Specs
     // VulkanOn12, "initial dynamic depth bias state"). These pipelines are keyed with zero bias.
     if (dynamic_depth_bias) bound_depth_bias = bound_slope_bias = 0.0f;
@@ -12225,6 +12760,23 @@ void DrawRenderer::Impl::Encode(EncodePacket& p, const uint32_t* raw,
   if (p.ibv_kind == 1 || (p.ibv_kind == 2 && std::memcmp(&bound_ibv, &p.ibv, sizeof(p.ibv)))) {
     list->IASetIndexBuffer(&p.ibv);
     bound_ibv = p.ibv;
+  }
+  return true;
+  };
+  // Local change (23/12/2026): the first pipeline set, then the whole list state again with the
+  // second, which draws: the calls and the order that were measured for the sky.
+  if (p.second_pso) [[unlikely]] {
+    if (!bind()) {
+      ++st.failed;
+      return;
+    }
+    simde_mm_sfence();
+    DoResetListState();
+    use_pso = p.second_pso;
+  }
+  if (!bind()) {
+    ++st.failed;
+    return;
   }
   auto issue = [&] {
     if (p.draw_indexed)
@@ -12301,11 +12853,130 @@ void DrawRenderer::Impl::Encode(EncodePacket& p, const uint32_t* raw,
   }
   ++st.draws;
   ++diag_draws;
+  if (p.road.twins) [[unlikely]] RoadProbeAdd(p, raw, road_follows);  // development (23/12/2026)
   if (p.snap_now) {
     snap_pending &= ~p.snap_now;
     SnapshotTargets(list, p.targets, p.draw_index);
   }
   profile::Mark(profile::kRecord);
+}
+
+// Development (23/12/2026, road_probe.h): whether the probe draws this road draw again.
+void DrawRenderer::Impl::RoadProbePacket(EncodePacket& pk, ID3D12PipelineState* pso, bool scene,
+                                         float depth_bias, float slope_bias,
+                                         const BoundTargets& targets) {
+  RoadFlickerProbe* const rp = RoadFlickerProbe::Active();
+  if (!rp || !rp->twins_on() || !scene || !rp->HasViews(view_heap.Get())) return;
+  const D3D12_GRAPHICS_PIPELINE_STATE_DESC* const d = selected_road_desc;
+  RenderTarget* const c = targets.color[0];
+  if (!d || !c || d->SampleDesc.Count != 1 || c->samples != 1 || !d->DepthStencilState.DepthEnable ||
+      d->DepthStencilState.DepthWriteMask != D3D12_DEPTH_WRITE_MASK_ALL ||
+      d->BlendState.RenderTarget[0].BlendEnable || d->RTVFormats[0] == DXGI_FORMAT_UNKNOWN ||
+      targets.color_count != 1 || depth_bias != 0.0f || slope_bias != 0.0f)
+    return rp->Missed(RoadFlickerProbe::kMissState);
+  const RoadFlickerProbe::Twins* const t = rp->TwinsFor(pso, *d);
+  if (!t) return rp->Missed(RoadFlickerProbe::kMissTwins);
+  pk.road = {t, c->resource.Get(), c->resource_format, c->view_format, c->srv_format,
+             uint32_t(g_pgr4_scene_view)};
+}
+
+// The draw just recorded, as it was: its root state, its values.
+void DrawRenderer::Impl::RoadProbeAdd(const EncodePacket& p, const uint32_t* raw, bool follows) {
+  RoadFlickerProbe* const rp = RoadFlickerProbe::Active();
+  if (!rp) return;
+  static_assert(RoadFlickerProbe::kRootSlots == kBindlessRoot_Count &&
+                RoadFlickerProbe::kTargets == DxbcShaderTranslator::kMotionVectorRenderTarget + 1);
+  RoadFlickerProbe::Draw d;
+  d.twins = p.road.twins;
+  d.cbv[kBindlessRoot_FetchConstants] = cb_fetch.bound;
+  d.cbv[kBindlessRoot_FloatConstantsVertex] = cb_float_vs.bound;
+  d.cbv[kBindlessRoot_FloatConstantsPixel] = cb_float_ps.bound;
+  d.cbv[kBindlessRoot_DescriptorIndicesPixel] = cb_desc_ps.bound;
+  d.cbv[kBindlessRoot_DescriptorIndicesVertex] = cb_desc_vs.bound;
+  d.cbv[kBindlessRoot_SystemConstants] = cb_system.bound;
+  d.cbv[kBindlessRoot_BoolLoopConstants] = cb_bool_loop.bound;
+  if (p.motion) {
+    d.cbv[kBindlessRoot_PreviousFloatConstantsVertex] = bound_previous_float;
+    d.cbv[kBindlessRoot_PreviousFetchConstantsVertex] = bound_previous_fetch;
+  }
+  d.topology = p.topology;
+  d.viewport = p.viewport;
+  d.scissor = p.scissor;
+  std::memcpy(d.blend, bound_blend, sizeof(d.blend));
+  d.stencil_ref = bound_stencil_ref;
+  std::memcpy(d.rtv, p.rtv, sizeof(d.rtv));
+  d.rt_count = p.rt_count;
+  d.motion = p.motion;
+  d.dsv = p.dsv;
+  d.ibv = p.ibv;
+  d.has_ibv = p.ibv_kind != 0;
+  d.indexed = p.draw_indexed;
+  d.count = p.draw_count;
+  d.first_index = p.first_index;
+  d.color = p.road.color;
+  d.color_resource = p.road.resource;
+  d.color_view = p.road.view;
+  d.color_srv = p.road.srv;
+  d.draw_index = p.draw_index;
+  d.ps = p.ps->ucode_data_hash();
+  d.vs = p.vs->ucode_data_hash();
+  d.index_address = p.index_address;
+  d.guest_count = p.count;
+  d.vertices = raw[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + 95 * 2] & 0x1FFFFFFC;
+  d.follows = follows;
+  d.view = p.road.scene_view;
+  auto pc = [&](uint32_t c, float (&v)[4]) {
+    std::memcpy(v, raw + XE_GPU_REG_SHADER_CONSTANT_256_X + c * 4, 16);
+  };
+  pc(5, d.c5);
+  pc(10, d.c10);
+  pc(11, d.c11);
+  pc(12, d.c12);
+  pc(15, d.c15);
+  pc(26, d.c26);
+  pc(32, d.c32);
+  pc(33, d.c33);
+  pc(34, d.c34);
+  pc(35, d.c35);
+  for (uint32_t i = 0; i < 9; ++i) pc(188 + i, d.c188[i]);
+  std::memcpy(d.bools, raw + XE_GPU_REG_SHADER_CONSTANT_BOOL_000_031, sizeof(d.bools));
+  auto texture = [&](uint32_t fetch, uint32_t& address, uint32_t& view) {
+    address = raw[XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + fetch * 6 + 1] & 0xFFFFF000;
+    for (const auto& tb : p.ps->GetTextureBindingsAfterTranslation())
+      if (tb.fetch_constant == fetch && tb.bindless_descriptor_index < p.n_desc_ps) {
+        view = p.desc_ps[tb.bindless_descriptor_index];
+        return;
+      }
+  };
+  texture(14, d.light_map, d.light_map_view);
+  texture(13, d.halo, d.halo_view);
+  d.views_hash = uint32_t(XXH3_64bits(p.desc_ps, p.n_desc_ps * 4));
+  d.floats_hash = uint32_t(XXH3_64bits(cb_float_ps.last, cb_float_ps.size));
+  for (uint32_t i = 0; i < 4; ++i) {
+    d.sys_time[i] = p.sys_sun.time[i];
+    d.sys_scene[i] = float(p.sys_sun.scene[i]);
+  }
+  rp->Add(d);
+}
+
+// The run's draws again (road_probe.h), then this thread's list state set anew.
+void DrawRenderer::Impl::RoadProbeEnd(ID3D12GraphicsCommandList* list) {
+  RoadFlickerProbe* const rp = RoadFlickerProbe::Active();
+  if (!rp || !rp->open()) return;
+  RoadFlickerProbe::Shared s;
+  s.root = root_signature.Get();
+  s.views = view_heap.Get();
+  s.samplers = sampler_heap.Get();
+  s.memory_index = kBindlessRoot_SharedMemory;
+  s.sampler_index = kBindlessRoot_SamplerHeap;
+  s.view_index = kBindlessRoot_ViewHeap;
+  s.memory = view_gpu;
+  s.sampler = sampler_gpu;
+  s.view = view_gpu;
+  s.view.ptr += uint64_t(kViewTableStart) * view_stride;
+  simde_mm_sfence();  // CommitCbv's streaming stores
+  rp->End(list, s);
+  DoResetListState();
 }
 
 // Local change (24/11/2026, branch cpu_thread): the draws' second stage (EncodePacket above).
@@ -12381,6 +13052,9 @@ void DrawRenderer::Impl::EncodeWorker() {
                        now[2] != p.regs_hash[2], now[3] != p.regs_hash[3], now[4] != p.regs_hash[4]);
       }
     }
+    // Development (23/12/2026, road_probe.h): the road's run over before what is not its next draw.
+    if (RoadFlickerProbe* const rp = RoadFlickerProbe::Active(); rp && rp->open()) [[unlikely]]
+      if (!p.draw || !p.road.twins || !rp->open(p.road.color)) RoadProbeEnd(enc_recorder);
     if (!p.side.empty()) {
       enc_recorder->Splice(p.side.data(), p.side.size());
       enc_side_bytes += p.side.size();
@@ -12395,6 +13069,12 @@ void DrawRenderer::Impl::EncodeWorker() {
     if (p.draw) {
       profile::Begin();
       Encode(p, enc_regs.get(), enc_recorder, enc_stats, enc_diag_draws);
+      // Local change (23/12/2026, pgr4_native_scenery_groups): its copies, each from its own
+      // register file, as its own packet would have been encoded.
+      for (const EncodePacket::Copy& c : p.copies) {
+        for (uint32_t i = 0; i < c.count; ++i) enc_regs[c.writes[i].reg] = c.writes[i].value;
+        Encode(p, enc_regs.get(), enc_recorder, enc_stats, enc_diag_draws);
+      }
     }
     // CommitCbv's streaming stores visible before anything that follows (the frame's submission
     // after A's FlushEncode: its sfence is on A's core).
@@ -12407,6 +13087,7 @@ void DrawRenderer::Impl::EncodeWorker() {
 }
 
 void DrawRenderer::Impl::WaitEncodeIdle(EncodeWait why) {
+  CloseCopies();  // local change (23/12/2026): the packet kept for its copies goes first
   const uint64_t h = enc_head.load(std::memory_order_relaxed);
   uint64_t v = enc_idle.load(std::memory_order_acquire);
   if (v == h) return;
@@ -12428,8 +13109,15 @@ void DrawRenderer::Impl::WaitEncodeIdle(EncodeWait why) {
 }
 
 void DrawRenderer::Impl::FlushEncode(EncodeWait why) {
-  if (!enc_thread.joinable()) return;
+  CloseCopies();  // local change (23/12/2026), in line too
+  // Development (23/12/2026, road_probe.h): the road's run over, B idle.
+  const auto end_road = [this] {
+    if (RoadFlickerProbe* const rp = RoadFlickerProbe::Active(); rp && rp->open()) [[unlikely]]
+      RoadProbeEnd(r.recording_list());
+  };
+  if (!enc_thread.joinable()) return end_road();
   WaitEncodeIdle(why);
+  end_road();
   // B's counters, merged while it is idle.
   stats.draws += enc_stats.draws;
   stats.failed += enc_stats.failed;
@@ -12461,6 +13149,7 @@ void DrawRenderer::Impl::FlushFromSide(void* impl) {
   // into the ring by A itself, in their place; the draw goes on on the side.
   d.WaitEncodeIdle(kWaitSide);
   CommandRecorder::SetSide(nullptr);
+  d.RoadProbeEnd(d.enc_recorder);  // development (23/12/2026, road_probe.h): B idle
   EncodePacket& p = *d.enc_packet;
   if (!p.side.empty()) {
     d.enc_recorder->Splice(p.side.data(), p.side.size());
@@ -12470,6 +13159,10 @@ void DrawRenderer::Impl::FlushFromSide(void* impl) {
 }
 
 void DrawRenderer::Impl::BeginDrawSide(const uint32_t* regs) {
+  // Local change (23/12/2026, pgr4_native_scenery_groups): the last draw's copies are over.
+  CloseCopies();
+  copies_leader.ok = false;
+  copies_leader.epoch = r.textures().change_epoch();
   enc_packet = nullptr;
   if (const uint64_t frame = r.frame_index(); frame != enc_decided_frame) {
     // At a frame's first draw (B idle since the Swap): on two threads or in line.
@@ -12521,6 +13214,7 @@ void DrawRenderer::Impl::BeginDrawSide(const uint32_t* regs) {
   }
   EncodePacket& p = enc_slots[h % kEncodeSlots];
   p.side.clear();
+  p.copies.clear();
   p.writes = enc_writes;
   p.write_count = enc_write_count;
   p.new_frame = p.reset_list = p.draw = false;
@@ -12532,7 +13226,203 @@ void DrawRenderer::Impl::BeginDrawSide(const uint32_t* regs) {
   CommandRecorder::SetSide(&enc_side);
 }
 
-void DrawRenderer::Impl::EndDrawSide() {
+// Local change (23/12/2026, pgr4_native_scenery_groups): the packet at the head handed to B.
+void DrawRenderer::Impl::PushPacket() {
+  const uint64_t h = enc_head.load(std::memory_order_relaxed) + 1;
+  enc_depth_max = std::max(enc_depth_max, h - enc_tail.load(std::memory_order_relaxed));
+  enc_head.store(h, std::memory_order_seq_cst);
+  if (enc_b_sleeping.load(std::memory_order_seq_cst)) WakeByAddressSingle(&enc_head);
+}
+
+void DrawRenderer::Impl::CloseCopies() {
+  CopiesLeader& l = copies_leader;
+  if (!l.open) return;
+  l.open = false;
+  if (g_pgr4_dev) {
+    ++scenery_probe.ends[copies_end];
+    scenery_probe.most = std::max<uint64_t>(scenery_probe.most, l.copies + 1);
+  }
+  copies_end = kCopiesOther;
+  if (l.held) {
+    l.held = false;
+    PushPacket();
+  }
+}
+
+// The draw `s` (its register writes `writes`, already in the register file s.regs), if it is a copy
+// of the last one; false: it is not, and goes through Draw. The register log keeps only the writes
+// that change a value (GuestStateTracker::RecordInto): a copy is a draw of the same mesh and shaders
+// whose writes are all a copy's own constants, its textures as they were.
+bool DrawRenderer::Impl::AddCopy(const DrawState& s, const DrawPrep& prep, const RegWrite* writes,
+                                 uint32_t n) {
+  CopiesLeader& l = copies_leader;
+  if (!l.open) return false;
+  const bool dev = g_pgr4_dev;
+  const uint64_t t0 = dev ? Ticks() : 0;
+  if (s.index_address != l.index_address || s.count != l.count || s.primitive != l.primitive ||
+      s.indexed != l.indexed || s.index_32bit != l.index_32bit ||
+      s.index_endian != l.index_endian || s.base_vertex != l.base_vertex ||
+      s.inline_vertices != l.inline_vertices) {
+    copies_end = kCopiesMesh;
+    return false;
+  }
+  if (prep.vs != l.vs || prep.ps != l.ps) {
+    copies_end = kCopiesShaders;
+    return false;
+  }
+  for (uint32_t i = 0; i < n; ++i) {
+    if (!CopyRegister(writes[i].reg)) {
+      copies_end = kCopiesRegister;
+      if (dev) ++scenery_probe.registers[writes[i].reg];
+      return false;
+    }
+  }
+  if (!prep.upload_ok || prep.copy_count || prep.audit_count || prep.regs_hash[0]) {
+    copies_end = kCopiesVertices;
+    return false;
+  }
+  if (r.textures().change_epoch() != l.epoch) {
+    copies_end = kCopiesTexture;
+    return false;
+  }
+  if (draw_log || snap_pending) return false;
+  // Development: this copy through Draw, compared with the packet it would have shared.
+  if (dev && (frame_draws & 63) == 0) {
+    if (!scenery_packet) scenery_packet = std::make_unique<EncodePacket>();
+    *scenery_packet = l.held ? enc_slots[enc_head.load(std::memory_order_relaxed) % kEncodeSlots]
+                             : inline_packet;
+    scenery_check = true;
+    copies_end = kCopiesProbe;
+    return false;
+  }
+  ++frame_draws;
+  ++l.copies;
+  if (l.held)
+    enc_slots[enc_head.load(std::memory_order_relaxed) % kEncodeSlots].copies.push_back({writes, n});
+  else
+    Encode(inline_packet, s.regs, r.recording_list(), stats, diag.draws);
+  if (dev) {
+    ++scenery_probe.copies;
+    scenery_probe.copy_ticks += Ticks() - t0;
+  }
+  return true;
+}
+
+// Development: `pk`, made by Draw for a copy, against the packet of the draw it is a copy of.
+void DrawRenderer::Impl::SceneryCheck(const EncodePacket& pk) {
+  const EncodePacket& o = *scenery_packet;
+  scenery_check = false;
+  ++scenery_probe.checked;
+  // A pipeline compiled between the two: its own shaders in place of the generic ones, the same
+  // image (SelectPipeline).
+  if (pk.shaders_selected != o.shaders_selected) {
+    ++scenery_probe.ready_between;
+    return;
+  }
+  std::string what;
+  const auto same = [&](bool equal, const char* name) {
+    if (!equal) what += fmt::format(" {}", name);
+  };
+  if (std::memcmp(&pk.sys_sun, &o.sys_sun, sizeof(pk.sys_sun))) {
+    const auto* a = reinterpret_cast<const uint32_t*>(&pk.sys_sun);
+    const auto* b = reinterpret_cast<const uint32_t*>(&o.sys_sun);
+    int shown = 0;
+    for (size_t i = 0; i < sizeof(pk.sys_sun) / 4 && shown < 6; ++i)
+      if (a[i] != b[i]) {
+        what += fmt::format(" system+{:X} {:08X} ({:.6g}) for {:08X} ({:.6g})", i * 4, a[i],
+                            std::bit_cast<float>(a[i]), b[i], std::bit_cast<float>(b[i]));
+        ++shown;
+      }
+  }
+  same(pk.vs == o.vs && pk.ps == o.ps && pk.vs_generic == o.vs_generic, "shaders");
+  same(pk.ui_fit == o.ui_fit && pk.hud_full_width == o.hud_full_width, "interface");
+  same(pk.n_desc_vs == o.n_desc_vs && !std::memcmp(pk.desc_vs, o.desc_vs, pk.n_desc_vs * 4),
+       "vertex textures");
+  same(pk.n_desc_ps == o.n_desc_ps && !std::memcmp(pk.desc_ps, o.desc_ps, pk.n_desc_ps * 4),
+       "textures");
+  same(!std::memcmp(&pk.viewport, &o.viewport, sizeof(pk.viewport)), "viewport");
+  same(!std::memcmp(&pk.scissor, &o.scissor, sizeof(pk.scissor)), "scissor");
+  same(pk.pso == o.pso && pk.second_pso == o.second_pso, "pipeline");
+  same(pk.topology == o.topology, "topology");
+  same(pk.depth_bias == o.depth_bias && pk.slope_bias == o.slope_bias, "depth bias");
+  same(pk.stencil_back == o.stencil_back, "stencil");
+  same(pk.rt_count == o.rt_count && !std::memcmp(pk.rtv, o.rtv, sizeof(pk.rtv)) &&
+           pk.dsv.ptr == o.dsv.ptr,
+       "targets");
+  same(pk.motion == o.motion, "motion");
+  same(pk.index_address == o.index_address && pk.count == o.count && pk.primitive == o.primitive &&
+           pk.draw_indexed == o.draw_indexed && pk.draw_count == o.draw_count &&
+           pk.first_index == o.first_index && pk.ibv_kind == o.ibv_kind &&
+           (!pk.ibv_kind || !std::memcmp(&pk.ibv, &o.ibv, sizeof(pk.ibv))),
+       "indices");
+  same(pk.cover == o.cover && pk.flare_pso == o.flare_pso && pk.hud_pso == o.hud_pso &&
+           pk.mirror_pso == o.mirror_pso,
+       "layers");
+  same(pk.no_depth == o.no_depth && pk.guest_per_host == o.guest_per_host, "occlusion");
+  // Neither may leave commands of its own (a transition, a copy) that the copy would miss.
+  same(pk.side.empty() && !pk.new_frame && !enc_pending_reset, "side commands");
+  if (what.empty()) return;
+  ++scenery_probe.different;
+  PGR4_LOG_FIRST(40, WARN,
+                 "PGR4 scenery groups: frame {} draw {}: a copy's packet DIFFERENT from the one it "
+                 "would share (vs {:016X} ps {:016X}):{}",
+                 r.frame_index(), pk.draw_index, pk.vs_generic->ucode_data_hash(),
+                 pk.ps ? pk.ps->ucode_data_hash() : 0, what);
+}
+
+// Development (the probes on): every 2 s, what the groups took and what ended them.
+void DrawRenderer::Impl::SceneryProbeLog() {
+  if (!g_pgr4_dev) return;
+  SceneryProbe& p = scenery_probe;
+  static auto last = std::chrono::steady_clock::now();
+  ++p.frames;
+  p.draws += frame_draws;
+  const auto now = std::chrono::steady_clock::now();
+  if (now - last < std::chrono::seconds(2)) return;
+  last = now;
+  const double f = double(std::max<uint64_t>(p.frames, 1));
+  std::vector<std::pair<uint64_t, uint32_t>> regs;
+  for (const auto& [reg, count] : p.registers) regs.push_back({count, reg});
+  std::sort(regs.rbegin(), regs.rend());
+  std::string registers;
+  for (size_t i = 0; i < regs.size() && i < 8; ++i) {
+    const uint32_t reg = regs[i].second;
+    if (reg >= XE_GPU_REG_SHADER_CONSTANT_000_X && reg < XE_GPU_REG_SHADER_CONSTANT_000_X + 0x800)
+      registers += fmt::format(" {}c{} {:.0f},", reg >= XE_GPU_REG_SHADER_CONSTANT_256_X ? "ps " : "",
+                               ((reg - XE_GPU_REG_SHADER_CONSTANT_000_X) >> 2) & 255,
+                               double(regs[i].first) / f);
+    else
+      registers += fmt::format(" {:04X} {:.0f},", reg, double(regs[i].first) / f);
+  }
+  REXLOG_INFO(
+      "PGR4 scenery groups{} ({}, {}): {} frames; a frame: {:.0f} draws, of them {:.0f} of the "
+      "repeated scenery: {:.0f} prepared, {:.0f} copies taken ({:.1f} % of the frame's), most in "
+      "one group {}; a copy {:.3f} us; groups ended by: another mesh {:.0f}, shaders {:.0f}, a "
+      "register {:.0f} ({}), a texture {:.0f}, vertices {:.0f}, not a draw {:.0f}, the probe {:.0f}; "
+      "refused: textures {:.0f}, fog volume {:.0f}, road or water {:.0f}, debug {:.0f}; copies "
+      "compared {}, DIFFERENT {}, pipeline ready between {}, not drawn {}",
+      p.different || p.not_drawn ? " FAULT" : "", copies_on ? "on" : "off",
+      enc_on ? "two threads" : "one thread", p.frames, double(p.draws) / f,
+      double(p.leaders + p.copies) / f, double(p.leaders) / f, double(p.copies) / f,
+      100.0 * double(p.copies) / double(std::max<uint64_t>(p.draws, 1)), p.most,
+      TicksToNs(p.copy_ticks) / 1000.0 / double(std::max<uint64_t>(p.copies, 1)),
+      p.ends[kCopiesMesh] / f, p.ends[kCopiesShaders] / f, p.ends[kCopiesRegister] / f, registers,
+      p.ends[kCopiesTexture] / f, p.ends[kCopiesVertices] / f, p.ends[kCopiesOther] / f,
+      p.ends[kCopiesProbe] / f, p.refused[kRefusedTextures] / f, p.refused[kRefusedVolume] / f,
+      p.refused[kRefusedShader] / f, p.refused[kRefusedDebug] / f, p.checked, p.different,
+      p.ready_between, p.not_drawn);
+  p = {};
+}
+
+void DrawRenderer::Impl::EndDrawSide(bool copies) {
+  // Development: a copy that Draw left out, its first drawn (a pipeline still compiling...).
+  if (scenery_check) [[unlikely]] {
+    scenery_check = false;
+    ++scenery_probe.not_drawn;
+  }
+  CopiesLeader& l = copies_leader;
+  l.open = copies && l.ok;
+  l.copies = 0;
   if (!enc_packet) return;
   CommandRecorder::SetSide(nullptr);
   EncodePacket& p = *enc_packet;
@@ -12541,10 +13431,8 @@ void DrawRenderer::Impl::EndDrawSide() {
     enc_pending_reset = false;
   }
   enc_packet = nullptr;
-  const uint64_t h = enc_head.load(std::memory_order_relaxed) + 1;
-  enc_depth_max = std::max(enc_depth_max, h - enc_tail.load(std::memory_order_relaxed));
-  enc_head.store(h, std::memory_order_seq_cst);
-  if (enc_b_sleeping.load(std::memory_order_seq_cst)) WakeByAddressSingle(&enc_head);
+  l.held = l.open;
+  if (!l.held) PushPacket();
 }
 
 // Development (the probes on): every 2 s, B's time, A's waits for it by cause, the packets.
@@ -12658,7 +13546,9 @@ bool DrawRenderer::OnSceneEnd(ID3D12GraphicsCommandList* list, RenderTargets& ta
                               const SurfaceRegs& regs) {
   Impl& m = *impl_;
   // Local change (19/11/2026): also in the photo mode, for its focus (g_pgr4_photo_focus_depth).
-  const bool focus = REXCVAR_GET(pgr4_native_photo_focus_depth) && Pgr4PhotoModeActive();
+  // (24/12/2026: not for the shutter's 36 sub-images, which no focus is taken from.)
+  const bool focus = REXCVAR_GET(pgr4_native_photo_focus_depth) && Pgr4PhotoModeActive() &&
+                     !g_pgr4_photo_shutter.load(std::memory_order_relaxed);
   if (!(m.road_seen || focus) || !m.scene_copy_ready) return false;
   // Local change (25/11/2026, split screen): the view's own (its next frame's roads read it).
   const uint32_t view = g_pgr4_scene_view;
@@ -12806,7 +13696,12 @@ void DrawRenderer::SetEncodeWrites(const RegWrite* writes, uint32_t n) {
   impl_->enc_fed = true;
 }
 void DrawRenderer::BeginDrawSide(const uint32_t* regs) { impl_->BeginDrawSide(regs); }
-void DrawRenderer::EndDrawSide() { impl_->EndDrawSide(); }
+void DrawRenderer::EndDrawSide(bool copies) { impl_->EndDrawSide(copies); }
+bool DrawRenderer::CopiesMayFollow() const { return impl_->copies_leader.ok; }
+bool DrawRenderer::AddCopy(const DrawState& s, const DrawPrep& prep, const RegWrite* writes,
+                           uint32_t n) {
+  return impl_->AddCopy(s, prep, writes, n);
+}
 void DrawRenderer::FlushEncode() { impl_->FlushEncode(); }
 void DrawRenderer::ApplyAnisotropy() { impl_->ApplyAnisotropy(); }
 void DrawRenderer::ApplyEncodeWrites(const RegWrite* writes, uint32_t n) {
@@ -12815,6 +13710,7 @@ void DrawRenderer::ApplyEncodeWrites(const RegWrite* writes, uint32_t n) {
 
 void DrawRenderer::InvalidateListState(ListBreak why) {
   impl_->ResetListState();
+  if (CopyProbe::On()) CopyProbe::OnBreak();  // development (23/12/2026, copy_probe.h)
   // Recording goes on in a new list, and the submitted one left shared memory in the common
   // state once it completed.
   const bool submit = why == ListBreak::kSubmit;
@@ -13082,6 +13978,7 @@ void DrawRenderer::EndFrame(uint64_t completed_fence) {
   if (!impl_->threaded) impl_->vertex_upload.EndFrame(completed_fence);
   impl_->FlushEncode();     // local change (24/11/2026, branch cpu_thread): B idle (the Swap's)
   impl_->EncodeProbeLog();  // development
+  impl_->SceneryProbeLog();  // development (23/12/2026)
   impl_->constant_upload.EndFrame(completed_fence);
   if (!impl_->coherency_inflight.empty()) impl_->CheckCoherencyJobs(completed_fence);
   if (!impl_->audit_inflight.empty()) impl_->CheckAuditJobs(completed_fence);

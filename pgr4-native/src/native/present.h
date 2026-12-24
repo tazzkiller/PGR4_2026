@@ -96,6 +96,12 @@ class Presenter {
   // Local change (pgr4 project), any thread: how many such screenshots had their frame copied (the
   // PNG written after).
   static uint32_t ScreenshotsCopied();
+  // Local change (23/12/2026), any thread: what the screen shows for each 8-bit value of the front
+  // buffer, red then green then blue: the game's gamma ramp of the last frame shown, then the
+  // brightness (the blit's Display). False before a frame was shown with a ramp (the brightness
+  // alone).
+  static constexpr uint32_t kDisplayTableSize = 3 * 256;
+  bool DisplayTable(uint8_t* table) const;
   // A capture runs its Swaps with the guest thread held (to read the Xenos plugin's copy of the
   // frame, --pgr4_native_capture_xenos).
   bool capture_holds_guest() const;

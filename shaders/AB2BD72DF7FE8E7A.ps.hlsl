@@ -13,20 +13,14 @@
 #ifndef PGR4_TUNE_kFlareHalo
 #define PGR4_TUNE_kFlareHalo 1.0
 #endif
-// The cars' flares (vsLightFlare and the headlights': draw.cpp sets pgr4_dirt.z to 1): their own
-// (pgr4_native_tune_flare_car, pgr4_native_tune_flare_car_halo, with the volumetric fog).
-#ifndef PGR4_TUNE_kFlareCar
-#define PGR4_TUNE_kFlareCar 0.75
-#endif
-#ifndef PGR4_TUNE_kFlareCarHalo
-#define PGR4_TUNE_kFlareCarHalo 1.0
-#endif
+// The cars' flares (vsLightFlare and the headlights'): their factor comes with the draw, in pgr4_dirt.z,
+// 1 more than it (shader_replace.cpp LightFlareFactor: the pgr4_native_tune_flare_car_* and GRAPHICS's
+// CAR FLARE EFFECT); 0 there: the two above.
 static const float kFlare = PGR4_TUNE_kFlare;  // the full size flares' brightness, 1 = the game's
 static const float kFlareHalo = PGR4_TUNE_kFlareHalo;  // the halo pass's, 1 = the game's
 
 float4 Shade(XeInput i) {
   float3 c = TEX2D(0, i.r0.xy).rgb * i.r1.rgb * c12.y;
-  const bool car = pgr4_dirt.z > 0.5;
-  c *= c12.y > 1.0 ? (car ? PGR4_TUNE_kFlareCar : kFlare) : (car ? PGR4_TUNE_kFlareCarHalo : kFlareHalo);
+  c *= pgr4_dirt.z > 0.5 ? pgr4_dirt.z - 1.0 : c12.y > 1.0 ? kFlare : kFlareHalo;
   return float4(c, 1.0);
 }

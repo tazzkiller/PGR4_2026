@@ -248,6 +248,8 @@ struct Presenter::Impl {
   ComPtr<ID3D12Resource> ramp_buffer;
   uint8_t* ramp_mapped = nullptr;
   const rex::graphics::CommandProcessor* command_processor = nullptr;
+  // Written by the render thread, under the mutex: DisplayTable reads them from any thread.
+  mutable std::mutex ramp_mutex;
   uint32_t last_ramp[kPwlWords] = {};
   RampMode last_ramp_mode = kRampNone;
   uint32_t ramp_changes_logged = 0;
@@ -271,7 +273,7 @@ struct Presenter::Impl {
     // the game's gamma ramp and the brightness (the blit's Display), per channel and 8-bit value.
     // Without it the PNGs were lighter and washed out (the ramp darkens: 0.5 -> 0.455).
     bool display = false;
-    uint8_t lut[3 * 256] = {};
+    uint8_t lut[Presenter::kDisplayTableSize] = {};
   } capture;
   // RequestScreenshot's path, taken by the OnSwap that arms the capture.
   std::mutex shot_mutex;
@@ -295,6 +297,7 @@ struct Presenter::Impl {
   void OnSwap(const SwapCall& swap, bool shown, const SwapCopy* copy);
   // Copies the guest's current ramp of the mode into the frame's slot; false without one.
   bool WriteRamp(RampMode mode, uint32_t slot);
+  bool DisplayTable(uint8_t* table) const;
   bool CaptureRequested(uint64_t frame);
   // A capture with the Xenos copy ended (taken or given up): the guest thread runs on.
   void ReleaseCapture() {
@@ -402,8 +405,11 @@ bool Presenter::Impl::WriteRamp(RampMode mode, uint32_t slot) {
   for (uint32_t i = 0; i < count; ++i) ramp[i] = __atomic_load_n(words + i, __ATOMIC_RELAXED);
   std::memcpy(ramp_mapped + size_t(slot) * kRampSlotBytes, ramp, count * 4);
   if (mode != last_ramp_mode || std::memcmp(ramp, last_ramp, count * 4)) {
-    last_ramp_mode = mode;
-    std::memcpy(last_ramp, ramp, count * 4);
+    {
+      std::lock_guard<std::mutex> lock(ramp_mutex);
+      last_ramp_mode = mode;
+      std::memcpy(last_ramp, ramp, count * 4);
+    }
     for (uint32_t c = 0; c < 3; ++c)
       ramp_white[c] = mode == kRampPwl ? float(PwlOut(ramp, c, 1023))
                                        : float((ramp[255] >> (20 - 10 * c)) & 1023) / 1023.0f;
@@ -424,6 +430,23 @@ bool Presenter::Impl::WriteRamp(RampMode mode, uint32_t slot) {
     }
   }
   return true;
+}
+
+bool Presenter::Impl::DisplayTable(uint8_t* table) const {
+  const float gamma =
+      1.0f / std::clamp(float(REXCVAR_GET(pgr4_native_brightness)) / 100.0f, 0.5f, 2.0f);
+  std::lock_guard<std::mutex> lock(ramp_mutex);
+  for (uint32_t ch = 0; ch < 3; ++ch)
+    for (uint32_t v = 0; v < 256; ++v) {
+      double out = v / 255.0;
+      if (last_ramp_mode == kRampPwl)
+        out = PwlOut(last_ramp, ch, uint32_t(out * 1023.0 + 0.5));
+      else if (last_ramp_mode == kRampTable)
+        out = ((last_ramp[v] >> (20 - 10 * ch)) & 1023u) / 1023.0;
+      out = std::pow(std::max(out, 0.0), double(gamma));
+      table[ch * 256 + v] = uint8_t(std::clamp(out * 255.0 + 0.5, 0.0, 255.0));
+    }
+  return last_ramp_mode != kRampNone;
 }
 
 bool Presenter::Impl::CaptureRequested(uint64_t frame) {
@@ -767,20 +790,7 @@ void Presenter::Impl::OnSwap(const SwapCall& swap, bool shown, const SwapCopy* c
     c.mapping = mapping;
     c.rgb10a2 = rgb10a2;
     c.display = !c.shot.empty();
-    if (c.display) {
-      const float gamma =
-          1.0f / std::clamp(float(REXCVAR_GET(pgr4_native_brightness)) / 100.0f, 0.5f, 2.0f);
-      for (uint32_t ch = 0; ch < 3; ++ch)
-        for (uint32_t v = 0; v < 256; ++v) {
-          double out = v / 255.0;
-          if (last_ramp_mode == kRampPwl)
-            out = PwlOut(last_ramp, ch, uint32_t(out * 1023.0 + 0.5));
-          else if (last_ramp_mode == kRampTable)
-            out = ((last_ramp[v] >> (20 - 10 * ch)) & 1023u) / 1023.0;
-          out = std::pow(std::max(out, 0.0), double(gamma));
-          c.lut[ch * 256 + v] = uint8_t(std::clamp(out * 255.0 + 0.5, 0.0, 255.0));
-        }
-    }
+    if (c.display) DisplayTable(c.lut);
   }
 }
 
@@ -790,6 +800,8 @@ Presenter::~Presenter() = default;
 bool Presenter::Initialize() { return impl_->Initialize(); }
 
 bool Presenter::CaptureRequested(uint64_t frame) { return impl_->CaptureRequested(frame); }
+
+bool Presenter::DisplayTable(uint8_t* table) const { return impl_->DisplayTable(table); }
 
 void Presenter::RequestScreenshot(const std::filesystem::path& path) {
   std::lock_guard<std::mutex> lock(impl_->shot_mutex);

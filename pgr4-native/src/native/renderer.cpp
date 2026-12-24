@@ -13,6 +13,8 @@
 #include "fg_probe.h"  // development (28/11/2026)
 #include "tunables.h"
 #include "hudless.h"
+#include "copy_probe.h"  // development (23/12/2026): the copies and the first draws after them
+#include "road_probe.h"  // development (23/12/2026): the road's flicker with DLSS-G
 #include "light_mask_pass.h"
 #include "overlay.h"
 #include "frame_pacer.h"
@@ -33,6 +35,7 @@
 #include "xess.h"  // local addition (11/12/2026, branch xe)
 
 #include <rex/filesystem.h>
+#include <rex/graphics/graphics_system.h>  // local change (23/12/2026): ClearCaches
 #include <rex/graphics/registers.h>
 #include <rex/kernel/xam/module.h>
 #include <rex/logging.h>
@@ -44,6 +47,8 @@
 #include <rex/ui/keybinds.h>
 #include <rex/ui/window.h>
 #include <rex/ui/windowed_app_context.h>
+
+#include <psapi.h>  // local change (23/12/2026): the process's memory (LogMemory)
 
 #include <algorithm>
 #include <atomic>
@@ -109,6 +114,10 @@ REXCVAR_DEFINE_BOOL(pgr4_native_resolve_readback, true, "PGR4 native",
 REXCVAR_DEFINE_BOOL(pgr4_native_photo_png, true, "PGR4 native",
                     "A photo saved in the photo mode also goes to screenshots (beside the "
                     "executable) as a PNG at the render resolution");
+// Local change (23/12/2026, Tazz: the PNG brighter than the photo mode's screen). Read at each save.
+REXCVAR_DEFINE_BOOL(pgr4_native_photo_png_display, true, "PGR4 native",
+                    "The photo's PNG as the screen shows it, through the game's gamma ramp and the "
+                    "brightness, like the screenshot key's (false: the image before them, brighter)");
 REXCVAR_DEFINE_BOOL(pgr4_native_lock_writeback, true, "PGR4 native",
                     "When the game locks a texture to read or write it on the CPU (a photo saved "
                     "as JPEG), a resolve into its memory is written there first, as on the console");
@@ -130,6 +139,22 @@ REXCVAR_DEFINE_BOOL(pgr4_native_blur_probe, true, "PGR4 native",
                     "race, the pause, the photo mode and the game's blur pass, logged (the capture "
                     "dir only)");
 REXCVAR_DECLARE(bool, pgr4_disable_motion_blur);  // src/pgr4_hooks.cpp
+// Local change (23/12/2026, the photo mode's audit). Read at each Swap.
+REXCVAR_DEFINE_BOOL(pgr4_native_photo_shutter_blur, true, "PGR4 native",
+                    "The photo's 36 sub-images are drawn without the game's motion blur pass, as "
+                    "its shutter asks (false: the blur added to their average)");
+// Local change (24/12/2026, Tazz: the photo a little less sharp than the screen before it). The
+// shutter (sub_824B86F8) moves the view by up to a pixel of the game's 1280x720 over its 6 x 6
+// sub-images, 2 / 1280 of the clip space: its antialiasing, their mean covering one pixel of the
+// image. At the resolution scale N that is N pixels of ours: at 2, the photo kept 57 % of the
+// screen's fine detail (computed; 51 to 71 % on Tazz's pair of images, with the same loss at each
+// fineness). Here one pixel of the image drawn, 1 / N of the game's; with an upscaler none, as its
+// own jitter already moves each sub-image within a render pixel (draw.cpp, sys.ndc_offset) and its
+// output is antialiased. The sub-images' own times (the photo's blurs) stay. Read at each sub-image.
+REXCVAR_DEFINE_BOOL(pgr4_native_photo_pixel_offset, true, "PGR4 native",
+                    "The photo's 36 sub-images are moved within one pixel of the image drawn, none "
+                    "with an upscaler, which has its own jitter (false: within one pixel of the "
+                    "game's 1280x720, softer the higher the resolution scale)");
 REXCVAR_DEFINE_BOOL(pgr4_native_profile, false, "PGR4 native",
                     "Per-stage CPU time of the draw path (RDTSC), appended to the native CSV as "
                     "st_<stage>_us columns and to the stats log line");
@@ -195,6 +220,18 @@ REXCVAR_DECLARE(std::string, pgr4_native_capture_dir);
 REXCVAR_DEFINE_BOOL(pgr4_native_upscaler_keep_other, true, "PGR4 native",
                     "DLSS and FSR kept once made: a switch between them takes the other back, no "
                     "wait for the GPU nor a new context (off: made again at each switch)");
+// Local change (23/12/2026, fiche 131): a DLSS made again for other settings, Streamline kept the old
+// feature three more frames while it made the new one (sl.dlss dlssEntry.cpp, "Delayed releaseFeature
+// call by 3 frames"): both in memory at once. Read at each change.
+REXCVAR_DEFINE_BOOL(pgr4_native_dlss_free_first, true, "PGR4 native",
+                    "DLSS: the old one given back (slFreeResources, the GPU idle) before the new one is "
+                    "made (off: both in memory for three frames)");
+// Local change (23/12/2026, fiche 131): the Xenos plugin's textures, targets and upload buffers stayed in
+// memory after a switch back to native (F9; 300 to 500 MB more each time). Read at each switch back.
+REXCVAR_DEFINE_BOOL(pgr4_native_switch_free_xenos, true, "PGR4 native",
+                    "Renderer switch: the Xenos plugin's caches given back when native draws again");
+REXCVAR_DECLARE(bool, pgr4_native_dlss_failure_fallback);  // upscaler.cpp
+REXCVAR_DECLARE(std::string, pgr4_native_dlss_preset);
 REXCVAR_DECLARE(std::string, pgr4_native_dlss_mode);
 REXCVAR_DECLARE(std::string, pgr4_native_fsr_mode);
 REXCVAR_DECLARE(int32_t, pgr4_native_upscaler_width);
@@ -206,6 +243,10 @@ REXCVAR_DECLARE(bool, pgr4_native_volumetric_effects);  // volumetrics.cpp (loca
 bool Pgr4InGameScreen();
 // The photo mode's camera ran in the last frames (src/pgr4_hooks.cpp).
 bool Pgr4PhotoModeActive();
+// The photo mode's shutter (sub_824B86F8) running, and what its Swaps saw (src/pgr4_hooks.cpp).
+extern std::atomic<bool> g_pgr4_photo_shutter;
+extern uint32_t g_pgr4_photo_shutter_swaps, g_pgr4_photo_shutter_byte_on,
+    g_pgr4_photo_shutter_blur_passes;
 // The game's clock stands still (the pause, the photo mode; draw.cpp, set by src/pgr4_hooks.cpp).
 extern bool g_pgr4_game_paused;
 extern std::atomic<bool> g_pgr4_dev;  // draw.cpp: development (the capture dir set), never in the release
@@ -741,11 +782,59 @@ void NativeRenderer::TakeScreenshot() {
 // screenshots/PGR4_<date>_<time>.png beside the executable, written on its own thread.
 // The log line says what the photo was drawn at: the source target's pixels per guest pixel
 // against the image's scale (below it: the upscaler's scene at its input size).
+// Local change (23/12/2026): the photo is the mean of the shutter's front buffers (psScreenShot,
+// EA7B1008C7F2D3F4: each times 1/n, added), so before the display's curve as they are; it takes
+// that curve here (Presenter::DisplayTable), as the photo does when the game shows it. The JPEG
+// stays the game's: it is loaded back and shown through the curve.
 void NativeRenderer::SavePhotoPng(std::vector<uint8_t> rgb, uint32_t width, uint32_t height,
                                   uint64_t order, uint32_t scale, float src_x, float src_y) {
   const std::filesystem::path path = std::filesystem::path(ScreenshotPath()).concat(".png");
-  std::thread([rgb = std::move(rgb), width, height, order, scale, src_x, src_y, path] {
+  std::vector<uint8_t> table;
+  bool ramp = false;
+  if (REXCVAR_GET(pgr4_native_photo_png_display)) {
+    table.resize(Presenter::kDisplayTableSize);
+    ramp = present_->DisplayTable(table.data());
+  }
+  std::thread([rgb = std::move(rgb), width, height, order, scale, src_x, src_y, path,
+               table = std::move(table), ramp]() mutable {
     const auto t0 = std::chrono::steady_clock::now();
+    if (g_pgr4_dev.load(std::memory_order_relaxed) && width > scale && height > scale &&
+        rgb.size() >= size_t(width) * height * 3) {
+      // Development (24/12/2026): the photo's first row and column against the first one its
+      // rectangle covers (pgr4_native_photo_edge_fill), black against an image: at fault.
+      const uint32_t first = scale >> 1;
+      auto mean = [&](bool row, uint32_t at) {
+        uint64_t sum = 0;
+        const uint32_t n = row ? width : height;
+        for (uint32_t i = 0; i < n; ++i) {
+          const size_t t = (row ? size_t(at) * width + i : size_t(i) * width + at) * 3;
+          sum += uint32_t(rgb[t]) + rgb[t + 1] + rgb[t + 2];
+        }
+        return double(sum) / (double(n) * 3.0);
+      };
+      const double r0 = mean(true, 0), r1 = mean(true, first), c0 = mean(false, 0),
+                   c1 = mean(false, first);
+      REXLOG_INFO("PGR4 native photo edge{}: row 0 mean {:.2f}, row {} {:.2f}; column 0 {:.2f}, column "
+                  "{} {:.2f} (scale {})",
+                  (r0 == 0.0 && r1 > 0.0) || (c0 == 0.0 && c1 > 0.0) ? " FAULT" : "", r0, first, r1,
+                  c0, first, c1, scale);
+    }
+    uint64_t before = 0, after = 0;  // the log's means
+    for (size_t i = 0; i < rgb.size(); ++i) {
+      before += rgb[i];
+      if (!table.empty()) rgb[i] = table[(i % 3) * 256 + rgb[i]];
+      after += rgb[i];
+    }
+    const double n = double(std::max<size_t>(rgb.size(), 1));
+    if (table.empty())
+      REXLOG_INFO("PGR4 native photo: the PNG without the display's curve "
+                  "(pgr4_native_photo_png_display off), mean {:.1f}", before / n);
+    else
+      REXLOG_INFO("PGR4 native photo: the PNG through the display's curve{}: 64/128/191 -> R {} {} "
+                  "{}, G {} {} {}, B {} {} {}, mean {:.1f} -> {:.1f}",
+                  ramp ? "" : " (NO GAMMA RAMP YET, the brightness alone)", table[64], table[128],
+                  table[191], table[256 + 64], table[256 + 128], table[256 + 191], table[512 + 64],
+                  table[512 + 128], table[512 + 191], before / n, after / n);
     const bool ok = present_debug::WritePng(path.c_str(), rgb, width, height);
     const double ms =
         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
@@ -1058,8 +1147,12 @@ bool NativeRenderer::RebuildPipeline() {
   device_->WaitIdle();
   m[k++] = NowNs();  // 0 wait idle
   const bool on = upscaler_on_;
+  const bool dlss_left =
+      (upscaler_ && upscaler_->dlss()) || (parked_upscaler_ && parked_upscaler_->dlss());
   upscaler_.reset();
   parked_upscaler_.reset();  // local change: the one kept goes too (another scale)
+  if (dlss_left && REXCVAR_GET(pgr4_native_dlss_free_first))
+    streamline::FreeDlss("before the pipeline is made again");
   upscaler_on_ = false;
   m[k++] = NowNs();  // 1 upscalers
   neural_.reset();  // local change (20/12/2026), the GPU idle
@@ -1360,6 +1453,52 @@ void NativeRenderer::SwitchUpscaler(bool on) {
     REXLOG_INFO("PGR4 native: the scene with {}x MSAA", scene_msaa_);
 }
 
+void NativeRenderer::LogMemory(const char* when) const {
+  MEMORYSTATUSEX m = {};
+  m.dwLength = sizeof(m);
+  GlobalMemoryStatusEx(&m);
+  PROCESS_MEMORY_COUNTERS_EX p = {};
+  p.cb = sizeof(p);
+  K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&p), sizeof(p));
+  REXLOG_INFO("PGR4 native memory, {}: Windows can still give {} of {} MB, RAM free {} of {} MB, the "
+              "process {} MB committed, {} MB in RAM, video memory {} of {} MB",
+              when, m.ullAvailPageFile >> 20, m.ullTotalPageFile >> 20, m.ullAvailPhys >> 20,
+              m.ullTotalPhys >> 20, uint64_t(p.PrivateUsage) >> 20, uint64_t(p.WorkingSetSize) >> 20,
+              textures_ ? textures_->video_usage_now() >> 20 : 0,
+              textures_ ? textures_->video_budget() >> 20 : 0);
+}
+
+void NativeRenderer::FollowDlssResult() {
+  if (!REXCVAR_GET(pgr4_native_dlss_failure_fallback) || !upscaler_on_ || !upscaler_ ||
+      !upscaler_->dlss())
+    return;
+  const std::string &mode = upscaler_->dlss_mode(), &preset = upscaler_->dlss_preset();
+  if (upscaler_->dlss_made()) {
+    if (!dlss_ran_ || dlss_ran_mode_ != mode || dlss_ran_preset_ != preset) {
+      dlss_ran_ = true;
+      dlss_ran_mode_ = mode;
+      dlss_ran_preset_ = preset;
+      LogMemory(fmt::format("DLSS runs (mode {}, preset {})", mode, preset).c_str());
+    }
+    return;
+  }
+  if (!upscaler_->dlss_failed()) return;
+  LogMemory(fmt::format("DLSS failed (mode {}, preset {})", mode, preset).c_str());
+  if (dlss_ran_ && (dlss_ran_mode_ != mode || dlss_ran_preset_ != preset)) {
+    REXLOG_WARN("PGR4 native DLSS: could not be made with mode {}, preset {}: back to the last that ran, "
+                "mode {}, preset {} (pgr4.toml as saved)",
+                mode, preset, dlss_ran_mode_, dlss_ran_preset_);
+    REXCVAR_SET(pgr4_native_dlss_mode, dlss_ran_mode_);
+    REXCVAR_SET(pgr4_native_dlss_preset, dlss_ran_preset_);
+  } else {
+    REXLOG_WARN("PGR4 native DLSS: could not be made with mode {}, preset {}, and no other setting that "
+                "ran: FSR in its place (pgr4.toml as saved)",
+                mode, preset);
+    REXCVAR_SET(pgr4_native_dlss, false);
+  }
+  upscaler_recreate_requested_.store(true, std::memory_order_relaxed);
+}
+
 void NativeRenderer::BeginFrameModules() {
   draw_->FlushEncode();  // local change (24/11/2026, branch cpu_thread): settings, rebuilds
   // Local addition (11/12/2026, branch xe): XeSS-FG chosen or left in the menu (the settings applied
@@ -1391,6 +1530,12 @@ void NativeRenderer::BeginFrameModules() {
   // (QueueSwap: xess::GameFrameBegin and GameFrameEnd).
   xess::BeginFrame(queue_ ? queue_->frames_done + 1 : frame_index_,
                    [this] { device_->WaitIdle(); });
+  FollowDlssResult();  // local change (23/12/2026): before the settings, which may ask for others
+  if (const uint64_t left = xenos_left_ns_.load(std::memory_order_relaxed);
+      left && NowNs() - left > 2'000'000'000ull) {
+    xenos_left_ns_.store(0, std::memory_order_relaxed);
+    LogMemory("2 s after the Xenos plugin was left");
+  }
   {
     // Local change: QueueSettings' (the game's Graphics page), before the requests they make.
     std::vector<std::function<void()>> settings;
@@ -1482,7 +1627,9 @@ void NativeRenderer::BeginFrameModules() {
     // asked and Streamline is up, as Upscaler::Initialize), the one kept taken back when it is that
     // one with the same settings: no wait, nothing made; the one left kept in turn.
     // Local change (11/12/2026, branch xe): by kind (FSR, DLSS, XeSS), not DLSS or not.
-    const bool keep = REXCVAR_GET(pgr4_native_upscaler_keep_other);
+    // (23/12/2026: not a DLSS that failed, FollowDlssResult.)
+    const bool keep = REXCVAR_GET(pgr4_native_upscaler_keep_other) &&
+                      !(upscaler_->dlss() && upscaler_->dlss_failed());
     const int want = WantedUpscalerKind();
     const int current = UpscalerKind(*upscaler_);
     const std::string current_key = UpscalerSettingsKey(current);
@@ -1499,16 +1646,26 @@ void NativeRenderer::BeginFrameModules() {
                   UpscalerKindName(want), UpscalerKindName(current));
       if (on) SwitchUpscaler(true);
     } else {
+      LogMemory("before the upscaler's change");
       device_->WaitIdle();
       if (on) SwitchUpscaler(false);
       resolver_->set_upscaler(nullptr);
+      bool dlss_left = false;  // local change (23/12/2026, pgr4_native_dlss_free_first)
       // The one kept, if it is the one now wanted but made with other settings: made again.
-      if (parked_upscaler_ && UpscalerKind(*parked_upscaler_) == want) parked_upscaler_.reset();
+      if (parked_upscaler_ && UpscalerKind(*parked_upscaler_) == want) {
+        dlss_left = parked_upscaler_->dlss();
+        parked_upscaler_.reset();
+      }
       if (keep && current != want) {
         parked_upscaler_ = std::move(upscaler_);
         parked_key_ = current_key;
       } else {
+        dlss_left |= upscaler_->dlss();
         upscaler_.reset();
+      }
+      if (dlss_left && REXCVAR_GET(pgr4_native_dlss_free_first)) {
+        streamline::FreeDlss("before the upscaler's change");
+        LogMemory("the old DLSS given back");
       }
       if (on) SwitchUpscaler(true);
     }
@@ -1523,6 +1680,8 @@ void NativeRenderer::BeginFrameModules() {
     }
   }
   const uint64_t fence = device_->frame_fence(), done = device_->completed_fence();
+  if (primary_) RoadFlickerProbe::BeginFrame(device_->device(), frame_index_, fence, done);  // dev
+  if (primary_) CopyProbe::BeginFrame(device_->device(), frame_index_, fence, done);         // dev
   rt_->BeginFrame(frame_index_, fence, done);
   resolver_->set_linear_output(device_->hdr());
   resolver_->BeginFrame(frame_index_, fence, done);
@@ -1584,6 +1743,13 @@ void NativeRenderer::RenderThreadMain() {
         const RegWrite* const writes = n ? &b->regs[encode_reg] : nullptr;
         encode_reg = c.reg_end;
         if (c.kind == Queue::kDraw && !g_failed) {
+          // Local change (23/12/2026, pgr4_native_scenery_groups): a copy of the draw before it,
+          // with nothing to copy into shared memory nor to check first.
+          Queue::DrawCmd& d = b->draws[c.index];
+          if (d.copy_end <= copies_issued && d.audit_begin == d.audit_end) {
+            d.state.regs = q.regs;
+            if (ExecuteCopy(d.state, d.prep, writes, n)) continue;
+          }
           draw_->SetEncodeWrites(writes, n);
         } else {
           draw_->FlushEncode();
@@ -2099,7 +2265,11 @@ void NativeRenderer::OnResolve(const uint8_t* base, const HookArgs& args) {
 // variable: work/rea/variables_moteur.tsv), on by default, which its post-processing reads at each
 // frame (sub_824C0870; sub_8285A848 runs its blur pass sub_82859FC0 if it and
 // *(0x82A93A8C)+0x81 are set). The game itself only changes it in the photo mode's shutter
-// (sub_824B86F8): saved, 0 for its sub-frames, put back, in one call (no Swap between).
+// (sub_824B86F8): saved, 0 for its 36 sub-images, put back. Each sub-image ends with a Swap
+// (sub_822B3B08), so the rule below runs between them: local change (23/12/2026), it leaves the
+// byte alone while the shutter runs (g_pgr4_photo_shutter, pgr4_native_photo_shutter_blur). Until
+// then it put the byte back to 1 at the first Swap, and 35 sub-images got the blur pass on top of
+// the blur their average makes.
 //
 // Local change (23/11/2026, Tazz: « ça doit bien suivre la logique du jeu qui le garde toujours
 // actif dans le menu ou le mode photo »): the menu's FLOU DE MOUVEMENT (pgr4_disable_motion_blur)
@@ -2132,7 +2302,9 @@ void NativeRenderer::ApplyMotionBlurRule(uint8_t* base) {
   const bool paused = g_pgr4_game_paused;  // the pause and the photo mode: the game's clock still
   const bool race = (g_pgr4_race_screen || g_pgr4_race_loaded) && !paused && !photo_mode;
   const bool menu_on = !REXCVAR_GET(pgr4_disable_motion_blur);
-  const uint8_t want = race && !menu_on ? 0 : 1;
+  const bool shutter = g_pgr4_photo_shutter.load(std::memory_order_relaxed);
+  const bool held = shutter && REXCVAR_GET(pgr4_native_photo_shutter_blur);
+  const uint8_t want = held ? enable : race && !menu_on ? 0 : 1;
   const bool write = enable != want;
   if (write) {
     enable = want;
@@ -2140,6 +2312,11 @@ void NativeRenderer::ApplyMotionBlurRule(uint8_t* base) {
     base[0x82C91B9D] = 1;
   }
   const uint32_t calls = g_pgr4_blur_pass_calls.exchange(0, std::memory_order_relaxed);
+  if (shutter) {
+    ++g_pgr4_photo_shutter_swaps;
+    g_pgr4_photo_shutter_byte_on += drew != 0;
+    g_pgr4_photo_shutter_blur_passes += calls;
+  }
   if (!g_pgr4_dev || !REXCVAR_GET(pgr4_native_blur_probe)) return;
   BlurProbe& p = g_blur_probe;
   if (!p.last_log_ns) p.last_log_ns = NowNs();
@@ -2251,6 +2428,7 @@ void NativeRenderer::OnSwapSuspended() {
 void NativeRenderer::HandOver(uint8_t* base, uint32_t device) {
   // Beside the Xenos plugin (debug window) it never stopped drawing; Fail cleared live_ already.
   if (!primary_) return;
+  LogMemory("the Xenos plugin about to draw");
   // The replaced draws (guest_d3d.h) cleared dirty bits without writing the state to the
   // stream, and the plugin skipped the shader loads: it has neither. The next draw writes all
   // of it.
@@ -2274,6 +2452,18 @@ void NativeRenderer::TakeBack() {
   if (occlusion_) rex::cvar::SetFlagByName("occlusion_query_external", "true");
   live_.store(this, std::memory_order_release);
   REXLOG_INFO("PGR4 native: renderer switch: native draws");
+  // Local change (23/12/2026, pgr4_native_switch_free_xenos): the plugin's caches cleared at the end of
+  // its next frame, which it still ends without drawing (IssueSwap with gpu_skip_draws: EndSubmission
+  // with cache_clear_requested_).
+  LogMemory("the Xenos plugin left");
+  if (REXCVAR_GET(pgr4_native_switch_free_xenos)) {
+    rex::Runtime* const runtime = rex::Runtime::instance();
+    // The plugin's is the only IGraphicsSystem this title runs with (present.cpp).
+    if (auto* graphics =
+            runtime ? static_cast<rex::graphics::GraphicsSystem*>(runtime->graphics_system()) : nullptr)
+      graphics->ClearCaches();
+  }
+  xenos_left_ns_.store(NowNs(), std::memory_order_relaxed);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2389,7 +2579,15 @@ void NativeRenderer::ExecuteDraw(const DrawState& state, const DrawPrep* prep) {
                         REXCVAR_GET(pgr4_native_fg_mirror_mask) &&
                         (frame_generation_ || hudless_fg));
   draw_->OnDraw(state, prep);
-  draw_->EndDrawSide();  // local change (24/11/2026, branch cpu_thread)
+  // Local change (23/12/2026, pgr4_native_scenery_groups): the copies of this draw may skip all of
+  // the above, which reads what they share: not while the frame's camera is looked for (c4-c7 of
+  // each draw), nor into the front buffer (its composites are counted).
+  const bool copies =
+      draw_->CopiesMayFollow() && !camera_scan_ && !REXCVAR_GET(pgr4_native_camera_diag) &&
+      !(frame_generation_ && frame_generation_->FrontDraw(frame_index_, state.regs)) &&
+      !(hudless_capture_ && hudless_capture_->FrontDraw(state.regs)) &&
+      !(neural_ && neural_->IsFront(state.regs));
+  draw_->EndDrawSide(copies);  // local change (24/11/2026, branch cpu_thread)
   SubmitEarly();
   const uint64_t dt = Ticks() - t0;
   draw_ticks_ += dt;
@@ -2410,6 +2608,24 @@ void NativeRenderer::ExecuteDraw(const DrawState& state, const DrawPrep* prep) {
       ++p.ps[ps_hash];
     }
   }
+}
+
+// Local change (23/12/2026, pgr4_native_scenery_groups): a draw that is a copy of the last one
+// (DrawRenderer::AddCopy); false: not one.
+bool NativeRenderer::ExecuteCopy(const DrawState& state, const DrawPrep& prep, const RegWrite* writes,
+                                 uint32_t n) {
+  const uint64_t t0 = Ticks();
+  if (!draw_->AddCopy(state, prep, writes, n)) return false;
+  ++stats_.draws;
+  SubmitEarly();
+  const uint64_t dt = Ticks() - t0;
+  draw_ticks_ += dt;
+  if (profile::On()) [[unlikely]] {
+    PassCount& p = passes_[state.regs[rex::graphics::XE_GPU_REG_RB_SURFACE_INFO]];
+    ++p.draws;
+    p.ticks += dt;
+  }
+  return true;
 }
 
 void NativeRenderer::LogPasses() {
@@ -2574,7 +2790,14 @@ void NativeRenderer::ExecuteResolve(const ResolveParams& p) {
   if (frame_generation_) frame_generation_->OnResolve(p);
   if (hudless_capture_) hudless_capture_->OnResolve(p);
   // Sets its own compute root signature, pipeline and descriptor heap on the list.
-  resolver_->Resolve(device_->command_list(), p);
+  const bool copied = resolver_->Resolve(device_->command_list(), p);
+  if (copied && primary_ && CopyProbe::On()) [[unlikely]] {  // development (23/12/2026, copy_probe.h)
+    if (const ResolvedImage* const image = resolver_->Find(p.dest_base)) {
+      const HostFormat* const host = GetHostFormat(image->format);
+      CopyProbe::OnCopy(device_->command_list(), p.dest_base, uint32_t(image->format), image->texture,
+                        host ? host->unorm : DXGI_FORMAT_UNKNOWN);
+    }
+  }
   draw_->InvalidateListState();
   resolve_ticks_ += Ticks() - t0;
 }
@@ -2996,6 +3219,8 @@ void NativeRenderer::ExecuteSwap(const SwapCall& swap) {
   }
   // The resolved front buffer into the back buffer (PRESENT in and out).
   present_->OnSwap(swap, shown, hudless.image ? &hudless : nullptr);
+  ID3D12Resource* road_lamps = nullptr;  // development (23/12/2026, road_probe.h): our lamps' light
+  uint32_t road_lamps_w = 0, road_lamps_h = 0;
   // Local change (28/11/2026, pgr4_native_fg_light_mask): the HUD-less image made unlike the
   // frame's image under the volumetric light, for FSR's generation (the frame's image) or DLSS-G
   // (the back buffer, copied).
@@ -3009,6 +3234,9 @@ void NativeRenderer::ExecuteSwap(const SwapCall& swap) {
     uint32_t mw = 0, mh = 0;
     ID3D12Resource* const mask =
         volumetrics_ ? volumetrics_->LightMaskToRead(list, frame_index_, &mw, &mh) : nullptr;
+    road_lamps = mask;
+    road_lamps_w = mw;
+    road_lamps_h = mh;
     ID3D12Resource* const flares =
         REXCVAR_GET(pgr4_native_fg_flare_mask) ? draw_->FlareLayerToRead(list, frame_index_) : nullptr;
     ID3D12Resource* const hud =
@@ -3254,6 +3482,29 @@ void NativeRenderer::ExecuteSwap(const SwapCall& swap) {
                         REXCVAR_GET(pgr4_native_fg_probe_dumps));
     }
     fg_probe_->Poll(d.completed_fence());
+  }
+  if (primary_ && CopyProbe::On()) CopyProbe::OnSwap(d.command_list());  // development (23/12/2026)
+  // Development (23/12/2026, road_probe.h): the frame as it goes to the present, and to DLSS-G.
+  if (RoadFlickerProbe* const rp = RoadFlickerProbe::Active(); rp && shown && primary_) {
+    const ImageRect& ir = present_->image_rect();
+    RoadFlickerProbe::Swap rs;
+    rs.image = d.back_buffer();
+    rs.hudless = hudless.drawn ? hudless.target : nullptr;
+    rs.lamps = road_lamps;
+    rs.lamps_w = road_lamps_w;
+    rs.lamps_h = road_lamps_h;
+    rs.rect[0] = ir.left;
+    rs.rect[1] = ir.top;
+    rs.rect[2] = ir.width;
+    rs.rect[3] = ir.height;
+    rs.dlssg_chosen = streamline::FrameGenerationChosen();
+    rs.dlssg_on = streamline::FrameGenerationActive() && streamline::FrameGenerationOn();
+    rs.hdr = d.hdr();
+    rs.generated = streamline::GeneratedFrames();
+    rs.gpu_busy_ms = double(d.gpu_busy_ns()) / 1e6;
+    rs.draws = uint32_t(stats_.draws);
+    rs.window = d.window();
+    rp->OnSwap(d.command_list(), rs);
   }
   // The frame's texture copies read upload memory the untile workers fill.
   const uint64_t u0 = NowNs();
@@ -3539,6 +3790,17 @@ void NativeRenderer::ResetFrameCounters() {
   }
 }
 }  // namespace pgr4::native
+
+// The share of the game's own offset the photo's sub-images are drawn with (src/pgr4_hooks.cpp
+// sub_824B8C30, the game's thread): see pgr4_native_photo_pixel_offset. 1, the game's, while the
+// Xenos plugin draws. `scale`, `upscaled`: what it was taken from, for the shutter's probe.
+float Pgr4PhotoOffsetShare(uint32_t* scale, bool* upscaled) {
+  const pgr4::native::NativeRenderer* const r = pgr4::native::NativeRenderer::Live();
+  *scale = r ? pgr4::native::DrawResolutionScale() : 1;
+  *upscaled = r && r->upscaler_on();
+  if (!r || !REXCVAR_GET(pgr4_native_photo_pixel_offset)) return 1.0f;
+  return *upscaled ? 0.0f : 1.0f / float(*scale);
+}
 
 // Local change (02/12/2026, GitHub issue #41): the game's texture lock (sub_826C7D50, src/pgr4_hooks.cpp),
 // before it runs: r3 the texture, r4 the level, r6 the flags.

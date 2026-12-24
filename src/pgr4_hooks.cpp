@@ -13,6 +13,7 @@
 #include "pgr4_haptics.h"  // the controllers' haptic simulation (haptics v2)
 #include "pgr4_pad_audio.h"  // Watch (a DualSense come over USB)
 #include "pgr4_sight.h"  // the scenery in sight down the streets (Ultra+)
+#include "../pgr4-native/src/native/crowd_groups.h"  // development: the constants of the crowd's groups
 #include <rex/logging.h>
 #include <fmt/ranges.h>  // fmt::join (the DualSense probe's bytes)
 #include <rex/ppc/func.h>
@@ -67,6 +68,69 @@ void Pgr4MotionBlurStepHook(PPCRegister& f0) { f0.f64 = double(Pgr4MotionBlurSte
 // (lfs f13 from 0x82001170) becomes the frame's measured time step.
 void Pgr4MenuRepeatStepHook(PPCRegister& f13) { f13.f64 = double(Pgr4FrameSeconds()); }
 
+// Local change (23/12/2026, the photo mode's audit): two moves the game makes once a frame without
+// its time, right at the console's 30 frames a second only (its presentation interval is 2 in the
+// menus, the races and the photo mode; 1 only for the videos, sub_82309E90, sub_823097D0): four
+// times as fast at 120. Each is given the frame's share of a console frame, 1 at the most (slower
+// than 30, one move a frame, as on the console).
+float Pgr4FrameStepSeconds();        // pgr4-native pgr4_d3d_trace.cpp
+extern std::atomic<bool> g_pgr4_dev;  // pgr4-native draw.cpp: development only (the probes)
+REXCVAR_DEFINE_BOOL(pgr4_photo_zoom_time, true, "PGR4",
+                    "The photo mode's zoom at the console's speed at any frame rate (false: a step "
+                    "a frame)");
+REXCVAR_DEFINE_BOOL(pgr4_menu_stick_slider_time, true, "PGR4",
+                    "The menus' sliders moved with the left stick at the console's speed at any "
+                    "frame rate (false: a step a frame)");
+namespace {
+// Development: what a hold moved by, against the game's step a frame; a line each second of it.
+struct StepProbe {
+  const char* name;
+  uint32_t frames = 0;
+  double seconds = 0.0, console = 0.0;
+  void Add(double step_seconds, double share, double value) {
+    if (!g_pgr4_dev.load(std::memory_order_relaxed)) return;
+    ++frames;
+    seconds += step_seconds;
+    console += share;
+    if (seconds < 1.0) return;
+    REXLOG_INFO("PGR4 {}: held {:.2f} s, {} frames, {:.1f} console steps given ({:.1f} due; the "
+                "game's own count {}), now {:.3f}",
+                name, seconds, frames, console, seconds * 30.0, frames, value);
+    frames = 0;
+    seconds = console = 0.0;
+  }
+};
+}  // namespace
+
+// The photo camera (sub_827D2400): fov -= fov * stick (f28, -0.5 to 0.5) * 0.1 (f13, just loaded)
+// each frame. f29 is the camera's frame time, 1/30 s at the most, which its other moves use. The
+// factor that makes n = f29 * 30 of a console frame's zoom: (1 - (1 - 0.1 s)^n) / s, 0.1 at n = 1.
+void Pgr4PhotoZoomHook(PPCRegister& f13, PPCRegister& f28, PPCRegister& f29, PPCRegister& r31) {
+  const double stick = f28.f64;
+  if (stick == 0.0) return;
+  const bool on = REXCVAR_GET(pgr4_photo_zoom_time);
+  const double n = std::clamp(f29.f64 * 30.0, 0.0, 1.0);
+  if (on && n < 1.0) f13.f64 = (1.0 - std::pow(1.0 - f13.f64 * stick, n)) / stick;
+  if (!g_pgr4_dev.load(std::memory_order_relaxed)) return;
+  static StepProbe probe{"photo zoom"};
+  const uint8_t* p =
+      rex::system::kernel_memory()->TranslateVirtual<const uint8_t*>(r31.u32 + 64);  // the fov
+  const float fov = std::bit_cast<float>(uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 |
+                                         uint32_t(p[2]) << 8 | p[3]);
+  probe.Add(f29.f64, on ? n : 1.0, fov);
+}
+
+// A slider's (PGR_PERCENT_SPINNER, sub_8288E368) BUTTON_MOVED_STICK0, sent each frame the left
+// stick is off its centre (sub_824C1F98): value += step * stick (f0, just loaded).
+void Pgr4MenuStickSliderHook(PPCRegister& f0) {
+  const double seconds = Pgr4FrameStepSeconds();
+  const bool on = REXCVAR_GET(pgr4_menu_stick_slider_time);
+  const double n = std::clamp(seconds * 30.0, 0.0, 1.0);
+  static StepProbe probe{"menu slider, left stick"};
+  probe.Add(seconds, on ? n : 1.0, f0.f64);
+  if (on) f0.f64 = double(float(f0.f64 * n));
+}
+
 // Local change (20/11/2026, the frame-rate audit): the console frames' count (sub_824C6FD8 below:
 // the kudos tick, the collisions' and the crowd's console frames) and the music's fades counted
 // real time by Pgr4FrameSeconds, an average over about 1/2 s made for the motion blur's strength:
@@ -80,7 +144,6 @@ void Pgr4MenuRepeatStepHook(PPCRegister& f13) { f13.f64 = double(Pgr4FrameSecond
 REXCVAR_DEFINE_BOOL(pgr4_game_frame_time, true, "PGR4",
                     "The console frames' count and the music's fades follow the last frame's real "
                     "time instead of a 1/2 s average");
-float Pgr4FrameStepSeconds();  // pgr4-native pgr4_d3d_trace.cpp
 
 // The cockpit camera's head smoothing (sub_827DA5C0): slerp(old, target, HeadAmount) each frame
 // was tuned on the console's 30 FPS. At 120 fps it caught up four times as often (68 % of the gap
@@ -153,6 +216,8 @@ namespace pgr4::native {
 uint32_t FfxSceneHeight();
 }
 REXCVAR_DECLARE(std::string, pgr4_native_capture_dir);  // native/draw.cpp: development logs
+REXCVAR_DECLARE(bool, pgr4_native_original_look);  // pgr4-native renderer.cpp: the game as it was (F2 in a release)
+REXCVAR_DECLARE(int32_t, pgr4_native_details);     // pgr4-native tunables.cpp: the GRAPHICS page's ENHANCED DETAILS
 
 void Pgr4RenderHeightHook(PPCRegister& r) {
   if (r.u32 == 720) r.u64 = pgr4::native::FfxSceneHeight();
@@ -513,12 +578,21 @@ REXCVAR_DEFINE_DOUBLE(pgr4_crowd_3d_radius, 5.0, "PGR4",
                       "The crowds' radius where their blocks of spectators turn from flat sprites "
                       "to 3D characters (layout +52; the game's 2.5, about 40-60 m, made them pop "
                       "in close). The game keeps 880 3D characters at most: too large, some disappear");
+namespace {
+// The radius each layout was made with, for the crowd's load pass (pgr4_crowd_3d_by_details).
+std::mutex g_crowd_radius_lock;
+std::unordered_map<uint32_t, float> g_crowd_radius;
+}
 // The crowds' layout constructor (sub_824043E8, r3 the layout, +52 its 3D radius: 2.5).
 REX_EXTERN(__imp__sub_824043E8);
 REX_HOOK_RAW(sub_824043E8) {
   const uint32_t layout = ctx.r3.u32;
   __imp__sub_824043E8(ctx, base);
   PutBeF(base + layout + 52, float(std::clamp(REXCVAR_GET(pgr4_crowd_3d_radius), 0.5, 20.0)));
+  {
+    std::lock_guard lock(g_crowd_radius_lock);
+    g_crowd_radius[layout] = BeF(base + layout + 52);
+  }
   REXLOG_INFO("PGR4 crowds: layout {:08X}, 3D radius {:.2f}", layout, BeF(base + layout + 52));
 }
 
@@ -4113,6 +4187,7 @@ REXCVAR_DEFINE_BOOL(pgr4_scenery_no_fade, true, "PGR4",
                     "Ultra+: the lamps, banners and small props whole from as far as the game knows them "
                     "(false: Ultra's own distances and fades)");
 extern std::atomic<bool> g_pgr4_details_ultra_plus;  // pgr4-native tunables.cpp
+extern std::atomic<float> g_pgr4_details_distance;   // pgr4-native tunables.cpp: 1, 1.5, 2, 2
 extern std::atomic<bool> g_pgr4_dev;                 // pgr4-native draw.cpp: development only
 namespace pgr4::native {
 uint32_t DrawResolutionScale();
@@ -4357,6 +4432,8 @@ struct FarFlags {
   uint32_t copies = 0;            // our blocks' records
   std::vector<int32_t> pool_of;   // by block: its pool, -1 without objects
   std::vector<uint32_t> memory;   // to free
+  bool whole = false;             // every block with objects has its pool
+  std::vector<uint8_t> compared;  // the probe's: by block, its objects compared with the game's
 } g_far_flags;
 struct FarFlagProbe {
   uint64_t passes = 0, on = 0, silhouettes = 0, holders = 0, loaded = 0, ours = 0, game = 0, added = 0;
@@ -4388,9 +4465,10 @@ uint32_t FarFlagsData(const uint8_t* base, uint32_t manager) {  // 0: the crowd'
   const uint32_t d = manager ? Be32(base, manager + kFlagData) : 0, r = d ? Be32(base, d + 520) : 0;
   return r ? Be32(base, r + 24) & ~3u : 0;  // sub_822B3488
 }
+uint32_t CrowdPlaces(uint32_t renderer);  // what its list of the 3D spectators holds (pgr4_crowd_all_3d)
 // The meshes sub_823FDCA8 will list for a place of the crowd's list, at most (it leaves some out by a mask).
 uint32_t CrowdMeshes(const uint8_t* base, uint32_t renderer, uint32_t place) {
-  const uint32_t r = Be32(base, renderer + kCrowdList) + (place % kCrowdPlaces) * 0x80;
+  const uint32_t r = Be32(base, renderer + kCrowdList) + (place % CrowdPlaces(renderer)) * 0x80;
   const uint32_t word = Be32(base, r + 0x78), level = (word >> 13 & 0xFF) / 3;
   uint32_t n = 0;
   for (uint32_t k = 0; k < (word >> 29 & 3); ++k) {
@@ -4445,13 +4523,477 @@ void NearCrowdProbe(const uint8_t* base, uint32_t layout, uint32_t camera, uint3
   }
 }
 }  // namespace
+// --- The crowd in 3D: every spectator within the 3D distance in 3D (local change, 23/12/2026, Tazz: « Oui, étape 2 »,
+// after the audit of the crowd: in a captured frame 384 spectators within 160 m still flat sprites). How the
+// game does it (read in full: sub_823E3880, sub_823E3788, sub_82404ED8, sub_82402DA0 and the managers it
+// makes, sub_823FEC58, sub_823FDCA8, sub_823FCC80, sub_823FE258, sub_823F3BF0): a block is drawn in 3D when
+// distance x the camera's scale < the layout's +52 x 10 and it is loaded; the load pass takes the blocks
+// nearest first until 330 people or 500 objects, and the ones after stay flat, however near.
+// All of its stores follow from these two numbers: 880 places in the list of the 3D spectators = 330 people +
+// 50 walkers + 500 objects; 7 040 pieces = 8 a place; 9 240 bones = 420 poses of 22 (the 330, the 50, and the
+// 37 that sub_823E11D8 shares). The same stores are made here with the same rules for the most a piece's key
+// holds, 2 048 places (11 bits), and the budget is what the blocks within the 3D distance ask for, the game's
+// when they ask for less. Everything else is the game's: one crowd, its load pass, its poses, its list, its draws.
+// - the people: more entries in the manager's free list, past its end (sub_823E8678 refuses at 330:
+//   Pgr4CrowdPeopleHook);
+// - what they hold: a block numbers its objects on 10 bits in the one manager, and St Petersburg asks for 2 469
+//   within the distance. Each block keeps its own in our pools instead, made for the distant flags (g_far_flags,
+//   CrowdOwnObjects), by the game's functions all along;
+// - the list, the pieces and the blob shadows: one allocation of the game's in place of the list's, freed by
+//   the renderer as its own (Pgr4CrowdPlacesHook, Pgr4CrowdPieceHook, Pgr4CrowdShadowHook, sub_823FD7D0,
+//   sub_823FCC80, sub_823FD418);
+// - the poses: both buffers larger, in the crowd's pool, itself larger by as much. The table that shares equal
+//   poses keeps its 420 entries: full, the game's own way without it (Pgr4CrowdPoseTableHook), or its search
+//   for a free entry would never end.
+// The spectators the game's budget would not have loaded do not clap (sub_823DC148): its sound is unchanged.
+// One view only: else the game's budget, in stores that are only larger.
+// Its own choice in the GRAPHICS page (ENHANCED CROWD), whatever the ENHANCED DETAILS (Tazz, 23/12/2026: « pour la
+// foule en 3d tu vas ajouter un choix dans la page graphics »; Ultra+ only until then), off by default as the
+// page's other choices that cost frame time. The larger stores are made at each loading, on or off: the
+// choice acts at once, from the pause too. Not with the game as it was (pgr4_native_original_look).
+REXCVAR_DEFINE_BOOL(pgr4_crowd_all_3d, false, "PGR4",
+                    "The GRAPHICS page's ENHANCED CROWD: all the spectators within the 3D distance drawn in 3D (false: "
+                    "the game's 330 people and 500 objects at most, the others flat however near); at once");
+// Local change (23/12/2026, Tazz: « Oui, règle-la »): with it, how far they are in 3D follows the ENHANCED
+// DETAILS, by the distance these already give the scenery and the spectators' own detail (tunables.cpp
+// DetailsApply): the game's radius, 2.5, x 1 in original, x 1.5 in high, x 2 in ultra and ultra+, which is
+// pgr4_crowd_3d_radius (5), so nothing changes there. The radius is the layout's +52, read by the game in two
+// places: sub_82404ED8 (a block in 3D or flat) and sub_823E9650 -> sub_823E3B40 (the camera flashes of a
+// block). Written after a load pass that ran, once the blocks of the new distance are loaded: they are never
+// flat inside it. Without the 3D crowd (or with two views, or the game as it was): the layout's own.
+REXCVAR_DEFINE_BOOL(pgr4_crowd_3d_by_details, true, "PGR4",
+                    "With the ENHANCED CROWD, how far the spectators are in 3D follows the ENHANCED DETAILS: half "
+                    "pgr4_crowd_3d_radius in original (the game's), three quarters in high, all of it in ultra and "
+                    "ultra+ (false: all of it whatever the details); read at each load pass");
+namespace {
+constexpr uint32_t kGamePeople = 330, kGameObjects = 500, kWalkers = 50, kSharedPoses = 37;
+constexpr uint32_t kPeopleManager = 0x177D0, kPeopleEntry = 252, kPeopleFree = 0x144D8;
+constexpr uint32_t kMorePlaces = 2048, kMorePieces = kMorePlaces * (kCrowdMeshes / kCrowdPlaces);
+constexpr uint32_t kMorePeople = kMorePlaces - kWalkers;
+constexpr uint32_t kGamePoseBuffer = 221760, kPoseTable = 420, kPoseBytes = kGamePoseBuffer / kPoseTable;
+constexpr uint32_t kMorePoseBuffer = (kMorePlaces + kSharedPoses) * kPoseBytes;
+constexpr uint32_t kMorePool = 0x1B0000;  // for the two pose buffers
+constexpr uint32_t kMoreList = kMorePlaces * 0x80 + 2 * kMorePieces * 8 + kMorePlaces * 2;
+constexpr uint32_t kPieceCount = 0x102C4, kSortedList = 0x1DEC8, kSortedCount = 0x1DECC, kShadowCount = 0x1E5BC;
+constexpr uint32_t kPoseUsed = 16, kPosesShared = 0xD34, kPosesMade = 0xD38, kPosesBlended = 0xD40;
+constexpr uint32_t kNearTimes = 0x82258A54;  // the 10 of sub_82404ED8's 3D test
+static_assert(kPoseBytes == 22 * 24 && kMorePoseBuffer / 24 < 0x10000);  // a pose's first bone is 16-bit
+static_assert(2 * (((kMorePoseBuffer + 127) & ~127u) - ((kGamePoseBuffer + 127) & ~127u)) <= kMorePool);
+struct CrowdMore {
+  std::atomic<uint32_t> renderer{0}, pieces{0}, shadows{0};  // the renderer with the larger list; what follows it
+  std::atomic<uint32_t> people{0}, poses{0};                 // the larger manager and pose buffers
+  std::atomic<bool> pool{false};                             // the crowd's pool has the poses' room
+  // The load pass's thread.
+  uint32_t crowd = 0, blocks = 0;
+  bool on = false, raised = false;
+  std::vector<uint8_t> past;  // by block: loaded past what the game's budget holds
+  uint32_t radius_layout = 0;  // the last layout whose 3D radius a pass set, and that radius
+  float radius = 0.0f, radius_made = 0.0f;
+} g_crowd_more;
+thread_local bool t_more_people = false;  // the people's manager being made is a larger one
+struct CrowdMoreProbe {
+  std::mutex m;
+  uint64_t passes = 0, loads = 0, frees = 0, emptied = 0, refused = 0, sorts = 0, sorts_wrong = 0;
+  uint64_t draws = 0, solid = 0, flat = 0, flat_near = 0, flat_near_twice = 0, flags_full = 0, updates = 0;
+  uint32_t wanted_p = 0, wanted_o = 0, max_p = 0, max_o = 0, cap_p = 0, cap_o = 0, used_p = 0, used_o = 0, past = 0;
+  uint32_t trimmed = 0, places = 0, pieces = 0, shadows = 0, flags = 0, bones = 0, made = 0, shared = 0, blended = 0;
+  uint32_t flat_block = 0, flat_people = 0;
+  float flat_m = 0.0f, reach = 0.0f;                    // the nearest one flat in two draws in a row
+  float radius = 0.0f, radius_made = 0.0f;
+  uint64_t radius_set = 0, radius_lost = 0;             // written; not as the last pass left it
+  uint64_t near_blocks = 0, near_objects = 0, near_left_out = 0, compared = 0, compared_wrong = 0;
+  uint32_t near_people = 0;                              // the most places before the objects
+  float near_left_m = -1.0f;                             // the nearest block with objects left out
+  double pass_ms = 0.0, pass_max = 0.0, pose_ms = 0.0, pose_max = 0.0, list_ms = 0.0, build_ms = 0.0;
+  std::vector<uint32_t> near_before;  // the last draw's blocks flat within the 3D distance
+  std::chrono::steady_clock::time_point last{};
+} g_more_probe;
+thread_local std::vector<uint32_t> t_flat_near;  // the pass's
+thread_local uint32_t t_solid = 0;               // the pass's people in 3D
+thread_local bool t_more_drawing = false, t_more_pass = false;
+thread_local uint32_t t_more_loads = 0, t_more_frees = 0;
+uint32_t CrowdPlaces(uint32_t renderer) {
+  return renderer && renderer == g_crowd_more.renderer.load(std::memory_order_relaxed) ? kMorePlaces : kCrowdPlaces;
+}
+double MsSince(std::chrono::steady_clock::time_point t) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count();
+}
+// All of a crowd's stores are the larger ones.
+bool CrowdMoreMade(const uint8_t* base, uint32_t crowd) {
+  const CrowdMore& m = g_crowd_more;
+  const uint32_t poses = m.poses.load(std::memory_order_relaxed), renderer = m.renderer.load(std::memory_order_relaxed);
+  if (!renderer || poses != renderer + 0x148C || Be32(base, crowd + 516) != m.people.load(std::memory_order_relaxed))
+    return false;
+  for (uint32_t k = 0; k < 2; ++k) {
+    const uint32_t buffer = Be32(base, poses + 4 + 4 * k);
+    if (!buffer || (Be32(base, buffer + 28) & 0x3FFFFFC) != kMorePoseBuffer) return false;
+  }
+  return true;
+}
+bool CrowdMoreWanted() {
+  return REXCVAR_GET(pgr4_crowd_all_3d) && !REXCVAR_GET(pgr4_native_original_look) && Pgr4NumViewports() < 2;
+}
+bool CrowdMoreOn(const uint8_t* base, uint32_t crowd, uint32_t layout) {
+  if (!CrowdMoreWanted() || !layout || Be32(base, crowd + 512) != 1 || !CrowdMoreMade(base, crowd)) return false;
+  const FarFlags& f = g_far_flags;  // all of this track's objects in our pools
+  const uint32_t manager = Be32(base, crowd + 0x208);
+  return f.whole && f.layout == layout && f.blocks == Be32(base, layout + 32) && f.count == Be32(base, layout + 28) &&
+         f.manager == manager && f.data && f.data == FarFlagsData(base, manager) &&
+         f.load == g_sight_load.load(std::memory_order_relaxed);
+}
+// Each block's objects in our pools, not in the game's one manager: the r3 and r4 of a call of the game's (its
+// manager, a block) become our pool and our copy of the block, whose bounds and group are the block's own. The
+// block itself holds none (its first number 0). False: not ours, nothing changed. The functions that follow a
+// block's objects, all of them: sub_823E2390 (made), sub_823E27E0 (given back), sub_823E14A8 (drawn near),
+// sub_823E1A20 (drawn with the silhouettes), sub_823E1ED0 (the cars' headlights on them).
+bool CrowdOwnObjects(uint8_t* base, PPCContext& ctx) {
+  const FarFlags& f = g_far_flags;
+  const uint32_t block = ctx.r4.u32;
+  if (!g_crowd_more.on || ctx.r3.u32 != f.manager || !f.copies || block < f.blocks) return false;
+  const uint32_t i = (block - f.blocks) / kFlagBlock;
+  if (i >= f.count || i >= f.pool_of.size() || f.pool_of[i] < 0) return false;
+  const uint32_t copy = f.copies + i * kFlagBlock;
+  std::memcpy(base + copy + 24, base + block + 24, 28);
+  std::memcpy(base + copy + 56, base + block + 56, 8);
+  ctx.r3.u64 = f.pools[size_t(f.pool_of[i])], ctx.r4.u64 = copy;
+  return true;
+}
+// What the pools share with the game's manager: its animations of the moment, its cloths.
+void FarFlagsShare(uint8_t* base) {
+  const FarFlags& f = g_far_flags;
+  for (const uint32_t pool : f.pools)
+    std::memcpy(base + pool + kFlagFree + 4, base + f.manager + kFlagFree + 4, kFlagManager - kFlagFree - 4);
+}
+struct NearObjects {
+  float d2;
+  uint32_t pool, copy, group;
+};
+thread_local std::vector<NearObjects> t_near_objects;  // the pass's blocks in 3D whose objects are ours
+thread_local bool t_near_objects_later = false;
+// The 3D radius of a layout for this pass (pgr4_crowd_3d_by_details).
+float CrowdRadius(const uint8_t* base, uint32_t layout, bool all_3d) {
+  CrowdMore& m = g_crowd_more;
+  {
+    std::lock_guard lock(g_crowd_radius_lock);
+    m.radius_made = g_crowd_radius.try_emplace(layout, BeF(base + layout + 52)).first->second;
+  }
+  if (!all_3d || !REXCVAR_GET(pgr4_crowd_3d_by_details)) return m.radius_made;
+  return m.radius_made * g_pgr4_details_distance.load(std::memory_order_relaxed) / 2.0f;  // ultra's 2: whole
+}
+// The load pass's budgets, its classes made and in order: what the blocks within the 3D distance ask for, by
+// sub_82404ED8's own test, as long as the stores hold it; the game's when they ask for less.
+void CrowdMoreBudget(uint8_t* base, uint32_t crowd) {
+  CrowdMore& m = g_crowd_more;
+  if (!m.on) {
+    if (m.raised) FlagPut32(base, crowd + 536, kGamePeople), FlagPut32(base, crowd + 540, kGameObjects);
+    m.raised = false;
+    return;
+  }
+  float eye[3];
+  for (uint32_t k = 0; k < 3; ++k) eye[k] = BeF(base + crowd + 96 + 4 * k);
+  const float scale = BeF(base + crowd + 108), reach = m.radius * BeF(base + kNearTimes);
+  uint32_t people = 0, objects = 0, all_p = 0, all_o = 0;
+  bool full = false;
+  for (uint32_t c = 0; c < 26; ++c)
+    for (uint32_t b = Be32(base, crowd + 544 + 4 * c), guard = 0; b && guard < 8192; b = Be32(base, b + 4), ++guard) {
+      float d2 = 0.0f;
+      for (uint32_t k = 0; k < 3; ++k) {
+        const float x = eye[k] - std::clamp(eye[k], BeF(base + b + 24 + 4 * k), BeF(base + b + 36 + 4 * k));
+        d2 += x * x;
+      }
+      if (!(std::sqrt(d2) * scale < reach)) continue;
+      const uint32_t p = Be32(base, b + 48) >> 5 & 0x1FF, o = Be32(base, b + 52) >> 23;
+      all_p += p, all_o += o;
+      full = full || people + p > kMorePeople;
+      if (!full) people += p, objects += o;
+    }
+  const uint32_t cap_p = std::max(people, kGamePeople);
+  const uint32_t cap_o = std::max(objects, kGameObjects);
+  FlagPut32(base, crowd + 536, cap_p), FlagPut32(base, crowd + 540, cap_o);
+  m.raised = true;
+  if (!g_pgr4_dev.load(std::memory_order_relaxed)) return;
+  CrowdMoreProbe& q = g_more_probe;
+  std::lock_guard lock(q.m);
+  q.wanted_p = all_p, q.wanted_o = all_o, q.cap_p = cap_p, q.cap_o = cap_o;
+  q.max_p = std::max(q.max_p, all_p), q.max_o = std::max(q.max_o, all_o);
+  q.trimmed += full, q.reach = scale > 0.0f ? reach / scale : 0.0f;
+}
+// After the load pass: the loaded blocks past what the game's budget holds. The pass leaves them in the order it
+// took them, nearest first, then the ones it did not meet, the latest seen first (crowd +660).
+void CrowdMorePast(const uint8_t* base, uint32_t layout, uint32_t crowd) {
+  CrowdMore& m = g_crowd_more;
+  const uint32_t blocks = Be32(base, layout + 32), count = Be32(base, layout + 28), sentinel = crowd + 648;
+  m.blocks = blocks;
+  m.past.assign(m.on && count <= 65536 ? count : 0, 0);
+  if (m.past.empty()) return;
+  uint32_t people = 0, objects = 0, past = 0, guard = 0;
+  bool full = false;
+  for (uint32_t b = Be32(base, sentinel + 12); b && b != sentinel && ++guard < 65536; b = Be32(base, b + 12)) {
+    const uint32_t p = Be32(base, b + 48) >> 5 & 0x1FF, i = (b - blocks) / kFlagBlock;
+    people += p, objects += Be32(base, b + 52) >> 23;
+    full = full || people > kGamePeople || objects > kGameObjects;
+    if (full && i < count) m.past[i] = 1, past += p;
+  }
+  std::lock_guard lock(g_more_probe.m);
+  g_more_probe.past = past;
+}
+void CrowdMoreSummary() {
+  CrowdMoreProbe& p = g_more_probe;
+  std::lock_guard lock(p.m);
+  const auto now = std::chrono::steady_clock::now();
+  if (now - p.last < std::chrono::seconds(2)) return;
+  const CrowdMore& m = g_crowd_more;
+  const bool made = m.renderer.load() && m.people.load() && m.poses.load();
+  const double n = double(std::max<uint64_t>(p.passes, 1)), d = double(std::max<uint64_t>(p.draws, 1));
+  const uint32_t places = made ? kMorePlaces : kCrowdPlaces, pieces = made ? kMorePieces : kCrowdMeshes;
+  const uint32_t bones = (made ? kMorePoseBuffer : kGamePoseBuffer) / 24;
+  const bool fault = (m.on && (p.flat_near_twice || p.trimmed || p.near_left_out)) || p.radius_lost || p.compared_wrong || p.places > places || p.pieces > pieces ||
+                     p.bones > bones || p.sorts_wrong || !made;
+  REXLOG_INFO(
+      "PGR4 crowd all 3D{}: pgr4_crowd_all_3d {}, details {}{}, {}; radius {:.2f} of {:.2f} (by the details {}, x {:.1f}; set {} "
+      "times, lost {}); within {:.0f} m the seen blocks have {} people {} objects (most {} "
+      "{}{}); budgets {} {}, loaded {} {}, past the game's {} people; load passes {}, blocks loaded {} freed {}, all "
+      "freed at a switch {}; a draw: {:.0f} people in 3D, {:.0f} flat, {:.1f} of them within the distance, {} in two draws "
+      "in a row{}; their objects from our pools: {:.0f} blocks {:.0f} objects, after up to {} places of people, left out "
+      "{}{}, compared with the game's {} wrong {}; at most: places {} of {}, pieces {} of {}, shadows {}, flags {} of 500 (full {}), bones {} of {}, poses "
+      "made {} shared {} blended {}, flashes refused {}; ms: load pass {:.3f} (most {:.3f}), poses {:.3f} (most {:.3f}), list {:.3f}, pieces "
+      "{:.3f}; the sort against the game's {} wrong {}",
+      fault ? " FAULT" : "", REXCVAR_GET(pgr4_crowd_all_3d), REXCVAR_GET(pgr4_native_details),
+      REXCVAR_GET(pgr4_native_original_look) ? " (the game as it was)" : "",
+      m.on ? "on" : made ? "off, the larger stores made" : "off, the game's stores", p.radius, p.radius_made,
+      REXCVAR_GET(pgr4_crowd_3d_by_details), g_pgr4_details_distance.load(std::memory_order_relaxed), p.radius_set,
+      p.radius_lost, p.reach, p.wanted_p, p.wanted_o,
+      p.max_p, p.max_o, p.trimmed ? fmt::format(", past the stores in {} passes", p.trimmed) : std::string(), p.cap_p,
+      p.cap_o, p.used_p, p.used_o, p.past, p.passes, p.loads, p.frees, p.emptied, double(p.solid) / d,
+      double(p.flat) / d, double(p.flat_near) / d, p.flat_near_twice,
+      p.flat_near_twice ? fmt::format(" (block {}, {} people, {:.0f} m)", p.flat_block, p.flat_people, p.flat_m)
+                        : std::string(),
+      double(p.near_blocks) / d, double(p.near_objects) / d, p.near_people, p.near_left_out,
+      p.near_left_out ? fmt::format(" (from {:.0f} m)", p.near_left_m) : std::string(), p.compared, p.compared_wrong,
+      p.places, places, p.pieces, pieces, p.shadows, p.flags, p.flags_full, p.bones, bones, p.made, p.shared, p.blended,
+      p.refused, p.pass_ms / n, p.pass_max, p.pose_ms / double(std::max<uint64_t>(p.updates, 1)), p.pose_max, p.list_ms / d,
+      p.build_ms / d, p.sorts, p.sorts_wrong);
+  p.passes = p.loads = p.frees = p.emptied = p.refused = p.sorts = p.sorts_wrong = 0;
+  p.radius_set = p.radius_lost = 0;
+  p.draws = p.solid = p.flat = p.flat_near = p.flat_near_twice = p.flags_full = p.updates = 0;
+  p.max_p = p.max_o = p.trimmed = p.places = p.pieces = p.shadows = p.flags = 0;
+  p.bones = p.made = p.shared = p.blended = 0;
+  p.near_blocks = p.near_objects = p.near_left_out = p.compared = p.compared_wrong = 0;
+  p.near_people = p.flat_people = 0, p.near_left_m = -1.0f;
+  p.pass_ms = p.pass_max = p.pose_ms = p.pose_max = p.list_ms = p.build_ms = 0.0;
+  p.last = now;
+}
+}  // namespace
+// sub_82402DA0 makes the people's manager: room past its end.
+void Pgr4CrowdPeopleRoomHook(PPCRegister& r3) {
+  t_more_people = true;
+  r3.u64 = kPeopleManager + (kMorePeople - kGamePeople) * kPeopleEntry;
+}
+namespace {
+// Entries from `first` added at the end of a manager's free list (a free entry's first word is the next one).
+void CrowdMoreEntries(uint8_t* base, uint32_t head, uint32_t first, uint32_t count, uint32_t size) {
+  std::memset(base + first, 0, size_t(count) * size);
+  for (uint32_t k = 0; k + 1 < count; ++k) FlagPut32(base, first + k * size, first + (k + 1) * size);
+  uint32_t last = head;
+  for (uint32_t guard = 0; Be32(base, last) && guard < 4096; ++guard) last = Be32(base, last);
+  FlagPut32(base, last, first);
+}
+}  // namespace
+REX_EXTERN(__imp__sub_823E8C08);
+REX_HOOK_RAW(sub_823E8C08) {  // the people's manager, r3
+  const uint32_t manager = ctx.r3.u32;
+  __imp__sub_823E8C08(ctx, base);
+  const bool more = std::exchange(t_more_people, false);
+  if (more) CrowdMoreEntries(base, manager + kPeopleFree, manager + kPeopleManager, kMorePeople - kGamePeople, kPeopleEntry);
+  g_crowd_more.people = more ? manager : 0;
+}
+// sub_823E8678: r11 the people made, which it compares with 330, r30 the manager.
+void Pgr4CrowdPeopleHook(PPCRegister& r11, PPCRegister& r30) {
+  if (r11.u32 >= kGamePeople && r11.u32 < kMorePeople && r30.u32 == g_crowd_more.people.load(std::memory_order_relaxed))
+    r11.u64 = kGamePeople - 1;
+}
+// sub_823F4490: r3 the size of a pose buffer, r29 the poses.
+void Pgr4CrowdPoseBufferHook(PPCRegister& r3, PPCRegister& r29) {
+  const bool more = g_crowd_more.pool.load(std::memory_order_relaxed) && r3.u32 == kGamePoseBuffer;
+  if (more) r3.u64 = kMorePoseBuffer;
+  g_crowd_more.poses = more ? r29.u32 : 0;
+}
+// sub_823F3BF0: r11 Crowds.Render.EnableMatrixPaletteCaching, r31 the poses.
+void Pgr4CrowdPoseTableHook(PPCRegister& r11, PPCRegister& r31) {
+  if (r11.u32 && GuestLoad32(r31.u32 + kPosesMade) >= kPoseTable) r11.u64 = 0;
+}
+REX_EXTERN(__imp__sub_823FEC58);
+REX_EXTERN(sub_8230C1B0);
+REX_EXTERN(sub_8230BC98);
+REX_HOOK_RAW(sub_823FEC58) {  // the crowd's renderer made, r3
+  __imp__sub_823FEC58(ctx, base);
+  CrowdMore& m = g_crowd_more;
+  const uint32_t renderer = ctx.r3.u32;
+  m.renderer = 0;
+  if (!renderer) return;
+  const PPCContext after = ctx;
+  ctx.r3.u64 = kMoreList, ctx.r4.u64 = 0x80;
+  sub_8230C1B0(ctx, base);
+  const uint32_t list = ctx.r3.u32;
+  if (list) {
+    std::memset(base + list, 0, kMoreList);
+    ctx = after;
+    ctx.r3.u64 = Be32(base, renderer + kCrowdList);
+    FlagPut32(base, renderer + kCrowdList, list);
+    sub_8230BC98(ctx, base);
+    m.pieces = list + kMorePlaces * 0x80;
+    m.shadows = list + kMorePlaces * 0x80 + 2 * kMorePieces * 8;
+    m.renderer = renderer;
+  }
+  ctx = after;
+  REXLOG_INFO("PGR4 crowd all 3D: the 3D spectators' list {} places, {} pieces{}", CrowdPlaces(renderer),
+              list ? kMorePieces : kCrowdMeshes, list ? "" : " (no memory for more)");
+}
+// sub_823FDCA8, r30 the renderer: the places it goes through (r11, 880 at most), where a piece goes (r11 + 9924)
+// and where a blob shadow's place goes (r9 + r30).
+void Pgr4CrowdPlacesHook(PPCRegister& r11, PPCRegister& r30) {
+  r11.u64 = std::min(GuestLoad32(r30.u32 + kCrowdListCount), CrowdPlaces(r30.u32));
+}
+void Pgr4CrowdPieceHook(PPCRegister& r11, PPCRegister& r30) {
+  if (CrowdPlaces(r30.u32) != kMorePlaces) return;
+  const uint32_t piece = GuestLoad32(r30.u32 + kPieceCount) - 1;  // already counted
+  r11.u64 = g_crowd_more.pieces.load(std::memory_order_relaxed) + piece % kMorePieces * 8 - 9924;
+}
+void Pgr4CrowdShadowHook(PPCRegister& r9, PPCRegister& r30) {
+  if (CrowdPlaces(r30.u32) != kMorePlaces) return;
+  const uint32_t shadow = GuestLoad32(r30.u32 + kShadowCount);
+  r9.u64 = uint32_t(g_crowd_more.shadows.load(std::memory_order_relaxed) + shadow * 2 - r30.u32);
+}
+REX_EXTERN(__imp__sub_823FCC80);
+REX_HOOK_RAW(sub_823FCC80) {  // r3 the renderer: its pieces in order (four passes of 8 bits of the key's 31 high ones)
+  const uint32_t renderer = ctx.r3.u32;
+  if (CrowdPlaces(renderer) != kMorePlaces) {
+    __imp__sub_823FCC80(ctx, base);
+    return;
+  }
+  const uint32_t n = std::min(Be32(base, renderer + kPieceCount), kMorePieces);
+  if (!n) return;
+  static thread_local std::vector<uint64_t> from, to;
+  from.resize(n), to.resize(n);
+  const uint32_t pieces = g_crowd_more.pieces.load(std::memory_order_relaxed), sorted = pieces + kMorePieces * 8;
+  uint32_t starts[4][256] = {};
+  for (uint32_t i = 0; i < n; ++i) {
+    const uint32_t key = Be32(base, pieces + i * 8);
+    from[i] = uint64_t(key) << 32 | Be32(base, pieces + i * 8 + 4);
+    for (uint32_t k = 0; k < 4; ++k) ++starts[k][key >> 1 >> (8 * k) & 0xFF];
+  }
+  for (uint32_t k = 0; k < 4; ++k) {
+    uint32_t at = 0;
+    for (uint32_t& s : starts[k]) at += std::exchange(s, at);
+    for (const uint64_t piece : from) to[starts[k][uint32_t(piece >> 33) >> (8 * k) & 0xFF]++] = piece;
+    from.swap(to);
+  }
+  for (uint32_t i = 0; i < n; ++i) {
+    FlagPut32(base, sorted + i * 8, uint32_t(from[i] >> 32));
+    FlagPut32(base, sorted + i * 8 + 4, uint32_t(from[i]));
+  }
+  if (g_pgr4_dev.load(std::memory_order_relaxed) && n <= kCrowdMeshes) {
+    // The probe, now and then: the game's own sort of the same pieces, in its own arrays, unused here.
+    static std::chrono::steady_clock::time_point last{};
+    if (const auto now = std::chrono::steady_clock::now(); now - last >= std::chrono::seconds(2)) {
+      last = now;
+      const PPCContext before = ctx;
+      std::memcpy(base + renderer + 0x26C4, base + pieces, size_t(n) * 8);
+      __imp__sub_823FCC80(ctx, base);
+      ctx = before;
+      const bool same = !std::memcmp(base + Be32(base, renderer + kSortedList), base + sorted, size_t(n) * 8);
+      std::lock_guard lock(g_more_probe.m);
+      ++g_more_probe.sorts, g_more_probe.sorts_wrong += !same;
+    }
+  }
+  FlagPut32(base, renderer + kSortedList, sorted);
+  if (Be32(base, renderer + kSortedCount) > n) FlagPut32(base, renderer + kSortedCount, n);
+}
+REX_EXTERN(__imp__sub_823FD418);
+REX_EXTERN(sub_823FC638);
+REX_HOOK_RAW(sub_823FD418) {  // r3 the renderer: the vertices of its blob shadows
+  const uint32_t renderer = ctx.r3.u32;
+  if (CrowdPlaces(renderer) != kMorePlaces) {
+    __imp__sub_823FD418(ctx, base);
+    return;
+  }
+  const int32_t count = int32_t(Be32(base, renderer + kShadowCount));
+  if (count < 1) return;
+  ctx.r5.u64 = uint32_t(count), ctx.r6.u64 = Be32(base, renderer + kCrowdList);
+  ctx.r4.u64 = g_crowd_more.shadows.load(std::memory_order_relaxed), ctx.r3.u64 = renderer + 0x1DED0;
+  sub_823FC638(ctx, base);
+}
+REX_EXTERN(__imp__sub_823DC148);
+REX_HOOK_RAW(sub_823DC148) {  // a spectator's update: r4 what it works with (+4 the block, +40 the crowd's sounds)
+  const CrowdMore& m = g_crowd_more;
+  const uint32_t work = ctx.r4.u32;
+  const uint32_t i = m.past.empty() ? 0 : (Be32(base, work + 4) - m.blocks) / kFlagBlock;
+  if (i >= m.past.size() || !m.past[i]) {
+    __imp__sub_823DC148(ctx, base);
+    return;
+  }
+  const uint32_t sounds = Be32(base, work + 40);  // read by sub_823DA9E8 only: its clap
+  FlagPut32(base, work + 40, 0);
+  __imp__sub_823DC148(ctx, base);
+  FlagPut32(base, work + 40, sounds);
+}
+REX_EXTERN(__imp__sub_823E7450);
+REX_HOOK_RAW(sub_823E7450) {  // a spectator's photo flash, r3 the frame's (+208 how many, 16 at most). The probe only
+  if (g_pgr4_dev.load(std::memory_order_relaxed) && int32_t(Be32(base, ctx.r3.u32 + 208)) >= 16) {
+    std::lock_guard lock(g_more_probe.m);
+    ++g_more_probe.refused;
+  }
+  __imp__sub_823E7450(ctx, base);
+}
+REX_EXTERN(__imp__sub_823E9650);
+REX_HOOK_RAW(sub_823E9650) {  // the crowd's poses, r4 what they work with (+20 the poses): the probe only
+  const uint32_t poses = Be32(base, ctx.r4.u32 + 20);
+  const auto t0 = std::chrono::steady_clock::now();
+  __imp__sub_823E9650(ctx, base);
+  if (!g_pgr4_dev.load(std::memory_order_relaxed) || !poses) return;
+  CrowdMoreProbe& p = g_more_probe;
+  const double ms = MsSince(t0);
+  std::lock_guard lock(p.m);
+  ++p.updates, p.pose_ms += ms, p.pose_max = std::max(p.pose_max, ms);
+  p.bones = std::max(p.bones, Be32(base, poses + kPoseUsed)), p.made = std::max(p.made, Be32(base, poses + kPosesMade));
+  p.shared = std::max(p.shared, Be32(base, poses + kPosesShared));
+  p.blended = std::max(p.blended, Be32(base, poses + kPosesBlended));
+}
+REX_EXTERN(__imp__sub_823FEAA0);
+REX_HOOK_RAW(sub_823FEAA0) {  // r3 the renderer: its list made into sorted pieces. The probe only
+  const uint32_t renderer = ctx.r3.u32;
+  const auto t0 = std::chrono::steady_clock::now();
+  __imp__sub_823FEAA0(ctx, base);
+  if (!g_pgr4_dev.load(std::memory_order_relaxed)) return;
+  CrowdMoreProbe& p = g_more_probe;
+  const double ms = MsSince(t0);
+  {
+    std::lock_guard lock(p.m);
+    p.build_ms += ms;
+    p.places = std::max(p.places, Be32(base, renderer + kCrowdListCount));
+    p.pieces = std::max(p.pieces, Be32(base, renderer + kPieceCount));
+    p.shadows = std::max(p.shadows, Be32(base, renderer + kShadowCount));
+    const uint32_t flags = Be32(base, renderer + kFlagCount);
+    p.flags = std::max(p.flags, flags), p.flags_full += flags >= 500;
+  }
+  CrowdMoreSummary();
+}
+
 REX_EXTERN(__imp__sub_823FD7D0);
+REX_EXTERN(sub_823FF2C8);
 REX_HOOK_RAW(sub_823FD7D0) {  // r3 the renderer, r4 what takes a place in the crowd's list
-  if (t_far_adding && Be32(base, ctx.r3.u32 + kCrowdListCount) >= kCrowdPlaces) {
+  const uint32_t renderer = ctx.r3.u32, places = CrowdPlaces(renderer), n = Be32(base, renderer + kCrowdListCount);
+  if (t_far_adding && n >= places) {
     ++t_far_dropped;
     return;
   }
-  __imp__sub_823FD7D0(ctx, base);
+  if (places == kCrowdPlaces || n < kCrowdPlaces) {
+    __imp__sub_823FD7D0(ctx, base);
+    return;
+  }
+  ctx.r3.u64 = Be32(base, renderer + kCrowdList) + n % places * 0x80;  // the game's, with the larger list's size
+  sub_823FF2C8(ctx, base);
+  FlagPut32(base, renderer + kCrowdListCount, n + 1);
 }
 // --- Development (21/12/2026, Tazz: « le jeu alterne en permanence sur certaines parties de la foule
 // entre foule 2D et 3D », with the game's 3D radius too): each block of spectators, each render of each
@@ -4705,10 +5247,11 @@ REX_HOOK_RAW(sub_824045D0) {  // r3 the layout, r4 the crowd: its classes of see
   __imp__sub_824045D0(ctx, base);
   if (!crowd || Be32(base, crowd + 512) != 1) return;
   CrowdLoadNearest(base, crowd);
+  CrowdMoreBudget(base, crowd);
   if (REXCVAR_GET(pgr4_crowd_load_no_vain_frees) && CrowdCutVainFrees(base, crowd)) ++g_flip_cut;
 }
 void CrowdLoadNearest(uint8_t* base, uint32_t crowd) {
-  if (!REXCVAR_GET(pgr4_crowd_load_nearest)) return;
+  if (!REXCVAR_GET(pgr4_crowd_load_nearest) && !g_crowd_more.on) return;
   float eye[3];
   for (uint32_t k = 0; k < 3; ++k) eye[k] = BeF(base + crowd + 112 + 4 * k);
   std::vector<std::pair<float, uint32_t>> blocks;
@@ -4738,29 +5281,134 @@ void CrowdLoadNearest(uint8_t* base, uint32_t crowd) {
 REX_EXTERN(__imp__sub_823E8548);
 REX_HOOK_RAW(sub_823E8548) {  // r4 a block drawn 3D (from sub_82404ED8: return 0x824050FC)
   if (t_flip_cam && uint32_t(ctx.lr) == 0x824050FC) CrowdFlipDrawn(base, ctx.r4.u32, 2, true);
+  if (t_more_drawing && uint32_t(ctx.lr) == 0x824050FC) t_solid += Be32(base, ctx.r4.u32 + 48) >> 5 & 0x1FF;
   __imp__sub_823E8548(ctx, base);
 }
 REX_EXTERN(__imp__sub_823E8A20);
 REX_HOOK_RAW(sub_823E8A20) {  // r4 a block whose people are freed (from sub_823E3880: making room)
   if (t_pass_in) t_pass_events.push_back({ctx.r4.u32, false});
+  if (t_more_pass) ++t_more_frees;
   __imp__sub_823E8A20(ctx, base);
 }
 REX_EXTERN(__imp__sub_823E8778);
 REX_HOOK_RAW(sub_823E8778) {  // r4 a block whose people are made (from sub_823E3880: it fits)
   if (t_pass_in) t_pass_events.push_back({ctx.r4.u32, true});
+  if (t_more_pass) ++t_more_loads;
   __imp__sub_823E8778(ctx, base);
 }
 REX_EXTERN(__imp__sub_823E3880);
-REX_EXTERN(sub_823E2390);
+REX_EXTERN(__imp__sub_823E2390);
+REX_EXTERN(__imp__sub_823E27E0);
+namespace {
+// The probe, once a block: the objects just made in our pool against the ones the game's own manager makes.
+void CrowdCompareObjects(uint8_t* base, const PPCContext& before, uint32_t pool, uint32_t copy) {
+  FarFlags& f = g_far_flags;
+  const uint32_t manager = before.r3.u32, block = before.r4.u32, i = (block - f.blocks) / kFlagBlock;
+  if (i >= f.compared.size() || std::exchange(f.compared[i], uint8_t(1))) return;
+  PPCContext ctx = before;
+  __imp__sub_823E2390(ctx, base);
+  uint32_t a = Be32(base, copy + 52) >> 4 & 0x3FF, b = Be32(base, block + 52) >> 4 & 0x3FF, n = 0, wrong = 0;
+  for (; a && b && n < kFlagPool; ++n) {
+    const uint32_t x = pool + (a - 1) * kFlagEntry, y = manager + (b - 1) * kFlagEntry;
+    const uint32_t wx = Be32(base, x + 88), wy = Be32(base, y + 88);  // the next one's number aside, and bit 0, never set
+    wrong += std::memcmp(base + x + 24, base + y + 24, 64) != 0 || (wx ^ wy) & 0xFFFF003Eu;
+    a = wx >> 6 & 0x3FF, b = wy >> 6 & 0x3FF;
+  }
+  wrong += a != b || n != Be32(base, block + 52) >> 23;
+  ctx = before;
+  __imp__sub_823E27E0(ctx, base);
+  std::lock_guard lock(g_more_probe.m);
+  g_more_probe.compared += n, g_more_probe.compared_wrong += wrong;
+}
+}  // namespace
+REX_HOOK_RAW(sub_823E2390) {  // a block's objects made at its loading: r3 the manager, r4 the block, r5 the group cheering
+  const PPCContext before = ctx;
+  if (!CrowdOwnObjects(base, ctx)) {
+    __imp__sub_823E2390(ctx, base);
+    return;
+  }
+  const PPCContext ours = ctx;
+  __imp__sub_823E27E0(ctx, base);  // the ones it had, then made anew in the same room, as the game does
+  ctx = ours;
+  __imp__sub_823E2390(ctx, base);
+  if (g_pgr4_dev.load(std::memory_order_relaxed)) CrowdCompareObjects(base, before, ours.r3.u32, ours.r4.u32);
+  const uint32_t block = before.r4.u32;
+  FlagPut32(base, block + 52, Be32(base, block + 52) & 0xFFFFC00Fu);  // as the game leaves a block without objects
+}
+REX_HOOK_RAW(sub_823E27E0) {  // a block's objects given back: r3 the manager, r4 the block
+  const PPCContext before = ctx;
+  if (CrowdOwnObjects(base, ctx)) {  // ours stay, without the headlights they had (+84), as when made
+    const uint32_t pool = ctx.r3.u32, none = Be32(base, 0x82258A0C);
+    for (uint32_t n = Be32(base, ctx.r4.u32 + 52) >> 4 & 0x3FF, guard = 0; n && guard < kFlagPool; ++guard) {
+      const uint32_t e = pool + (n - 1) * kFlagEntry;
+      FlagPut32(base, e + 84, none);
+      n = Be32(base, e + 88) >> 6 & 0x3FF;
+    }
+    ctx = before;
+  }
+  __imp__sub_823E27E0(ctx, base);
+}
+REX_EXTERN(__imp__sub_823E1ED0);
+REX_HOOK_RAW(sub_823E1ED0) {  // the headlights on a loaded block's objects: r3 the manager, r4 the block, r5 the lights
+  CrowdOwnObjects(base, ctx);
+  __imp__sub_823E1ED0(ctx, base);
+}
+REX_EXTERN(__imp__sub_823E14A8);
+REX_HOOK_RAW(sub_823E14A8) {  // the objects of a block in 3D: r3 the manager, r4 the block, r5 the drawing, r6 the group cheering
+  if (CrowdOwnObjects(base, ctx) && t_near_objects_later) {
+    t_near_objects.push_back({0.0f, ctx.r3.u32, ctx.r4.u32, ctx.r6.u32});
+    return;
+  }
+  __imp__sub_823E14A8(ctx, base);
+}
+REX_EXTERN(__imp__sub_823E1A20);
+REX_HOOK_RAW(sub_823E1A20) {  // the flags of a block drawn as silhouettes: r3 the manager, r4 the block, r5 the drawing
+  CrowdOwnObjects(base, ctx);
+  __imp__sub_823E1A20(ctx, base);
+}
+REX_EXTERN(sub_823E37E0);
 REX_HOOK_RAW(sub_823E3880) {  // r3 the crowd, r4 the layout: which blocks are 3D
   const uint32_t crowd = ctx.r3.u32, layout = ctx.r4.u32;
   const bool flip_probe = CrowdFlipProbed();
   t_flip_pass_ran = false;
   t_pass_events.clear();
   t_pass_in = flip_probe;
+  // pgr4_crowd_all_3d turned on or off (the details or the views too): all the blocks freed by the game's own
+  // sub_823E37E0, this pass loads them again under the other budget.
+  CrowdMore& more = g_crowd_more;
+  const bool all_3d = crowd && CrowdMoreOn(base, crowd, layout), emptied = crowd && more.crowd == crowd && more.on != all_3d;
+  if (emptied) {
+    const PPCContext before = ctx;
+    ctx.r3.u64 = crowd;
+    sub_823E37E0(ctx, base);
+    ctx = before;
+  }
+  more.crowd = crowd, more.on = all_3d;
+  const float radius_before = layout ? BeF(base + layout + 52) : 0.0f;
+  const bool radius_lost = layout && more.radius_layout == layout && radius_before != more.radius;
+  if (layout) more.radius = CrowdRadius(base, layout, all_3d);
+  t_more_loads = t_more_frees = 0;
+  t_more_pass = true;
+  const auto pass_start = std::chrono::steady_clock::now();
   __imp__sub_823E3880(ctx, base);
+  t_more_pass = false;
   t_pass_in = false;
   if (crowd) CrowdUncut(base, crowd);
+  if (crowd && layout) CrowdMorePast(base, layout, crowd);
+  // The 3D distance, its blocks loaded (a pass that did not run leaves it as it was).
+  const bool radius_set = layout && t_flip_pass_ran && radius_before != more.radius;
+  if (radius_set) PutBeF(base + layout + 52, more.radius);
+  if (layout && !t_flip_pass_ran) more.radius = radius_before;
+  more.radius_layout = layout;
+  if (crowd && g_pgr4_dev.load(std::memory_order_relaxed)) {
+    CrowdMoreProbe& p = g_more_probe;
+    const double ms = MsSince(pass_start);
+    std::lock_guard lock(p.m);
+    ++p.passes, p.emptied += emptied, p.loads += t_more_loads, p.frees += t_more_frees;
+    p.radius = more.radius, p.radius_made = more.radius_made, p.radius_set += radius_set, p.radius_lost += radius_lost;
+    p.pass_ms += ms, p.pass_max = std::max(p.pass_max, ms);
+    p.used_p = Be32(base, crowd + 528), p.used_o = Be32(base, crowd + 532);
+  }
   if (flip_probe && crowd) {
     CrowdFlipProbe& p = g_flip;
     std::lock_guard lock(p.m);
@@ -4828,7 +5476,7 @@ REX_HOOK_RAW(sub_823E3880) {  // r3 the crowd, r4 the layout: which blocks are 3
       }
     }
   }
-  if (!crowd || !layout || !FarFlagsWanted()) return;
+  if (!crowd || !layout || !(FarFlagsWanted() || CrowdMoreWanted())) return;
   const uint32_t manager = Be32(base, crowd + 0x208), data = FarFlagsData(base, manager);
   const uint32_t blocks = Be32(base, layout + 32), count = Be32(base, layout + 28);
   if (!data || !blocks || !count || count > 65536) return;
@@ -4843,6 +5491,8 @@ REX_HOOK_RAW(sub_823E3880) {  // r3 the crowd, r4 the layout: which blocks are 3
   for (const uint32_t a : f.memory) memory->SystemHeapFree(a);
   f.memory.clear(), f.pools.clear();
   f.copies = 0;
+  f.whole = false;
+  f.compared.assign(count, 0);
   f.pool_of.assign(count, -1);
   f.layout = layout, f.blocks = blocks, f.count = count, f.manager = manager, f.data = data, f.load = load;
   const auto make = [&](uint32_t size) {
@@ -4855,12 +5505,17 @@ REX_HOOK_RAW(sub_823E3880) {  // r3 the crowd, r4 the layout: which blocks are 3
   std::memcpy(base + f.copies, base + blocks, size_t(count) * kFlagBlock);
   const PPCContext after = ctx;
   uint32_t left = 0, objects = 0, holders = 0;
+  bool whole = true;
   for (uint32_t i = 0; i < count; ++i) {
     const uint32_t copy = f.copies + i * kFlagBlock, word = Be32(base, copy + 52), n = word >> 23;
+    whole = whole && n <= kFlagPool;
     if (!n || n > kFlagPool) continue;
     if (n > left) {
       const uint32_t pool = make(kFlagManager);
-      if (!pool) break;
+      if (!pool) {
+        whole = false;
+        break;
+      }
       std::memset(base + pool, 0, kFlagFree);
       for (uint32_t k = 0; k + 1 < kFlagPool; ++k)  // each free entry points at the next (sub_823E31B8)
         FlagPut32(base, pool + k * kFlagEntry, pool + (k + 1) * kFlagEntry);
@@ -4874,26 +5529,80 @@ REX_HOOK_RAW(sub_823E3880) {  // r3 the crowd, r4 the layout: which blocks are 3
     ctx.r3.u64 = f.pools.back();
     ctx.r4.u64 = copy;
     ctx.r5.u64 = Be32(base, layout + 44);  // as sub_823E3880 gives it
-    sub_823E2390(ctx, base);
+    __imp__sub_823E2390(ctx, base);
     f.pool_of[i] = int32_t(f.pools.size()) - 1;
     left -= n, objects += n, ++holders;
   }
   ctx = after;
-  REXLOG_INFO("PGR4 crowd flags: layout {:08X}, {} blocks, {} with objects, {} objects made in {} pools, {:.2f} ms",
-              layout, count, holders, objects, f.pools.size(),
+  f.whole = whole;
+  REXLOG_INFO("PGR4 crowd flags: layout {:08X}, {} blocks, {} with objects, {} objects made in {} pools{}, {:.2f} ms",
+              layout, count, holders, objects, f.pools.size(), whole ? "" : ", NOT ALL",
               std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
 }
 REX_EXTERN(__imp__sub_823FC1B0);
 REX_HOOK_RAW(sub_823FC1B0) {  // r4 a block drawn as silhouettes
   if (t_far_flags && uint32_t(ctx.lr) == 0x82405128) t_far_blocks.push_back(ctx.r4.u32);
+  if (t_more_drawing && uint32_t(ctx.lr) == 0x82405128 && (ctx.r10.u32 & 0x80)) t_flat_near.push_back(ctx.r4.u32);
   if (t_flip_cam && uint32_t(ctx.lr) == 0x82405128) CrowdFlipDrawn(base, ctx.r4.u32, 1, (ctx.r10.u32 & 0x80) != 0);
   __imp__sub_823FC1B0(ctx, base);
 }
 REX_EXTERN(__imp__sub_82404ED8);
-REX_EXTERN(sub_823E1A20);
 // Local change (20/12/2026, Tazz: « le compte de la foule se fera que si le log est à true ? »,
 // « Oui, fais-le »): the crowd's places counted in a release too, only when it writes a log file
 // (log_file set, read once: the SDK opens the file at the start only); its line « PGR4 crowd places ».
+// The objects of the pass's blocks in 3D, by the game's sub_823E14A8, once all its people have their places in the
+// list: the nearest first, so that past the 2 048 places only the farthest ones are left out, never a spectator.
+void CrowdNearObjects(PPCContext& ctx, uint8_t* base, uint32_t camera, uint32_t drawing, uint32_t renderer) {
+  for (NearObjects& o : t_near_objects)
+    for (uint32_t k = 0; k < 3; ++k) {
+      const float eye = BeF(base + camera + 96 + 4 * k);
+      const float x = eye - std::clamp(eye, BeF(base + o.copy + 24 + 4 * k), BeF(base + o.copy + 36 + 4 * k));
+      o.d2 += x * x;
+    }
+  std::stable_sort(t_near_objects.begin(), t_near_objects.end(),
+                   [](const NearObjects& a, const NearObjects& b) { return a.d2 < b.d2; });
+  const PPCContext after = ctx;
+  const uint32_t people = Be32(base, renderer + kCrowdListCount);
+  float left_out = -1.0f;
+  t_far_adding = true, t_far_dropped = 0;
+  for (const NearObjects& o : t_near_objects) {
+    ctx = after;
+    ctx.r3.u64 = o.pool, ctx.r4.u64 = o.copy, ctx.r5.u64 = drawing, ctx.r6.u64 = o.group;
+    __imp__sub_823E14A8(ctx, base);
+    if (t_far_dropped && left_out < 0.0f) left_out = std::sqrt(o.d2);
+  }
+  t_far_adding = false;
+  ctx = after;
+  if (g_pgr4_dev.load(std::memory_order_relaxed)) {
+    CrowdMoreProbe& p = g_more_probe;
+    std::lock_guard lock(p.m);
+    p.near_blocks += t_near_objects.size(), p.near_objects += Be32(base, renderer + kCrowdListCount) - people;
+    p.near_people = std::max(p.near_people, people), p.near_left_out += t_far_dropped;
+    if (left_out >= 0.0f) p.near_left_m = p.near_left_m < 0.0f ? left_out : std::min(p.near_left_m, left_out);
+  }
+  t_far_dropped = 0;
+}
+void CrowdMoreDrawn(const uint8_t* base, uint32_t camera, double ms) {  // the probe: a pass's blocks, 3D and flat
+  CrowdMoreProbe& p = g_more_probe;
+  std::lock_guard lock(p.m);
+  const auto people = [&](uint32_t b) { return Be32(base, b + 48) >> 5 & 0x1FF; };
+  ++p.draws, p.solid += t_solid, p.list_ms += ms;
+  for (const uint32_t b : t_far_blocks) p.flat += people(b);
+  for (const uint32_t b : t_flat_near) {
+    p.flat_near += people(b);
+    if (!people(b) || std::find(p.near_before.begin(), p.near_before.end(), b) == p.near_before.end()) continue;
+    ++p.flat_near_twice;
+    float d2 = 0.0f;
+    for (uint32_t k = 0; k < 3; ++k) {
+      const float eye = BeF(base + camera + 96 + 4 * k);
+      const float x = eye - std::clamp(eye, BeF(base + b + 24 + 4 * k), BeF(base + b + 36 + 4 * k));
+      d2 += x * x;
+    }
+    if (p.flat_people && std::sqrt(d2) >= p.flat_m) continue;
+    p.flat_block = b, p.flat_people = people(b), p.flat_m = std::sqrt(d2);
+  }
+  p.near_before = t_flat_near;
+}
 bool CrowdCounted() {
   static const bool logged = !REXCVAR_GET(log_file).empty();
   return logged;
@@ -4909,19 +5618,30 @@ REX_HOOK_RAW(sub_82404ED8) {  // r3 the layout, r4 the camera (+96 its eye, its 
     t_flip_render = prev = ++g_flip_renders;
     t_flip_cam = camera, t_flip_layout = layout;
   }
-  if (!on && !count) {
+  const bool own = g_crowd_more.on;  // pgr4_crowd_all_3d
+  if (!on && !count && !own) {
     __imp__sub_82404ED8(ctx, base);
     return;
   }
   const uint32_t renderer = Be32(base, drawing), manager = Be32(base, drawing + 12);
+  const uint32_t places = CrowdPlaces(renderer), pieces = places * (kCrowdMeshes / kCrowdPlaces);
   const uint32_t before = Be32(base, renderer + kFlagCount);
   // A loaded block drawn as silhouettes: its flags as far as the silhouettes, for this call.
   const uint32_t distance = Be32(base, kFlagDistance);
   if (on) std::memcpy(base + kFlagDistance, base + layout + 48, 4);
   t_far_flags = true;
   t_far_blocks.clear();
+  t_more_drawing = dev;
+  t_flat_near.clear();
+  t_solid = 0;
+  const auto list_start = std::chrono::steady_clock::now();
+  t_near_objects.clear();
+  t_near_objects_later = own;
+  if (own) FarFlagsShare(base);
   __imp__sub_82404ED8(ctx, base);
-  t_far_flags = false;
+  t_far_flags = t_more_drawing = t_near_objects_later = false;
+  if (!t_near_objects.empty()) CrowdNearObjects(ctx, base, camera, drawing, renderer);
+  if (dev) CrowdMoreDrawn(base, camera, MsSince(list_start));
   if (t_flip_cam) {
     CrowdFlipSummary(base, camera);
     t_flip_cam = 0;
@@ -4970,9 +5690,7 @@ REX_HOOK_RAW(sub_82404ED8) {  // r3 the layout, r4 the camera (+96 its eye, its 
   }
   if (!distant.empty()) {
     std::sort(distant.begin(), distant.end(), [](const Far& a, const Far& b) { return a.d2 < b.d2; });
-    // What the pools share with the game's: its animations of the moment, its cloths.
-    for (const uint32_t pool : f.pools)
-      std::memcpy(base + pool + kFlagFree + 4, base + manager + kFlagFree + 4, kFlagManager - kFlagFree - 4);
+    FarFlagsShare(base);
     const PPCContext after = ctx;
     t_far_adding = keep;
     t_far_dropped = 0;
@@ -4985,7 +5703,7 @@ REX_HOOK_RAW(sub_82404ED8) {  // r3 the layout, r4 the camera (+96 its eye, its 
       ctx.r3.u64 = f.pools[size_t(f.pool_of[b.index])];
       ctx.r4.u64 = f.copies + b.index * kFlagBlock;
       ctx.r5.u64 = drawing;
-      sub_823E1A20(ctx, base);
+      __imp__sub_823E1A20(ctx, base);
       ++p.ours;
       p.farthest = std::max(p.farthest, std::sqrt(b.d2));
     }
@@ -4997,11 +5715,11 @@ REX_HOOK_RAW(sub_82404ED8) {  // r3 the layout, r4 the camera (+96 its eye, its 
   if (count || (keep && list > game_list)) {
     // The meshes' list: ours from the first place that would go past it are left out.
     uint32_t meshes = 0, place = 0;
-    for (; place < std::min(game_list, kCrowdPlaces); ++place) meshes += CrowdMeshes(base, renderer, place);
+    for (; place < std::min(game_list, places); ++place) meshes += CrowdMeshes(base, renderer, place);
     p.game_meshes = std::max(p.game_meshes, meshes);
-    for (; place < std::min(list, kCrowdPlaces); ++place) {
+    for (; place < std::min(list, places); ++place) {
       const uint32_t n = CrowdMeshes(base, renderer, place);
-      if (keep && meshes + n > kCrowdMeshes) {
+      if (keep && meshes + n > pieces) {
         p.cut += list - place;
         FlagPut32(base, renderer + kCrowdListCount, place);
         break;
@@ -5010,8 +5728,8 @@ REX_HOOK_RAW(sub_82404ED8) {  // r3 the layout, r4 the camera (+96 its eye, its 
     }
     p.meshes = std::max(p.meshes, meshes);
     p.game_list = std::max(p.game_list, game_list);
-    p.game_over += game_list > kCrowdPlaces;
-    if (list > kCrowdPlaces) p.replaced += list - std::max(game_list, kCrowdPlaces);
+    p.game_over += game_list > places;
+    if (list > places) p.replaced += list - std::max(game_list, places);
   }
   if (count) NearCrowdProbe(base, layout, camera, drawing, p);
   const uint32_t all = Be32(base, renderer + kFlagCount);
@@ -5025,22 +5743,299 @@ REX_HOOK_RAW(sub_82404ED8) {  // r3 the layout, r4 the camera (+96 its eye, its 
   if (dev) REXLOG_INFO(
       "PGR4 crowd flags: {} (pgr4_crowd_flags_far {}), passes {}; a pass: blocks as silhouettes {:.0f}, with objects "
       "{:.1f} (loaded {:.1f}), drawn by us {:.1f}, up to {:.0f} m; flags: the game's {:.1f}, ours {:.1f}, most in the "
-      "pass {} of 500; blocks without room {}{}, without their copy {}{}; the crowd's list up to {} of 880{}; {:.3f} ms "
+      "pass {} of 500; blocks without room {}{}, without their copy {}{}; the crowd's list up to {} of {}{}; {:.3f} ms "
       "a pass, {:.3f} at most",
       on ? "on" : "off", REXCVAR_GET(pgr4_crowd_flags_far), p.passes, p.silhouettes / n, p.holders / n, p.loaded / n,
       p.ours / n, p.farthest, p.game / n, p.added / n, p.most, p.no_room, p.no_room ? " FAULT" : "", p.no_copy,
-      p.no_copy ? " FAULT" : "", p.list, p.list > 880 ? " FAULT" : "", p.ms / n, p.ms_max);
+      p.no_copy ? " FAULT" : "", p.list, places, p.list > places ? " FAULT" : "", p.ms / n, p.ms_max);
   REXLOG_INFO(
-      "PGR4 crowd places{}: pgr4_crowd_flags_keep_crowd {}; the 3D list: the game's up to {} of 880 (passes past it "
+      "PGR4 crowd places{}: pgr4_crowd_flags_keep_crowd {}; the 3D list: the game's up to {} of {} (passes past it "
       "{}), with ours {}, the game's replaced by ours {}, ours left out {}; their meshes: the game's up to {} of "
-      "7040, with ours {}, ours left out {}; near spectators in view no longer in the game's list {}{}",
-      p.game_over || p.replaced || p.meshes > kCrowdMeshes || p.vanished ? " FAULT" : "", keep, p.game_list,
-      p.game_over, p.list, p.replaced, p.dropped, p.game_meshes, p.meshes, p.cut, p.vanished,
+      "{}, with ours {}, ours left out {}; near spectators in view no longer in the game's list {}{}",
+      p.game_over || p.replaced || p.meshes > pieces || p.vanished ? " FAULT" : "", keep, p.game_list,
+      places, p.game_over, p.list, p.replaced, p.dropped, p.game_meshes, pieces, p.meshes, p.cut, p.vanished,
       p.vanished ? fmt::format(" (block {}, {} people, {:.0f} m, cell {}, eye {:.0f} {:.0f} {:.0f})", p.vanished_block,
                                p.vanished_people, p.vanished_m, int32_t(p.vanished_cell), eye[0], eye[1], eye[2])
                  : std::string());
   p = FarFlagProbe{};
   p.last = now;
+}
+
+// --- The 3D spectators drawn in groups (local change, 23/12/2026, Tazz: « Oui, vas-y », after the audit of
+// the crowd: up to 2 847 draws in an image, 792 with groups of 8). How the game does it (read in full:
+// sub_823F4820, sub_823FE258 and what they call, the crowd's four vertex shaders and eight pixel shaders):
+// sub_823FE258 goes through its sorted list, takes the neighbours of the same material, mesh and variant as
+// one group, up to the mesh's +48, writes each one's matrix (c52 + 4k) and light (pixel c24 + 3k) and draws
+// them at once from an index buffer holding that many copies of the mesh, cut by 0xFFFF. sub_823F4820 fills
+// that buffer: it works out how many copies fit in 0x8000 indices, then brings the number back to 1. So
+// every spectator's piece is its own draw, with all the rest of the grouping in place.
+// Here the number is the game's own, up to kCrowdGroup (Pgr4CrowdGroupHook, in the middle of
+// sub_823F4820); the game does the rest. Three things come with it:
+// - the buffers' memory: a pool of a fixed size made at each loading of the crowd (sub_823F86A8, 0xB20000).
+//   It is made kCrowdGroupRoom larger, and only that much goes to the copies, counted mesh by mesh: what
+//   the game puts there keeps all of its room. Not made: the game's pool, no groups;
+// - the constants a group writes past its first spectator's (vertex c56-c83, pixel c27-c47): the crowd never
+//   wrote them, and draws after it read some with their value from before (c56 and c67, 238 draws of
+//   a captured frame). They are put back after the crowd, in the device's copy with its dirty bits, as
+//   the game writes them;
+// - the pixel shaders cut the spectator's interpolated number: rounded first (dxbc_translator.cpp).
+REXCVAR_DEFINE_BOOL(pgr4_crowd_groups, true, "PGR4",
+                    "The 3D spectators of the same model drawn several at once, as the game's code can (false: one "
+                    "draw each, at once; a track loaded with false has its groups at the next loading only)");
+namespace {
+constexpr uint32_t kCrowdGroup = 8;              // spectators a draw, at most
+constexpr uint32_t kCrowdPool = 0xB20000;        // the crowd's pool (sub_823F86A8)
+constexpr uint32_t kCrowdGroupRoom = 0x300000;   // for the copies: 3 136 640 bytes for all of the disc's 82 models
+constexpr uint32_t kD3dDevice = 0x82A93860;      // the game's device
+constexpr uint32_t kDontBatch = 0x82AA3A64;      // Crowds.DontBatch's value (a byte)
+constexpr uint32_t kDontBatchMade = 0x82AA3A8C;  // bit 0: that variable is made (sub_823FE258's first call)
+constexpr uint32_t kGroupVs = 56, kGroupVsCount = (kCrowdGroup - 1) * 4;  // the constants past the first's
+constexpr uint32_t kGroupPs = 27, kGroupPsCount = (kCrowdGroup - 1) * 3;
+constexpr uint32_t kVsShadow = 0x780, kPsShadow = 0x1780;  // the device's copies of the constants
+static_assert(kGroupVsCount + kGroupPsCount <= pgr4::native::CrowdRegsCheck::kMax);
+struct CrowdGroups {
+  std::atomic<uint32_t> room{0};  // what is left for the copies in the crowd's pool
+  std::atomic<uint32_t> grouped{0}, single{0}, no_room{0};  // its meshes
+  std::atomic<uint32_t> pool{0}, pool_size{0};
+  // The probe's.
+  std::atomic<uint32_t> free_before{0}, free_after{0};  // the guest's physical memory, KB
+  std::atomic<uint64_t> indices{0}, indices_wrong{0};   // the copies read back
+} g_crowd_groups;
+struct CrowdGroupProbe {  // the crowd's draw thread
+  uint64_t passes = 0, pieces = 0, draws = 0, counted = 0, skipped = 0, unlike = 0, put_back = 0, behind = 0;
+  uint32_t most = 0, behind_reg = 0, behind_copy = 0, behind_gpu = 0, last_put = 0;
+  std::chrono::steady_clock::time_point last{};
+} g_crowd_group_probe;
+thread_local std::vector<uint32_t> t_crowd_group_sizes;  // the probe's: the groups the pass's list makes
+thread_local uint32_t t_crowd_group_at = 0;
+thread_local bool t_crowd_group_probed = false;
+// What a mesh's index buffer takes in the pool with n copies (sub_822B4AD0's kind 3).
+uint32_t CrowdIndexBytes(uint32_t n, uint32_t stride, uint32_t count) {
+  return ((((n - 1) * stride + count) * 2 + 127) & ~127u) + 4;
+}
+uint32_t GuestPhysicalFreeKb() {  // as MmQueryStatistics
+  auto* memory = rex::system::kernel_memory();
+  const rex::memory::BaseHeap* heaps[3] = {memory->LookupHeapByType(true, 0x1000),
+                                           memory->LookupHeapByType(true, 0x10000),
+                                           memory->LookupHeapByType(true, 0x1000000)};
+  uint32_t unreserved = 0, reserved = 0, used = 0, bytes = 0;
+  memory->GetHeapsPageStatsSummary(heaps, std::size(heaps), unreserved, reserved, used, bytes);
+  return used < 0x1FF00 ? (0x1FF00 - used) * 4 : 0;
+}
+}  // namespace
+// The copies of a crowd mesh in its index buffer: r11 the game's 1, r31 the mesh (+48 what the game worked
+// out, +52 its indices and the cut, +56 its vertices, +60 its indices). The copies' indices are 16-bit
+// (copy x vertices + index), 0xFFFF the cut.
+void Pgr4CrowdGroupHook(PPCRegister& r11, PPCRegister& r31) {
+  const uint32_t mesh = r31.u32, fit = GuestLoad32(mesh + 48), stride = GuestLoad32(mesh + 52);
+  const uint32_t vertices = GuestLoad32(mesh + 56), count = GuestLoad32(mesh + 60);
+  CrowdGroups& g = g_crowd_groups;
+  const uint32_t room = g.room.load(std::memory_order_relaxed);
+  if (!room) return;
+  uint32_t n = std::min({kCrowdGroup, fit, vertices ? 0xFFFFu / vertices : 0u});
+  const auto more = [&](uint32_t k) { return CrowdIndexBytes(k, stride, count) - CrowdIndexBytes(1, stride, count); };
+  if (n > 1 && more(n) > room) g.no_room.fetch_add(1, std::memory_order_relaxed);
+  while (n > 1 && more(n) > room) --n;
+  if (n < 2) {
+    g.single.fetch_add(1, std::memory_order_relaxed);
+    return;
+  }
+  g.room.store(room - more(n), std::memory_order_relaxed);
+  g.grouped.fetch_add(1, std::memory_order_relaxed);
+  r11.u64 = n;
+}
+REX_EXTERN(__imp__sub_822B4E90);
+REX_HOOK_RAW(sub_822B4E90) {  // a pool: r3 its object (+4 the memory, 0 none), r4 its size, r5 its protection
+  if (ctx.r4.u32 != kCrowdPool) {
+    __imp__sub_822B4E90(ctx, base);
+    return;
+  }
+  const uint32_t pool = ctx.r3.u32;
+  const uint64_t protection = ctx.r5.u64;
+  const bool on = REXCVAR_GET(pgr4_crowd_groups), dev = g_pgr4_dev.load(std::memory_order_relaxed);
+  CrowdGroups& g = g_crowd_groups;
+  g.free_before = dev ? GuestPhysicalFreeKb() : 0;
+  const auto make = [&](uint32_t more) {
+    ctx.r3.u64 = pool, ctx.r4.u64 = kCrowdPool + more, ctx.r5.u64 = protection;
+    __imp__sub_822B4E90(ctx, base);
+    g.pool_size = kCrowdPool + more;
+    return Be32(base, pool + 4) != 0;
+  };
+  const uint32_t groups = on ? kCrowdGroupRoom : 0;
+  const bool larger = make(groups + kMorePool);  // with pgr4_crowd_all_3d's two larger pose buffers
+  const bool made = (larger || (on && make(groups))) && on;
+  if (!larger && !made) make(0);
+  g_crowd_more.pool = larger;
+  g.free_after = dev ? GuestPhysicalFreeKb() : 0;
+  g.room = made ? kCrowdGroupRoom : 0;
+  g.grouped = 0, g.single = 0, g.no_room = 0, g.indices = 0, g.indices_wrong = 0;
+  g.pool = pool;
+  if (on && !made)
+    REXLOG_WARN("PGR4 crowd groups: no memory for them ({} KB more), the spectators drawn one by one",
+                kCrowdGroupRoom / 1024);
+  else
+    REXLOG_INFO("PGR4 crowd groups: {}, the crowd's pool {} KB", on ? "on" : "off", g.pool_size.load() / 1024);
+  if (!larger)
+    REXLOG_WARN("PGR4 crowd all 3D: no memory for its poses ({} KB more), the game's budget kept", kMorePool / 1024);
+}
+REX_EXTERN(__imp__sub_823F4820);
+REX_HOOK_RAW(sub_823F4820) {  // a crowd mesh's indices, r3 the mesh: the probe only, each copy read back
+  const uint32_t mesh = ctx.r3.u32;
+  __imp__sub_823F4820(ctx, base);
+  if (!g_pgr4_dev.load(std::memory_order_relaxed)) return;
+  const uint32_t n = Be32(base, mesh + 48), stride = Be32(base, mesh + 52), vertices = Be32(base, mesh + 56);
+  const uint32_t count = Be32(base, mesh + 60), buffer = Be32(base, mesh + 68);
+  if (n < 2 || !buffer) return;
+  const uint8_t* const p = GuestBytes(base, Be32(base, buffer + 24) & ~3u);
+  const auto index = [&](uint32_t i) { return uint32_t(p[i * 2]) << 8 | p[i * 2 + 1]; };
+  uint64_t wrong = 0;
+  for (uint32_t k = 1; k < n; ++k) {
+    wrong += index(k * stride - 1) != 0xFFFF;
+    for (uint32_t i = 0; i < count; ++i) wrong += index(k * stride + i) != k * vertices + index(i);
+  }
+  g_crowd_groups.indices.fetch_add(uint64_t(n - 1) * stride, std::memory_order_relaxed);
+  g_crowd_groups.indices_wrong.fetch_add(wrong, std::memory_order_relaxed);
+}
+REX_EXTERN(__imp__sub_823FDC18);
+REX_HOOK_RAW(sub_823FDC18) {  // a group's material, r3 after it 0: not drawn. The probe only
+  __imp__sub_823FDC18(ctx, base);
+  if (!t_crowd_group_probed) return;
+  CrowdGroupProbe& p = g_crowd_group_probe;
+  const uint32_t at = t_crowd_group_at++;
+  if (ctx.r3.u32)
+    ++p.draws;
+  else
+    p.skipped += at < t_crowd_group_sizes.size() ? t_crowd_group_sizes[at] : 0;
+}
+namespace {
+// Before a pass: the groups its list makes (sub_823FE258's own test), and the constants to put back whose
+// copy in the device is not what the GPU has (no dirty bit: a shader's own literals, or never sent).
+void CrowdGroupsBefore(const uint8_t* base, uint32_t list, uint32_t count, bool grouping, uint32_t device) {
+  CrowdGroupProbe& p = g_crowd_group_probe;
+  t_crowd_group_sizes.clear(), t_crowd_group_at = 0;
+  for (uint32_t i = 0; i < count;) {
+    const uint32_t word = Be32(base, list + i * 8) & 0xFFFFF000u;
+    uint32_t n = 1;
+    if (grouping && i != count - 1)
+      for (const uint32_t most = std::min(Be32(base, Be32(base, list + i * 8 + 4) + 48), count - i);
+           n < most && (Be32(base, list + (i + n) * 8) & 0xFFFFF000u) == word;)
+        ++n;
+    t_crowd_group_sizes.push_back(n);
+    p.most = std::max(p.most, n);
+    i += n;
+  }
+  ++p.passes, p.pieces += count;
+  const uint32_t* const gpu = pgr4::native::TrackedRegs();
+  const auto behind = [&](uint32_t mask, uint32_t shadow, uint32_t reg, uint32_t first, uint32_t n) {
+    const uint64_t dirty = uint64_t(Be32(base, device + mask)) << 32 | Be32(base, device + mask + 4);
+    for (uint32_t c = first; c < first + n; ++c) {
+      if (dirty >> (63 - (c >> 2)) & 1) continue;
+      for (uint32_t k = 0; k < 4; ++k) {
+        const uint32_t copy = Be32(base, device + shadow + c * 16 + k * 4), have = gpu[reg + c * 4 + k];
+        if (copy == have) continue;
+        ++p.behind;
+        p.behind_reg = reg + c * 4 + k, p.behind_copy = copy, p.behind_gpu = have;
+        break;
+      }
+    }
+  };
+  behind(0, kVsShadow, 0x4000, kGroupVs, kGroupVsCount);
+  behind(8, kPsShadow, 0x4400, kGroupPs, kGroupPsCount);
+}
+void CrowdGroupsSummary(const uint8_t* base) {
+  CrowdGroupProbe& p = g_crowd_group_probe;
+  const auto now = std::chrono::steady_clock::now();
+  if (now - p.last < std::chrono::seconds(2)) return;
+  CrowdGroups& g = g_crowd_groups;
+  auto& c = pgr4::native::g_crowd_regs_check;
+  const uint32_t pool = g.pool.load(), start = pool ? Be32(base, pool + 4) : 0;
+  const uint32_t low = pool ? Be32(base, pool + 12) : 0, high = pool ? Be32(base, pool + 16) : 0;
+  const bool fault = p.counted + p.skipped != p.pieces || p.unlike || c.wrong || g.indices_wrong.load() || high < low;
+  const double n = double(std::max<uint64_t>(p.passes, 1));
+  REXLOG_INFO(
+      "PGR4 crowd groups{}: pgr4_crowd_groups {}, details {}; a pass: pieces {:.0f} in {:.0f} draws, most in one {}; passes {}, pieces "
+      "counted by the game {} of {} (without their material {}), passes with other groups than the list's {}; "
+      "constants put back {} ({} in the last pass); at the next draw: {} draws, as before {}, written since {}, the "
+      "crowd's left {}{}; the device's copy behind the GPU before the crowd {}{}; the pool: {} KB, textures {} KB, "
+      "buffers {} KB, free {} KB, left for the groups {} KB; meshes grouped {}, single {}, cut short {}; copied "
+      "indices {}, wrong {}; the guest's free memory {} KB before the pool, {} KB after",
+      fault ? " FAULT" : "", REXCVAR_GET(pgr4_crowd_groups), REXCVAR_GET(pgr4_native_details), double(p.pieces) / n, double(p.draws) / n, p.most, p.passes,
+      p.counted, p.pieces, p.skipped, p.unlike, p.put_back, p.last_put, c.draws, c.same, c.rewritten, c.wrong,
+      c.wrong ? fmt::format(" (register {:04X})", c.wrong_reg) : std::string(), p.behind,
+      p.behind ? fmt::format(" (register {:04X}: {:08X}, the GPU {:08X})", p.behind_reg, p.behind_copy, p.behind_gpu)
+               : std::string(),
+      g.pool_size.load() / 1024, (low - start) / 1024, (start + g.pool_size.load() - high) / 1024, (high - low) / 1024,
+      g.room.load() / 1024, g.grouped.load(), g.single.load(), g.no_room.load(), g.indices.load(),
+      g.indices_wrong.load(), g.free_before.load(), g.free_after.load());
+  c.draws = c.same = c.rewritten = c.wrong = 0;
+  p = CrowdGroupProbe{};
+  p.last = now;
+}
+}  // namespace
+REX_EXTERN(__imp__sub_823FE258);
+REX_HOOK_RAW(sub_823FE258) {  // the 3D spectators' draws: r3 their counts, r6 the list, r7 its count
+  const uint32_t counts = ctx.r3.u32, list = ctx.r6.u32, count = ctx.r7.u32, device = Be32(base, kD3dDevice);
+  if (!count || !device) {
+    __imp__sub_823FE258(ctx, base);
+    return;
+  }
+  const bool made = g_crowd_groups.grouped.load(std::memory_order_relaxed) != 0;
+  // Off with groups made: the game's one spectator a draw, by its own Crowds.DontBatch (once it is made: its
+  // first call gives it its default; what a group would write then is put back below all the same).
+  const uint8_t batch = base[kDontBatch];
+  const bool off = made && !REXCVAR_GET(pgr4_crowd_groups) && (Be32(base, kDontBatchMade) & 1) && !batch;
+  if (off) base[kDontBatch] = 1;
+  const bool probed = g_pgr4_dev.load(std::memory_order_relaxed);
+  if (probed) {
+    CrowdGroupsBefore(base, list, count, made && !off && !batch, device);
+    t_crowd_group_probed = true;
+  }
+  const uint32_t counted = Be32(base, counts + 4) + Be32(base, counts + 8);
+  // The constants a group writes past its first spectator's.
+  uint8_t vs[kGroupVsCount * 16], ps[kGroupPsCount * 16];
+  uint8_t* const vs_now = GuestBytes(base, device + kVsShadow + kGroupVs * 16);
+  uint8_t* const ps_now = GuestBytes(base, device + kPsShadow + kGroupPs * 16);
+  if (made) {
+    std::memcpy(vs, vs_now, sizeof(vs));
+    std::memcpy(ps, ps_now, sizeof(ps));
+  }
+  __imp__sub_823FE258(ctx, base);
+  if (off) base[kDontBatch] = batch;
+  if (made) {
+    auto& check = pgr4::native::g_crowd_regs_check;
+    check.count = 0;
+    uint32_t put = 0;
+    const auto put_back = [&](uint8_t* now, const uint8_t* was, uint32_t first, uint32_t n, uint32_t mask, uint32_t reg) {
+      uint64_t dirty = 0;
+      for (uint32_t c = 0; c < n; ++c) {
+        if (!std::memcmp(now + c * 16, was + c * 16, 16)) continue;
+        if (probed) {
+          const uint32_t i = check.count++;
+          check.reg[i] = reg + (first + c) * 4;
+          for (uint32_t k = 0; k < 4; ++k)
+            check.want[i][k] = Be32(was, c * 16 + k * 4), check.left[i][k] = Be32(now, c * 16 + k * 4);
+        }
+        std::memcpy(now + c * 16, was + c * 16, 16);
+        dirty |= 1ull << (63 - ((first + c) >> 2));  // the device's: a bit for four constants
+        ++put;
+      }
+      if (!dirty) return;
+      FlagPut32(base, device + mask, Be32(base, device + mask) | uint32_t(dirty >> 32));
+      FlagPut32(base, device + mask + 4, Be32(base, device + mask + 4) | uint32_t(dirty));
+    };
+    put_back(vs_now, vs, kGroupVs, kGroupVsCount, 0, 0x4000);
+    put_back(ps_now, ps, kGroupPs, kGroupPsCount, 8, 0x4400);
+    if (probed) {
+      check.armed = put != 0;
+      g_crowd_group_probe.put_back += put, g_crowd_group_probe.last_put = put;
+    }
+  }
+  if (!probed) return;
+  t_crowd_group_probed = false;
+  CrowdGroupProbe& p = g_crowd_group_probe;
+  p.counted += Be32(base, counts + 4) + Be32(base, counts + 8) - counted;
+  p.unlike += t_crowd_group_at != t_crowd_group_sizes.size();
+  CrowdGroupsSummary(base);
 }
 
 // --- Precomputed visibility widened (local addition): the track is cut into PVS cells (813 in
@@ -6224,7 +7219,81 @@ void Pgr4CadenceCount(int i) {
   if (g_cadence_on.load(std::memory_order_relaxed))
     g_cadence_calls[i].fetch_add(1, std::memory_order_relaxed);
 }
-PGR4_CADENCE(81, sub_824B86F8)
+// 81, sub_824B86F8, the photo mode's shutter (local change, 23/12/2026): it turns the game's motion
+// blur off for its 36 sub-images, each ended by a Swap, where pgr4-native's motion blur rule
+// (renderer.cpp ApplyMotionBlurRule) must leave it so.
+std::atomic<bool> g_pgr4_photo_shutter{false};
+uint32_t g_pgr4_photo_shutter_swaps = 0, g_pgr4_photo_shutter_byte_on = 0,
+         g_pgr4_photo_shutter_blur_passes = 0;  // the game's thread, at each of its Swaps
+// The photo's sub-images' offset (local change, 24/12/2026). sub_824B8C30 (r3 a projection just made,
+// r4 mirrored or not; called by sub_822C2410 only, for the views that take it) scales the projection
+// by the aspect (0x82A22EA8, 0x82A22EAC) and moves it by the shutter's offset, the only reader of
+// 0x82AB45C8 (x, taken from [8]) and 0x82AB45CC (y, added to [9], its sign turned if mirrored); both
+// are 0 outside the shutter. Here the share of it pgr4-native's image takes, one of its own pixels
+// instead of one of the game's (renderer.cpp, pgr4_native_photo_pixel_offset): written from the two
+// values the game started from, so with none the projection is the screen's to the bit.
+float Pgr4PhotoOffsetShare(uint32_t* scale, bool* upscaled);  // pgr4-native renderer.cpp
+namespace {
+struct PhotoOffsets {  // the last shutter's (its thread, the game's): for its probe
+  uint32_t calls = 0, scale = 1;
+  bool upscaled = false;
+  float share = 1.0f, lo[2] = {}, hi[2] = {};  // as drawn, in the clip space
+};
+PhotoOffsets g_photo_offsets;
+}  // namespace
+REX_EXTERN(__imp__sub_824B8C30);
+REX_HOOK_RAW(sub_824B8C30) {
+  if (!g_pgr4_photo_shutter.load(std::memory_order_relaxed)) return __imp__sub_824B8C30(ctx, base);
+  uint8_t* const m = GuestBytes(base, ctx.r3.u32);
+  const bool mirrored = (ctx.r4.u32 & 0xFF) != 0;
+  const float x = BeF(m + 32), y = BeF(m + 36);
+  __imp__sub_824B8C30(ctx, base);
+  PhotoOffsets& p = g_photo_offsets;
+  p.share = Pgr4PhotoOffsetShare(&p.scale, &p.upscaled);
+  const float dx = BeF(base + 0x82AB45C8u) * p.share, dy = BeF(base + 0x82AB45CCu) * p.share;
+  if (p.share != 1.0f) {
+    PutBeF(m + 32, x - dx);
+    PutBeF(m + 36, y + (mirrored ? -dy : dy));
+  }
+  const float d[2] = {dx, dy};
+  for (int i = 0; i < 2; ++i) {
+    p.lo[i] = p.calls ? std::min(p.lo[i], d[i]) : d[i];
+    p.hi[i] = p.calls ? std::max(p.hi[i], d[i]) : d[i];
+  }
+  ++p.calls;
+}
+REX_EXTERN(__imp__sub_824B86F8);
+REX_HOOK_RAW(sub_824B86F8) {
+  Pgr4CadenceCount(81);
+  g_photo_offsets = PhotoOffsets{};
+  g_pgr4_photo_shutter_swaps = g_pgr4_photo_shutter_byte_on = g_pgr4_photo_shutter_blur_passes = 0;
+  g_pgr4_photo_shutter.store(true, std::memory_order_relaxed);
+  __imp__sub_824B86F8(ctx, base);
+  g_pgr4_photo_shutter.store(false, std::memory_order_relaxed);
+  if (!g_pgr4_dev.load(std::memory_order_relaxed)) return;
+  REXLOG_INFO("PGR4 photo shutter: {} sub-images, the game's motion blur on in {}, its blur pass run "
+              "{} times{}; ShutterAngle {:.3f}, VehicleShutter {:.3f}, the byte now {}",
+              g_pgr4_photo_shutter_swaps, g_pgr4_photo_shutter_byte_on,
+              g_pgr4_photo_shutter_blur_passes,
+              g_pgr4_photo_shutter_byte_on ? " (the original: 0) BLURRED TWICE" : "",
+              BeF(base + 0x82AB40B8), BeF(base + 0x82AB40EC), base[0x82C98CA4]);
+  // The offsets drawn, in pixels of the image: six positions, so what their mean covers is 6/5 of
+  // their range. At fault over one pixel, or with one while an upscaler has its own jitter. The
+  // size the shutter divided by: 0x82A9388C, 0x82A93890.
+  const PhotoOffsets& p = g_photo_offsets;
+  const float size[2] = {float(int32_t(WheelBeU32(base + 0x82A9388Cu))),
+                         float(int32_t(WheelBeU32(base + 0x82A93890u)))};
+  float covered[2];
+  for (int i = 0; i < 2; ++i)
+    covered[i] = (p.hi[i] - p.lo[i]) * 1.2f * size[i] * 0.5f * float(p.scale);
+  const bool fault = !p.calls || covered[0] > 1.01f || covered[1] > 1.01f ||
+                     (p.upscaled && (covered[0] != 0.0f || covered[1] != 0.0f));
+  REXLOG_INFO("PGR4 photo offsets{}: {} projections, {:.3f} of the game's offset, their mean over "
+              "{:.3f} x {:.3f} pixels of the image (the game's own: {} x {}); the game's view "
+              "{:.0f}x{:.0f}, scale {}, upscaler {}",
+              fault ? " FAULT" : "", p.calls, p.share, covered[0], covered[1], p.scale, p.scale,
+              size[0], size[1], p.scale, p.upscaled ? "on" : "off");
+}
 PGR4_CADENCE(82, sub_824DC5E8)
 PGR4_CADENCE(83, sub_824FD038)
 PGR4_CADENCE(84, sub_82538EC0)
@@ -6973,10 +8042,21 @@ REX_HOOK_RAW(sub_82697550) {
 // only: the game frame it last ran in, for pgr4-native's motion blur rule (renderer.cpp
 // ApplyMotionBlurRule: the photo mode keeps the game's motion blur) and the photo mode's focus
 // (draw.cpp).
+//
+// Local change (24/12/2026, Tazz: « notre focus en vue cockpit dans le mode photo bug », « des que
+// j'ai fait une fois après ca bug et le focus fait plus rien »). That camera is the photo mode's free
+// one only: from the cockpit the photo mode keeps the view 260 (sub_827DA960, the free look), read in
+// his game while it happened. The focus's depth was then never read back, sub_824B8CE0 gave the empty
+// texel's 1408.53 m whatever was aimed at, and DLSS 5 went back after the photo's effects. The game's
+// own mark is Camera.Photo.Override (a byte at 0x82AB3E58): set by PhotoMode.Start (sub_825DF530),
+// cleared at its end (sub_825DF6C8, sub_825E0098), written by nobody else, and what its focus and its
+// effects test (sub_824BF840, sub_824BFDD8). pgr4_native_photo_any_view false: the free camera only.
+REXCVAR_DECLARE(bool, pgr4_native_photo_any_view);  // pgr4-native draw.cpp
 namespace {
 std::atomic<uint64_t> g_photo_camera_frame{0};
 }  // namespace
 bool Pgr4PhotoModeActive() {
+  if (REXCVAR_GET(pgr4_native_photo_any_view)) return (GuestLoad32(0x82AB3E58) >> 24) != 0;
   const uint64_t f = g_photo_camera_frame.load(std::memory_order_relaxed);
   return f != 0 && g_frame_no - f <= 2;
 }
@@ -7022,7 +8102,13 @@ REX_EXTERN(__imp__sub_824B8CE0);
 REX_HOOK_RAW(sub_824B8CE0) {
   __imp__sub_824B8CE0(ctx, base);
   float depth = 0.0f;
-  if (!REXCVAR_GET(pgr4_native_photo_focus_depth) || !Pgr4PhotoFocusDepth(&depth)) return;
+  if (!REXCVAR_GET(pgr4_native_photo_focus_depth)) return;
+  const uint32_t view = Be32(base, 0x82C91D00 + 496);  // the game's view mode, for the log
+  if (!Pgr4PhotoFocusDepth(&depth)) {
+    REXLOG_INFO("PGR4 photo focus FAULT: no depth read back, the game's {:.2f} m kept (view mode {}, "
+                "the photo mode {})", ctx.f1.f64, view, Pgr4PhotoModeActive() ? "on" : "off");
+    return;
+  }
   const uint32_t holder = Be32(base, 0x82C98E48);
   const uint32_t camera = holder ? Be32(base, holder + 0xC0) : 0;
   if (!camera) return;
@@ -7038,7 +8124,7 @@ REX_HOOK_RAW(sub_824B8CE0) {
   if (std::chrono::steady_clock::now() - last_log > std::chrono::seconds(1)) {
     last_log = std::chrono::steady_clock::now();
     REXLOG_INFO("PGR4 photo focus: depth {:.6f} (near {:.3f}, far {:.1f}): {:.2f} m, the game's "
-                "{:.2f} m", depth, near_plane, far_plane, ctx.f1.f64, before);
+                "{:.2f} m, view mode {}", depth, near_plane, far_plane, ctx.f1.f64, before, view);
   }
 }
 

@@ -95,6 +95,8 @@ REXCVAR_DECLARE(bool, pgr4_native_texture_hd);  // pgr4-native textures.cpp
 using pgr4::native::FLAGS_pgr4_native_texture_hd_storage_;
 REXCVAR_DECLARE(bool, pgr4_native_enhanced_reflections);  // pgr4-native shader_replace.cpp
 REXCVAR_DECLARE(int32_t, pgr4_native_details);  // pgr4-native tunables.cpp
+REXCVAR_DECLARE(bool, pgr4_crowd_all_3d);  // src/pgr4_hooks.cpp
+REXCVAR_DECLARE(int32_t, pgr4_native_car_flare);  // pgr4-native shader_replace.cpp
 REXCVAR_DECLARE(bool, pgr4_native_volumetric);  // pgr4-native volumetrics.cpp (off by default)
 REXCVAR_DECLARE(bool, pgr4_native_volumetric_effects);  // volumetrics.cpp: the launcher's choice
 REXCVAR_DECLARE(double, pgr4_native_sharpen_dlss);  // pgr4-native upscaler.cpp
@@ -321,6 +323,16 @@ enum Text : uint32_t {
   kPresetK,
   kPresetL,
   kPresetM,
+  // Local change (23/12/2026, Tazz: « pour la foule en 3d tu vas ajouter un choix dans la page graphics
+  // pour l'activer ou non »): GRAPHICS's crowd in 3D (pgr4_crowd_all_3d), off / on. Named as the other
+  // enhanced ones (Tazz: « foule en 3d doit s'appeler foule améliorée dans le menu comme les autres »).
+  kCrowd3dRow,
+  // Local change (23/12/2026, Tazz: « tu vas ajouter dans graphics un choix pour le flare sous le nom car
+  // flare effect [...] full = 1, medium = 0.75 et light = 0.5 », « avec full par défaut », « après foule
+  // améliorée »): GRAPHICS's cars' headlights' flares (pgr4_native_car_flare), kDlss5Full, kFlareMedium,
+  // kDlss5Light.
+  kCarFlareRow,
+  kFlareMedium,
   kTextCount
 };
 // IDS_OVER_A_SYSTEM_LINK_HELP (PGR4UIStrings.loc), the Multiplayer menu's system link line:
@@ -342,7 +354,7 @@ const char16_t* const kTexts[kTextCount] = {
     nullptr,  nullptr,  nullptr,  nullptr,  nullptr,  nullptr,  nullptr, nullptr,
     nullptr,  u"X2",    u"X3",    u"X4",    u"X5",    u"X6",    u"MSAA",
     u"DLSS FRAME GENERATION", u"FSR FRAME GENERATION", nullptr, u"60%", u"70%", u"80%", u"90%",
-    u"100%", u"110%", u"120%", u"130%", u"140%", u"150%", u"V1.95 (TAZZ)",
+    u"100%", u"110%", u"120%", u"130%", u"140%", u"150%", u"V1.96 (TAZZ)",
 };
 
 // The others, in each of the game's languages (the loc folders' order), every glyph one the game's
@@ -1467,6 +1479,33 @@ const char16_t* TextIn(Lang lang, Text t) {
         u"DLSS 5 在 UPSCALE 之前"};
     return kName[lang];
   }
+  // Feminine singular in French, Spanish and Italian, as kOff and kOn are there. The game's texts have no
+  // word for its crowd; every glyph checked against them (work/loc_dump/check_enhanced_crowd.py, all ok).
+  if (t == kCrowd3dRow) {
+    static constexpr const char16_t* kName[kLangCount] = {
+        u"VYLEPŠENÝ DAV",      u"VERBESSERTES PUBLIKUM", u"ENHANCED CROWD",
+        u"MULTITUD MEJORADA",  u"FOULE AMÉLIORÉE",       u"JAVÍTOTT KÖZÖNSÉG",
+        u"FOLLA MIGLIORATA",   u"高品質なギャラリー",    u"향상된 관중",
+        u"ULEPSZONY TŁUM",     u"УЛУЧШЕННАЯ ТОЛПА",      u"增强人群",
+        u"增強人群"};
+    return kName[lang];
+  }
+  // Masculine in every language, as kDlss5Full and kDlss5Light (work/loc_dump/check_car_flare.py, all ok).
+  if (t == kCarFlareRow) {
+    static constexpr const char16_t* kName[kLangCount] = {
+        u"SVIT SVĚTLOMETŮ",     u"SCHEINWERFER-EFFEKT", u"CAR FLARE EFFECT",
+        u"HALO DE LOS FAROS",   u"HALO DES PHARES",     u"FÉNYSZÓRÓK FÉNYE",
+        u"ALONE DEI FARI",      u"ヘッドライトのフレア", u"헤드라이트 플레어",
+        u"BLASK REFLEKTORÓW",   u"ОРЕОЛ ФАР",           u"车灯光晕",
+        u"車燈光環"};
+    return kName[lang];
+  }
+  if (t == kFlareMedium) {
+    static constexpr const char16_t* kName[kLangCount] = {
+        u"STŘEDNÍ", u"MITTEL", u"MEDIUM", u"MEDIO",   u"MOYEN", u"KÖZEPES", u"MEDIO",
+        u"中",      u"중간",   u"ŚREDNI", u"СРЕДНИЙ", u"中等",  u"中等"};
+    return kName[lang];
+  }
   if (t == kPresetRow) return u"PRESET";
   if (t == kPresetE) return u"E";
   if (t == kPresetK) return u"K";
@@ -1539,6 +1578,8 @@ struct Values {
   int hd = 1;      // HD textures off / on (pgr4_native_texture_hd)
   int reflect = 0;  // enhanced effects off / on (pgr4_native_enhanced_reflections)
   int details = 0;  // enhanced details: original, high, ultra, ultra+ (pgr4_native_details)
+  int crowd3d = 0;  // the crowd in 3D off / on (pgr4_crowd_all_3d)
+  int car_flare = 0;  // the cars' flares: full, medium, light (pgr4_native_car_flare)
   int volumetric = 0;  // volumetric effects off / on (pgr4_native_volumetric)
   int aspect = 0;  // index in kAspects (pgr4_render_height): auto, 16:9, 16:10, 21:9, 32:9
   int split = 0;   // split screen: horizontal / vertical (pgr4_split_side_by_side)
@@ -1627,6 +1668,8 @@ Values CurrentValues() {
   v.hd = REXCVAR_GET(pgr4_native_texture_hd) ? 1 : 0;
   v.reflect = REXCVAR_GET(pgr4_native_enhanced_reflections) ? 1 : 0;
   v.details = std::clamp(REXCVAR_GET(pgr4_native_details), 0, 3);
+  v.crowd3d = REXCVAR_GET(pgr4_crowd_all_3d) ? 1 : 0;
+  v.car_flare = std::clamp(REXCVAR_GET(pgr4_native_car_flare), 0, 2);
   v.volumetric = REXCVAR_GET(pgr4_native_volumetric) ? 1 : 0;
   v.sharp[1] = std::clamp(int(std::lround(REXCVAR_GET(pgr4_native_sharpen_dlss) * 20)), 0, 20);
   v.sharp[2] = std::clamp(int(std::lround(REXCVAR_GET(pgr4_native_sharpen_fsr) * 20)), 0, 20);
@@ -1708,6 +1751,8 @@ std::vector<Row> RowsFor(Page page, const Values& v) {
     rows.push_back({"reflect", kReflectRow, {kOffMascPlural, kOnMascPlural}, v.reflect});
     rows.push_back({"details", kDetailsRow, {kDetailOriginal, kDetailHigh, kDetailUltra, kDetailUltraPlus},
                     v.details});
+    rows.push_back({"crowd3d", kCrowd3dRow, {kOff, kOn}, v.crowd3d});
+    rows.push_back({"carflare", kCarFlareRow, {kDlss5Full, kFlareMedium, kDlss5Light}, v.car_flare});
     // Local change (21/11/2026, Tazz): the volumetric fog and lights, the overlay's checkbox
     // (pgr4_native_volumetric, read at each frame), off by default.
     // Local change (22/11/2026): only with the launcher's VOLUMETRIC EFFECTS on.
@@ -1818,6 +1863,8 @@ Values DecodePage(const std::string& digits) {
     else if (name == "hd") v.hd = d;
     else if (name == "reflect") v.reflect = d;
     else if (name == "details") v.details = d;
+    else if (name == "crowd3d") v.crowd3d = d;
+    else if (name == "carflare") v.car_flare = d;
     else if (name == "volumetric") v.volumetric = d;
     else if (name == "sharp") v.sharp[ShownKind(v)] = d;
     else if (name == "blur") v.blur = d;
@@ -2277,6 +2324,8 @@ std::string PageChanges(const Values& opened, const Values& want) {
   note("hd", opened.hd, want.hd);
   note("reflections", opened.reflect, want.reflect);
   note("details", opened.details, want.details);
+  note("crowd in 3D", opened.crowd3d, want.crowd3d);
+  note("car flares", opened.car_flare, want.car_flare);
   note("volumetric", opened.volumetric, want.volumetric);
   note("blur", opened.blur, want.blur);
   return out;
@@ -2337,6 +2386,11 @@ void ApplyPage(const Values& want, const Values& opened, bool restart = false) {
     REXCVAR_SET(pgr4_native_enhanced_reflections, want.reflect != 0);
   if (want.details != opened.details)
     REXCVAR_SET(pgr4_native_details, std::clamp(want.details, 0, 3));
+  // Read at each of the crowd's load passes (src/pgr4_hooks.cpp).
+  if (want.crowd3d != opened.crowd3d) REXCVAR_SET(pgr4_crowd_all_3d, want.crowd3d != 0);
+  // Read at each of the flares' draws (pgr4-native shader_replace.cpp LightFlareFactor).
+  if (want.car_flare != opened.car_flare)
+    REXCVAR_SET(pgr4_native_car_flare, std::clamp(want.car_flare, 0, 2));
   if (want.volumetric != opened.volumetric)
     REXCVAR_SET(pgr4_native_volumetric, want.volumetric != 0);
   // Read at each frame (pgr4-native renderer.cpp ApplyMotionBlurRule: a race and its replay).

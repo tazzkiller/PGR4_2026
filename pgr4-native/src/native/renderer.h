@@ -73,6 +73,7 @@ struct DrawPrep;
 struct DrawState;
 struct ResolveParams;
 struct ReadBackStats;
+struct RegWrite;  // local change (23/12/2026)
 struct SwapCall;
 
 // Per-frame counters of the native path (also the frame CSV's columns).
@@ -233,6 +234,8 @@ class NativeRenderer {
   void BeginFrameModules();
   // The recording half of the On* calls (on the guest thread, or the render thread).
   void ExecuteDraw(const DrawState& state, const DrawPrep* prep);
+  // Local change (23/12/2026, pgr4_native_scenery_groups): the draw if it is a copy of the last one.
+  bool ExecuteCopy(const DrawState& state, const DrawPrep& prep, const RegWrite* writes, uint32_t n);
   // The frame's camera (camera_): from the clip transform of its first depth-writing scene
   // draws, while camera_scan_ counts how many more of them to look at.
   void FindCamera(const DrawState& state);
@@ -311,6 +314,12 @@ class NativeRenderer {
   }
   void HandOver(uint8_t* base, uint32_t device);
   void TakeBack();
+  // Local change (23/12/2026): Windows' free memory, the process's and the video memory, logged at an
+  // event that changes them.
+  void LogMemory(const char* when) const;
+  // Local change (23/12/2026, pgr4_native_dlss_failure_fallback): at each frame's start, the DLSS settings
+  // that ran remembered; when NGX failed with the present ones, those taken back, or FSR without any.
+  void FollowDlssResult();
   // Upscaler switch. bind_upscaler (F7) switches the scene between MSAA and the upscaler and
   // bind_upscaler_debug (F8) its debug view, requested on the UI thread and taken at the start
   // of the next frame. The upscaler is created at its first use and kept after.
@@ -383,6 +392,12 @@ class NativeRenderer {
   // kept once made, with the settings it was made with (UpscalerSettingsKey), for the next switch.
   std::unique_ptr<Upscaler> parked_upscaler_;
   std::string parked_key_;
+  // Local change (23/12/2026, FollowDlssResult): the quality mode and preset DLSS last ran with.
+  bool dlss_ran_ = false;
+  std::string dlss_ran_mode_, dlss_ran_preset_;
+  // Local change (23/12/2026, pgr4_native_switch_free_xenos): when the plugin was asked to give its caches
+  // back (NowNs; 0 none), for the log of what came back.
+  std::atomic<uint64_t> xenos_left_ns_{0};
   // Local change: the effects over the scene (scene_effects.h).
   std::unique_ptr<SceneEffects> scene_effects_;
   std::unique_ptr<NeuralRendering> neural_;  // local change (20/12/2026): DLSS 5

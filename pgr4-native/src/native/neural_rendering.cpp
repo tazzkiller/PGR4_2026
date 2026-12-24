@@ -96,6 +96,24 @@ REXCVAR_DEFINE_BOOL(pgr4_native_dlss5_before_upscale, true, "PGR4 native",
                     "DLSS 5 on the scene at its render size, before DLSS enlarges it (cheaper with "
                     "DLSS below its native mode; what the game draws after its scene is not in it), "
                     "not on the finished image; read at each frame");
+// Local change (23/12/2026, Tazz: the photo mode's focus looking odd): on the finished image the model
+// comes after the photo mode's own effects (its motion blur 27A3898925DDCAF7, its focus
+// 63995FAA5051473E, its grain and tunnel 9EC24A9798A62466) and draws detail again where they had
+// blurred. In the photo mode only, it goes before the upscale, so before all of them; the player's
+// choice above everywhere else. Read at each frame.
+REXCVAR_DEFINE_BOOL(pgr4_native_dlss5_photo_before, true, "PGR4 native",
+                    "DLSS 5 in the photo mode: always on the scene before the upscale, so before "
+                    "the photo's blur, focus and grain, whatever pgr4_native_dlss5_before_upscale "
+                    "says (off: that setting there too)");
+// The game's view mode (its view camera's +496, pgr4_hooks.cpp sub_827D4688): 513 (0x201) from the
+// photo mode's start (PhotoMode.Start, sub_825DF530) to its end (sub_825DF6C8), its shutter's 36
+// sub-images included, where that camera is not updated. From the cockpit the photo mode has another
+// view (260): since 24/12/2026 the photo mode is the game's own mark (pgr4_native_photo_any_view,
+// src/pgr4_hooks.cpp Pgr4PhotoModeActive), which holds in the shutter too.
+extern std::atomic<uint32_t> g_pgr4_view_mode;  // draw.cpp
+constexpr uint32_t kPhotoViewMode = 513;
+REXCVAR_DECLARE(bool, pgr4_native_photo_any_view);  // draw.cpp
+bool Pgr4PhotoModeActive();
 // What the model changed, reshaped (21/12/2026, Tazz: RenoDX's options, « Oui, ajoute-les »): RenoDX's
 // look stage (MIT, its look_common.hlsli), its gains and ranges (its defaults: 1); all at 1, the pass
 // is not run. Not its bands, limits, halo suppression nor stabilizer. Read at each frame.
@@ -487,6 +505,7 @@ struct Model {
 NeuralRendering::Status g_status;
 std::atomic<bool> g_retry{false};
 std::atomic<bool> g_right_gpu{false};
+std::atomic<uint64_t> g_ran_frame{UINT64_MAX};  // RanFrame
 std::atomic<bool> g_shown{false};             // the model's image is the one shown (Alone)
 std::atomic<uint32_t> g_others[2] = {};       // CountOther: occlusion, sharpening
 
@@ -594,6 +613,10 @@ bool NeuralRendering::Alone() {
   return g_shown.load(std::memory_order_relaxed) && REXCVAR_GET(pgr4_native_dlss5_alone);
 }
 
+uint64_t NeuralRendering::RanFrame() { return g_ran_frame.load(std::memory_order_relaxed); }
+
+bool NeuralRendering::Shown() { return g_shown.load(std::memory_order_relaxed); }
+
 bool NeuralRendering::SharpeningOut() {
   return Alone() && !REXCVAR_GET(pgr4_native_dlss5_sharpen);
 }
@@ -639,7 +662,11 @@ void NeuralRendering::BeginFrame(uint64_t frame, const Upscaler* upscaler,
                                  const Resolver* resolver) {
   frame_ = frame;
   resolver_ = resolver;
-  before_ = REXCVAR_GET(pgr4_native_dlss5_before_upscale);
+  photo_ = (REXCVAR_GET(pgr4_native_photo_any_view)
+                ? ::Pgr4PhotoModeActive()
+                : g_pgr4_view_mode.load(std::memory_order_relaxed) == kPhotoViewMode) &&
+           REXCVAR_GET(pgr4_native_dlss5_photo_before);
+  before_ = photo_ || REXCVAR_GET(pgr4_native_dlss5_before_upscale);
   pass_ = 0;
   done_ = false;
   if (g_retry.exchange(false, std::memory_order_relaxed)) {
@@ -1218,6 +1245,7 @@ bool NeuralRendering::RunModel(ID3D12GraphicsCommandList* list, const Job& job, 
   }
   reset_ = false;
   applied_frame_ = frame_;
+  g_ran_frame.store(frame_, std::memory_order_relaxed);
   ++ran_;
   Note('M', 0);
   To(list, answer_, kReadAll);
@@ -1405,7 +1433,10 @@ void NeuralRendering::Running(const Job& job, int format) {
   const uint32_t gw = job.guide_width, gh = job.guide_height;
   if (!g_status.running || g_status.before != before_)
     REXLOG_INFO("PGR4 DLSS 5: running {}, image {}x{}, model {}x{}, guides {}x{}, front format {}",
-                before_ ? "before the upscale" : "on the finished image", job.width, job.height,
+                photo_    ? "before the upscale (the photo mode's place)"
+                : before_ ? "before the upscale"
+                          : "on the finished image",
+                job.width, job.height,
                 built_.width, built_.height, gw, gh, format);
   g_status.running = true;
   g_status.before = before_;

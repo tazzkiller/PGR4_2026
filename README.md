@@ -16,7 +16,8 @@ on the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) and the D3D12 rende
 - **DLSS 5** (Neural Rendering) on RTX 40 and 50 cards, with DLSS and your own `nvngx_dlssnr.dll`
   beside the game: that file is NVIDIA's and is not included.
 - **Ambient occlusion** (XeGTAO), **volumetric fog and lights**, **ENHANCED EFFECTS** and
-  **ENHANCED DETAILS** (more detail and draw distance, up to ULTRA+), optional **HD textures**.
+  **ENHANCED DETAILS** (more detail and draw distance, up to ULTRA+), **ENHANCED CROWD** (every
+  spectator near the camera in 3D), optional **HD textures**.
 - **Custom race**: 11 more race modes from the game's own events (a line of the CHEATS menu turns
   them on) and 13 more weathers.
 - **Vibration rebuilt from the game's own physics and sounds**: DualSense adaptive triggers and

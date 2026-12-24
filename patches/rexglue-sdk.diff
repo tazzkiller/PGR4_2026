@@ -6080,10 +6080,32 @@ index d639924..31c6ac4 100644
  }
  
 diff --git a/src/core/threading_win.cpp b/src/core/threading_win.cpp
-index 896dfec..3a91d69 100644
+index 896dfec..f4975ad 100644
 --- a/src/core/threading_win.cpp
 +++ b/src/core/threading_win.cpp
-@@ -209,6 +209,19 @@ class Win32Event : public Win32Handle<Event> {
+@@ -6,6 +6,7 @@
+  * @license     BSD 3-Clause License
+  */
+ 
++#include <rex/cvar.h>
+ #include <rex/platform.h>
+ #include <rex/thread.h>
+ 
+@@ -21,6 +22,13 @@ static_assert(REX_PLATFORM_WIN32, "This file is Windows-only");
+ #define LOG_LASTERROR() \
+   { spdlog::error("Win32 Error 0x{:08X} in {}(...)", GetLastError(), __FUNCTION__); }
+ 
++// pgr4: CreateThread's stack size is committed whole at once unless it is given as a reservation: every
++// guest thread took its 16 MB (XThread::Create) from the system's commit limit, and one was refused
++// (ERROR_COMMITMENT_LIMIT) with a few MB left. Reserved, the pages are committed as they are used.
++REXCVAR_DEFINE_BOOL(thread_stack_reserve, true, "Runtime",
++                    "Windows: a thread's stack size reserved, its memory taken as it is used (off: all "
++                    "of it taken when the thread is made)");
++
+ typedef HANDLE (*SetThreadDescriptionFn)(HANDLE hThread, PCWSTR lpThreadDescription);
+ 
+ namespace rex::thread {
+@@ -209,6 +217,19 @@ class Win32Event : public Win32Handle<Event> {
    explicit Win32Event(HANDLE handle) : Win32Handle(handle) {}
    ~Win32Event() override = default;
    void Set() override { SetEvent(handle_); }
@@ -6103,7 +6125,7 @@ index 896dfec..3a91d69 100644
    void Reset() override { ResetEvent(handle_); }
    void Pulse() override { PulseEvent(handle_); }
  };
-@@ -364,7 +377,8 @@ std::unique_ptr<Timer> Timer::CreateSynchronizationTimer() {
+@@ -364,7 +385,8 @@ std::unique_ptr<Timer> Timer::CreateSynchronizationTimer() {
  
  class Win32Thread : public Win32Handle<Thread> {
   public:
@@ -6113,7 +6135,7 @@ index 896dfec..3a91d69 100644
    ~Win32Thread() = default;
  
    void set_name(std::string name) override {
-@@ -372,10 +386,16 @@ class Win32Thread : public Win32Handle<Thread> {
+@@ -372,10 +394,16 @@ class Win32Thread : public Win32Handle<Thread> {
      Thread::set_name(name);
    }
  
@@ -6132,7 +6154,7 @@ index 896dfec..3a91d69 100644
  
    uint64_t affinity_mask() override {
      DWORD_PTR prev = SetThreadAffinityMask(handle_, 1);
-@@ -435,6 +455,8 @@ class Win32Thread : public Win32Handle<Thread> {
+@@ -435,6 +463,8 @@ class Win32Thread : public Win32Handle<Thread> {
  
   private:
    void AssertCallingThread() { assert_true(GetCurrentThreadId() == GetThreadId(handle_)); }
@@ -6141,6 +6163,18 @@ index 896dfec..3a91d69 100644
  };
  
  thread_local std::unique_ptr<Win32Thread> current_thread_ = nullptr;
+@@ -455,7 +485,10 @@ std::unique_ptr<Thread> Thread::Create(CreationParameters params,
+                                        std::function<void()> start_routine) {
+   auto start_data = new ThreadStartData({std::move(start_routine)});
+   HANDLE handle = CreateThread(NULL, params.stack_size, ThreadStartRoutine, start_data,
+-                               params.create_suspended ? CREATE_SUSPENDED : 0, NULL);
++                               (params.create_suspended ? CREATE_SUSPENDED : 0) |
++                                   (REXCVAR_GET(thread_stack_reserve) ? STACK_SIZE_PARAM_IS_A_RESERVATION
++                                                                      : 0),
++                               NULL);
+   if (handle) {
+     return std::make_unique<Win32Thread>(handle);
+   } else {
 diff --git a/src/core/timer_queue.cpp b/src/core/timer_queue.cpp
 index 5cfea05..d7e8c1a 100644
 --- a/src/core/timer_queue.cpp
@@ -7196,7 +7230,7 @@ index 8f2fcb0..fe1303e 100644
          }
          return 0;
 diff --git a/src/graphics/pipeline/shader/dxbc_translator.cpp b/src/graphics/pipeline/shader/dxbc_translator.cpp
-index 2c31a0e..27e0a66 100644
+index 2c31a0e..eee2cda 100644
 --- a/src/graphics/pipeline/shader/dxbc_translator.cpp
 +++ b/src/graphics/pipeline/shader/dxbc_translator.cpp
 @@ -123,6 +123,9 @@ void DxbcShaderTranslator::Reset() {
@@ -7209,7 +7243,52 @@ index 2c31a0e..27e0a66 100644
  
    system_constants_used_ = 0;
  
-@@ -770,10 +773,15 @@ void DxbcShaderTranslator::StartPixelShader() {
+@@ -582,6 +585,26 @@ void DxbcShaderTranslator::StartVertexOrDomainShader() {
+   }
+ }
+ 
++namespace {
++// Local change (pgr4 project, 23/12/2026): the pixel shaders of PGR4's 3D crowd. They address their
++// spectator's constants with its number in the draw, truncs r0.x, r3.x at their start (all eight read).
++bool IsCrowdPixelShader(uint64_t ucode_data_hash) {
++  switch (ucode_data_hash) {
++    case 0x43EFA64EF851C380ull:
++    case 0x5E054DD7F0C70610ull:
++    case 0x8441EB848B95D5DAull:
++    case 0x8BA51D54603D131Full:
++    case 0xB0902EC9101F2D3Cull:
++    case 0xBA842681C65D1D6Aull:
++    case 0xC9499F47295ECA40ull:
++    case 0xD99C71319A9947AEull:
++      return true;
++    default:
++      return false;
++  }
++}
++}  // namespace
++
+ void DxbcShaderTranslator::StartPixelShader() {
+   if (edram_rov_used_) {
+     // Load the EDRAM addresses and the coverage.
+@@ -639,6 +662,17 @@ void DxbcShaderTranslator::StartPixelShader() {
+                  : dxbc::Src::LF(0.0f));
+   }
+ 
++  // Local change (pgr4 project, 23/12/2026): a crowd's draw can hold several spectators (sub_823FE258,
++  // pgr4_crowd_groups); r3.x is the spectator's number, the whole number the vertex shader wrote at the
++  // triangle's three vertices. Interpolated with the perspective it can come out just under it, and the
++  // shader, which cuts it to a whole number, would take the constants (the light) of the spectator
++  // before. So it is put back on the whole number first. A spectator alone in its draw is number 0: the
++  // same as before.
++  if (IsCrowdPixelShader(current_shader().ucode_data_hash()) && !uses_register_dynamic_addressing &&
++      register_count() > 3 && (interpolator_mask & (UINT32_C(1) << 3)) && param_gen_interpolator != 3) {
++    a_.OpRoundNE(dxbc::Dest::R(3, 0b0001), dxbc::Src::R(3, dxbc::Src::kXXXX));
++  }
++
+   // Write the pixel parameters to the specified interpolator register
+   // (PsParamGen). The negate modified in DXBC flips the sign bit, so it can be
+   // used to write the flags.
+@@ -770,10 +804,15 @@ void DxbcShaderTranslator::StartPixelShader() {
  }
  
  void DxbcShaderTranslator::StartTranslation() {
@@ -7227,7 +7306,7 @@ index 2c31a0e..27e0a66 100644
    if (is_vertex_shader()) {
      uint32_t out_reg_index = 0;
      // Interpolators.
-@@ -903,6 +911,10 @@ void DxbcShaderTranslator::StartTranslation() {
+@@ -903,6 +942,10 @@ void DxbcShaderTranslator::StartTranslation() {
      return;
    }
  
@@ -7238,7 +7317,7 @@ index 2c31a0e..27e0a66 100644
    // Start the main loop (for jumping to labels by setting pc and continuing).
    a_.OpLoop();
    // Switch and the first label (pc == 0).
-@@ -914,8 +926,23 @@ void DxbcShaderTranslator::StartTranslation() {
+@@ -914,8 +957,23 @@ void DxbcShaderTranslator::StartTranslation() {
    }
  }
  
@@ -7264,7 +7343,7 @@ index 2c31a0e..27e0a66 100644
    dxbc::Dest temp_x_dest(dxbc::Dest::R(temp, 0b0001));
    dxbc::Src temp_x_src(dxbc::Src::R(temp, dxbc::Src::kXXXX));
  
-@@ -925,25 +952,85 @@ void DxbcShaderTranslator::CompleteVertexOrDomainShader() {
+@@ -925,25 +983,85 @@ void DxbcShaderTranslator::CompleteVertexOrDomainShader() {
    // into W. Using div rather than relaxed-precision rcp for safety.
    a_.OpAnd(temp_x_dest, flags_src, dxbc::Src::LU(kSysFlag_WNotReciprocal));
    a_.OpIf(false, temp_x_src);
@@ -7357,7 +7436,7 @@ index 2c31a0e..27e0a66 100644
  
    Modification shader_modification = GetDxbcShaderModification();
    uint32_t clip_distance_next_component = 0;
-@@ -964,19 +1051,11 @@ void DxbcShaderTranslator::CompleteVertexOrDomainShader() {
+@@ -964,19 +1082,11 @@ void DxbcShaderTranslator::CompleteVertexOrDomainShader() {
      ++ucp_clip_cull_distance_next_component_ref;
    }
  
@@ -7382,7 +7461,7 @@ index 2c31a0e..27e0a66 100644
  
    // Kill the primitive if needed - check if the shader wants to kill (bits
    // 0:30 of the vertex kill register are not zero - using `and`, not abs or
-@@ -1023,19 +1102,7 @@ void DxbcShaderTranslator::CompleteVertexOrDomainShader() {
+@@ -1023,19 +1133,7 @@ void DxbcShaderTranslator::CompleteVertexOrDomainShader() {
  
  void DxbcShaderTranslator::CompleteShaderCode() {
    if (!is_depth_only_pixel_shader_) {
@@ -7403,7 +7482,7 @@ index 2c31a0e..27e0a66 100644
  
      // Release the following system temporary values so epilogue can reuse them:
      // - system_temp_result_.
-@@ -1061,6 +1128,9 @@ void DxbcShaderTranslator::CompleteShaderCode() {
+@@ -1061,6 +1159,9 @@ void DxbcShaderTranslator::CompleteShaderCode() {
  
    // Write stage-specific epilogue.
    if (is_vertex_shader()) {
@@ -7413,7 +7492,7 @@ index 2c31a0e..27e0a66 100644
      CompleteVertexOrDomainShader();
    } else if (is_pixel_shader()) {
      CompletePixelShader();
-@@ -1331,8 +1401,10 @@ dxbc::Src DxbcShaderTranslator::LoadOperand(const InstructionOperand& operand,
+@@ -1331,8 +1432,10 @@ dxbc::Src DxbcShaderTranslator::LoadOperand(const InstructionOperand& operand,
        }
      } break;
      case InstructionStorageSource::kConstantFloat: {
@@ -7426,7 +7505,7 @@ index 2c31a0e..27e0a66 100644
        }
        const Shader::ConstantRegisterMap& constant_register_map =
            current_shader().constant_register_map();
-@@ -1347,8 +1419,10 @@ dxbc::Src DxbcShaderTranslator::LoadOperand(const InstructionOperand& operand,
+@@ -1347,8 +1450,10 @@ dxbc::Src DxbcShaderTranslator::LoadOperand(const InstructionOperand& operand,
        } else {
          assert_true(constant_register_map.float_dynamic_addressing);
        }
@@ -7439,7 +7518,7 @@ index 2c31a0e..27e0a66 100644
      } break;
      default:
        assert_unhandled_case(operand.storage_source);
-@@ -1376,6 +1450,12 @@ void DxbcShaderTranslator::StoreResult(const InstructionResult& result, const dx
+@@ -1376,6 +1481,12 @@ void DxbcShaderTranslator::StoreResult(const InstructionResult& result, const dx
      return;
    }
  
@@ -7452,7 +7531,7 @@ index 2c31a0e..27e0a66 100644
    // Get the destination address and type.
    dxbc::Dest dest(dxbc::Dest::Null());
    bool is_clamped = result.is_clamped;
-@@ -1982,7 +2062,16 @@ const DxbcShaderTranslator::SystemConstantRdef DxbcShaderTranslator::system_cons
+@@ -1982,7 +2093,16 @@ const DxbcShaderTranslator::SystemConstantRdef DxbcShaderTranslator::system_cons
      {"xe_edram_rt_blend_factors_ops", ShaderRdefTypeIndex::kUint4, sizeof(uint32_t) * 4},
  
      {"xe_edram_blend_constant", ShaderRdefTypeIndex::kFloat4, sizeof(float) * 4},
@@ -7469,7 +7548,7 @@ index 2c31a0e..27e0a66 100644
  
  void DxbcShaderTranslator::WriteResourceDefinition() {
    // Because of shader_object_.resize(), pointers can't be kept persistently
-@@ -2081,6 +2170,14 @@ void DxbcShaderTranslator::WriteResourceDefinition() {
+@@ -2081,6 +2201,14 @@ void DxbcShaderTranslator::WriteResourceDefinition() {
    if (cbuffer_index_descriptor_indices_ != kBindingIndexUnallocated) {
      name_ptr += dxbc::AppendAlignedString(shader_object_, "xe_descriptor_indices");
    }
@@ -7484,7 +7563,7 @@ index 2c31a0e..27e0a66 100644
  
    // System constants.
    uint32_t constant_position_dwords_system = uint32_t(shader_object_.size());
-@@ -2192,6 +2289,39 @@ void DxbcShaderTranslator::WriteResourceDefinition() {
+@@ -2192,6 +2320,39 @@ void DxbcShaderTranslator::WriteResourceDefinition() {
      constant_descriptor_indices.start_sampler = UINT32_MAX;
    }
  
@@ -7524,7 +7603,7 @@ index 2c31a0e..27e0a66 100644
    // ***************************************************************************
    // Constant buffers
    // ***************************************************************************
-@@ -2218,6 +2348,14 @@ void DxbcShaderTranslator::WriteResourceDefinition() {
+@@ -2218,6 +2379,14 @@ void DxbcShaderTranslator::WriteResourceDefinition() {
    if (cbuffer_index_descriptor_indices_ != kBindingIndexUnallocated) {
      name_ptr += dxbc::AppendAlignedString(shader_object_, "xe_descriptor_indices_cbuffer");
    }
@@ -7539,7 +7618,7 @@ index 2c31a0e..27e0a66 100644
  
    // All the constant buffers, sorted by their binding index.
    uint32_t cbuffers_position_dwords = uint32_t(shader_object_.size());
-@@ -2263,6 +2401,18 @@ void DxbcShaderTranslator::WriteResourceDefinition() {
+@@ -2263,6 +2432,18 @@ void DxbcShaderTranslator::WriteResourceDefinition() {
              (constant_position_dwords_descriptor_indices - blob_position_dwords) * sizeof(uint32_t);
          cbuffer.size_vector_aligned_bytes =
              sizeof(uint32_t) * rex::align(GetBindlessResourceCount(), uint32_t(4));
@@ -7558,7 +7637,7 @@ index 2c31a0e..27e0a66 100644
        } else {
          assert_unhandled_case(i);
        }
-@@ -2479,6 +2629,12 @@ void DxbcShaderTranslator::WriteResourceDefinition() {
+@@ -2479,6 +2660,12 @@ void DxbcShaderTranslator::WriteResourceDefinition() {
        } else if (i == cbuffer_index_descriptor_indices_) {
          cbuffer.name_ptr = cbuffer_name_ptr_descriptor_indices;
          cbuffer.bind_point = uint32_t(CbufferRegister::kDescriptorIndices);
@@ -7571,7 +7650,7 @@ index 2c31a0e..27e0a66 100644
        } else {
          assert_unhandled_case(i);
        }
-@@ -2579,7 +2735,7 @@ void DxbcShaderTranslator::WriteInputSignature() {
+@@ -2579,7 +2766,7 @@ void DxbcShaderTranslator::WriteInputSignature() {
      // Intepolators (TEXCOORD#).
      size_t interpolator_position = shader_object_.size();
      uint32_t interpolator_mask = GetModificationInterpolatorMask();
@@ -7580,7 +7659,7 @@ index 2c31a0e..27e0a66 100644
      shader_object_.resize(shader_object_.size() + interpolator_count * kParameterDwords);
      parameter_count += interpolator_count;
      {
-@@ -2598,6 +2754,18 @@ void DxbcShaderTranslator::WriteInputSignature() {
+@@ -2598,6 +2785,18 @@ void DxbcShaderTranslator::WriteInputSignature() {
          interpolator.always_reads_mask = interpolator_index < register_count() ? 0b1111 : 0b0000;
          ++used_interpolator_index;
        }
@@ -7599,7 +7678,7 @@ index 2c31a0e..27e0a66 100644
      }
  
      // Point coordinates for PsParamGen (XESPRITETEXCOORD).
-@@ -2825,7 +2993,7 @@ void DxbcShaderTranslator::WriteOutputSignature() {
+@@ -2825,7 +3024,7 @@ void DxbcShaderTranslator::WriteOutputSignature() {
    if (is_vertex_shader()) {
      // Intepolators (TEXCOORD#).
      size_t interpolator_position = shader_object_.size();
@@ -7608,7 +7687,7 @@ index 2c31a0e..27e0a66 100644
      shader_object_.resize(shader_object_.size() + interpolator_count * kParameterDwords);
      parameter_count += interpolator_count;
      {
-@@ -2969,8 +3137,11 @@ void DxbcShaderTranslator::WriteOutputSignature() {
+@@ -2969,8 +3168,11 @@ void DxbcShaderTranslator::WriteOutputSignature() {
  
        // Color render targets (SV_Target#).
        size_t target_position = SIZE_MAX;
@@ -7622,7 +7701,7 @@ index 2c31a0e..27e0a66 100644
          target_position = shader_object_.size();
          shader_object_.resize(shader_object_.size() +
                                color_targets_written_count * kParameterDwords);
-@@ -2988,6 +3159,20 @@ void DxbcShaderTranslator::WriteOutputSignature() {
+@@ -2988,6 +3190,20 @@ void DxbcShaderTranslator::WriteOutputSignature() {
            target.register_index = i;
            target.mask = 0b1111;
          }
@@ -7643,7 +7722,7 @@ index 2c31a0e..27e0a66 100644
        }
  
        // Coverage output for alpha to mask (SV_Coverage).
-@@ -3133,6 +3318,17 @@ void DxbcShaderTranslator::WriteShaderCode() {
+@@ -3133,6 +3349,17 @@ void DxbcShaderTranslator::WriteShaderCode() {
                                  ? dxbc::ConstantBufferAccessPattern::kDynamicIndexed
                                  : dxbc::ConstantBufferAccessPattern::kImmediateIndexed);
    }
@@ -7661,7 +7740,7 @@ index 2c31a0e..27e0a66 100644
    if (cbuffer_index_system_constants_ != kBindingIndexUnallocated) {
      ao_.OpDclConstantBuffer(dxbc::Src::CB(dxbc::Src::Dcl, cbuffer_index_system_constants_,
                                            uint32_t(CbufferRegister::kSystemConstants),
-@@ -3145,6 +3341,12 @@ void DxbcShaderTranslator::WriteShaderCode() {
+@@ -3145,6 +3372,12 @@ void DxbcShaderTranslator::WriteShaderCode() {
                                            uint32_t(CbufferRegister::kFetchConstants)),
                              48);
    }
@@ -7674,7 +7753,7 @@ index 2c31a0e..27e0a66 100644
    if (cbuffer_index_descriptor_indices_ != kBindingIndexUnallocated) {
      assert_not_zero(GetBindlessResourceCount());
      ao_.OpDclConstantBuffer(dxbc::Src::CB(dxbc::Src::Dcl, cbuffer_index_descriptor_indices_,
-@@ -3272,7 +3474,7 @@ void DxbcShaderTranslator::WriteShaderCode() {
+@@ -3272,7 +3505,7 @@ void DxbcShaderTranslator::WriteShaderCode() {
        }
      }
      // Interpolator output.
@@ -7683,7 +7762,7 @@ index 2c31a0e..27e0a66 100644
      for (uint32_t i = 0; i < interpolator_count; ++i) {
        ao_.OpDclOutput(dxbc::Dest::O(out_reg_vs_interpolators_ + i));
      }
-@@ -3323,6 +3525,14 @@ void DxbcShaderTranslator::WriteShaderCode() {
+@@ -3323,6 +3556,14 @@ void DxbcShaderTranslator::WriteShaderCode() {
            dxbc::Dest::V1D(interpolator_register_index));
        ++interpolator_register_index;
      }
@@ -7698,7 +7777,7 @@ index 2c31a0e..27e0a66 100644
      if (in_reg_ps_point_coordinates_ != UINT32_MAX) {
        // Point coordinates input.
        ao_.OpDclInputPS(dxbc::InterpolationMode::kLinear,
-@@ -3371,6 +3581,12 @@ void DxbcShaderTranslator::WriteShaderCode() {
+@@ -3371,6 +3612,12 @@ void DxbcShaderTranslator::WriteShaderCode() {
            ao_.OpDclOutput(dxbc::Dest::O(i));
          }
        }
@@ -13140,6 +13219,110 @@ index 5709e6d..0b94c3f 100644
      path = path.substr(4);  // Strip the full qualifier
    }
  
+diff --git a/src/kernel/xboxkrnl/xboxkrnl_xconfig.cpp b/src/kernel/xboxkrnl/xboxkrnl_xconfig.cpp
+index f4ad126..e6a0250 100644
+--- a/src/kernel/xboxkrnl/xboxkrnl_xconfig.cpp
++++ b/src/kernel/xboxkrnl/xboxkrnl_xconfig.cpp
+@@ -21,9 +21,67 @@
+ #include <rex/system/kernel_state.h>
+ #include <rex/system/user_module.h>
+ #include <rex/system/xtypes.h>
++#include <rex/platform.h>
++
++#if REX_PLATFORM_WIN32
++#include <windows.h>
++#endif
++
++// Local change (pgr4 project, 23/12/2026): the time zone settings were always 0 (UTC), and a game
++// dated its files (PGR4's photos and replays) in UTC. Read at each call.
++REXCVAR_DEFINE_BOOL(user_time_zone, true, "Kernel",
++                    "The console's time zone is this computer's (false: UTC)");
+ 
+ namespace rex::kernel::xboxkrnl {
+ 
++namespace {
++// Local change (23/12/2026): the console's settings 1 to 7 from this computer's time zone. A date
++// is four bytes: month, day (the occurrence in the month), day of the week, hour, as the XDK's
++// GetTimeZoneInformation reads them (PGR4 TU2 sub_826BD5F0). The names (2, 3) stay empty.
++struct ConsoleTimeZone {
++  int32_t bias = 0, std_bias = 0, dlt_bias = 0;  // minutes; UTC = local time + bias
++  uint8_t std_date[4] = {}, dlt_date[4] = {};
++};
++ConsoleTimeZone ReadTimeZone() {
++  ConsoleTimeZone z;
++#if REX_PLATFORM_WIN32
++  if (!REXCVAR_GET(user_time_zone)) return z;
++  TIME_ZONE_INFORMATION w = {};
++  const DWORD id = GetTimeZoneInformation(&w);
++  if (id == TIME_ZONE_ID_INVALID) return z;
++  z.bias = w.Bias;
++  if (w.StandardDate.wMonth && w.DaylightDate.wMonth && !w.StandardDate.wYear &&
++      !w.DaylightDate.wYear) {
++    const auto date = [](const SYSTEMTIME& t, uint8_t* out) {
++      out[0] = uint8_t(t.wMonth);
++      out[1] = uint8_t(t.wDay);
++      out[2] = uint8_t(t.wDayOfWeek);
++      out[3] = uint8_t(t.wHour);
++    };
++    date(w.StandardDate, z.std_date);
++    date(w.DaylightDate, z.dlt_date);
++    z.std_bias = w.StandardBias;
++    z.dlt_bias = w.DaylightBias;
++  } else {
++    // No change in the year, or one the console's dates cannot tell (a given year's): the
++    // difference in force now.
++    if (id == TIME_ZONE_ID_STANDARD) z.bias += w.StandardBias;
++    if (id == TIME_ZONE_ID_DAYLIGHT) z.bias += w.DaylightBias;
++  }
++  static bool logged = false;
++  if (!logged) {
++    logged = true;
++    REXKRNL_INFO("Time zone given to the game: bias {} min, standard {} from {}/{}/{} {} h, daylight "
++                 "{} from {}/{}/{} {} h (Windows: id {}, bias {})",
++                 z.bias, z.std_bias, z.std_date[0], z.std_date[1], z.std_date[2], z.std_date[3],
++                 z.dlt_bias, z.dlt_date[0], z.dlt_date[1], z.dlt_date[2], z.dlt_date[3], uint32_t(id),
++                 w.Bias);
++  }
++#endif
++  return z;
++}
++}  // namespace
++
+ X_STATUS xeExGetXConfigSetting(uint16_t category, uint16_t setting, void* buffer,
+                                uint16_t buffer_size, uint16_t* required_size) {
+   uint16_t setting_size = 0;
+@@ -49,15 +107,29 @@ X_STATUS xeExGetXConfigSetting(uint16_t category, uint16_t setting, void* buffer
+       // XCONFIG_USER_CATEGORY
+       switch (setting) {
+         case 0x0001:  // XCONFIG_USER_TIME_ZONE_BIAS
++          setting_size = 4;
++          memory::store_and_swap<uint32_t>(value, uint32_t(ReadTimeZone().bias));
++          break;
+         case 0x0002:  // XCONFIG_USER_TIME_ZONE_STD_NAME
+         case 0x0003:  // XCONFIG_USER_TIME_ZONE_DLT_NAME
++          setting_size = 4;
++          memory::store_and_swap<uint32_t>(value, 0);
++          break;
+         case 0x0004:  // XCONFIG_USER_TIME_ZONE_STD_DATE
++          setting_size = 4;
++          std::memcpy(value, ReadTimeZone().std_date, 4);
++          break;
+         case 0x0005:  // XCONFIG_USER_TIME_ZONE_DLT_DATE
++          setting_size = 4;
++          std::memcpy(value, ReadTimeZone().dlt_date, 4);
++          break;
+         case 0x0006:  // XCONFIG_USER_TIME_ZONE_STD_BIAS
++          setting_size = 4;
++          memory::store_and_swap<uint32_t>(value, uint32_t(ReadTimeZone().std_bias));
++          break;
+         case 0x0007:  // XCONFIG_USER_TIME_ZONE_DLT_BIAS
+           setting_size = 4;
+-          // TODO(benvanik): get this value.
+-          memory::store_and_swap<uint32_t>(value, 0);
++          memory::store_and_swap<uint32_t>(value, uint32_t(ReadTimeZone().dlt_bias));
+           break;
+         case 0x0009:  // XCONFIG_USER_LANGUAGE
+           setting_size = 4;
 diff --git a/src/rexglue/CMakeLists.txt b/src/rexglue/CMakeLists.txt
 index cdb9b9f..ac695e4 100644
 --- a/src/rexglue/CMakeLists.txt

@@ -144,7 +144,8 @@ class ShaderReplacer {
   bool Has(uint64_t hash) const {
     return enabled_ && !files_.empty() && files_.count(hash) &&
            (reflections_ || !reflection_files_.count(hash)) &&
-           (decal_light_off_ || !decal_files_.count(hash));
+           (decal_light_off_ || !decal_files_.count(hash)) &&
+           (dof_scale_taps_ || !dof_files_.count(hash));
   }
 
  private:
@@ -174,6 +175,10 @@ class ShaderReplacer {
   // (pgr4_native_decal_light_off; their files name pgr4_decal_light), used only while it is on.
   bool decal_light_off_ = false;
   std::unordered_set<uint64_t> decal_files_;
+  // Local change (23/12/2026): the depth of field's taps at the draw resolution scale
+  // (pgr4_native_dof_scale_taps; its file names pgr4_dof_scale_taps), used only while it is on.
+  bool dof_scale_taps_ = true;
+  std::unordered_set<uint64_t> dof_files_;
   // Local change (20/12/2026): pgr4_native_replace_param_gen as last applied (the workers' threads
   // read it too, in Compile).
   std::atomic<bool> param_gen_{true};

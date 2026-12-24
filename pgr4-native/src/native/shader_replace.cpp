@@ -79,6 +79,14 @@ REXCVAR_DEFINE_BOOL(pgr4_native_replace_interpolators, true, "PGR4 native",
 REXCVAR_DEFINE_BOOL(pgr4_native_decal_light_off, false, "PGR4 native",
                     "The painted lines' and start line's baked area light left out (it vibrated "
                     "on them in motion): the scenery shader's decals only");
+// Local change (23/12/2026, Tazz: « j'ai l'impression qu'il fait des trucs bizarre », the photo
+// mode's focus): the game's depth of field (63995FAA5051473E.ps.hlsl) with each of its five taps
+// over one of the game's texels at the draw resolution scale (N x N samples), as the game's sample
+// of its own 1280x720 image; off: the game's shader, one host texel a tap. Read at each frame.
+REXCVAR_DEFINE_BOOL(pgr4_native_dof_scale_taps, true, "PGR4 native",
+                    "The photo mode's focus: each tap over one of the game's texels at the "
+                    "resolution scale, as at the scale 1 (off: the game's shader, one host texel a "
+                    "tap)");
 REXCVAR_DECLARE(bool, pgr4_native_precompile);  // draw.cpp
 REXCVAR_DECLARE(bool, pgr4_native_volumetric);  // volumetrics.cpp: the light flares' tunings
 REXCVAR_DEFINE_BOOL(pgr4_native_enhanced_reflections, true, "PGR4 native",
@@ -186,12 +194,30 @@ REXCVAR_DEFINE_BOOL(pgr4_native_tune_flare_with_volumetric, true, "PGR4 native",
 // on: their own tunings, 0.5 (Tazz, 21/11/2026, from a sheet of 1.0, 0.75, 0.5 and 0.35 on the same
 // photo mode frame; 0.75 in V1.51, back to 0.5 the same day, Tazz: « remets 0.5 »; settings
 // version 9), and the game's halo. Without the volumetric fog, V1.45's (0.75, Tazz's choice of
-// 31/10/2026). pgr4_native_tune_flare_car_apart off: the scenery's tunings for them too (as before).
-REXCVAR_DEFINE_DOUBLE(pgr4_native_tune_flare_car, 0.5, "PGR4 native",
-                      "The cars' flares (headlights) with the volumetric fog, 1 the game's (kFlareCar)");
+// 31/10/2026). Since 23/12/2026 the game's own, 1, in every case (Tazz: « tu mettras les valeurs des
+// flares des phares à 1 partout »; settings version 21), the player's choice in GRAPHICS over them
+// (pgr4_native_car_flare). pgr4_native_tune_flare_car_apart off: the scenery's tunings for them too.
+REXCVAR_DEFINE_DOUBLE(pgr4_native_tune_flare_car, 1.0, "PGR4 native",
+                      "The cars' flares (headlights) with the volumetric fog, 1 the game's");
 REXCVAR_DEFINE_DOUBLE(pgr4_native_tune_flare_car_halo, 1.0, "PGR4 native",
-                      "The cars' flares' blurred glow with the volumetric fog, 1 the game's "
-                      "(kFlareCarHalo)");
+                      "The cars' flares' blurred glow with the volumetric fog, 1 the game's");
+// Local change (23/12/2026, Tazz: a line of its own without the volumetric fog too): the full size
+// ones then; their glow stays the game's.
+REXCVAR_DEFINE_DOUBLE(pgr4_native_tune_flare_car_no_fog, 1.0, "PGR4 native",
+                      "The cars' flares (headlights) without the volumetric fog, 1 the game's");
+// Local change (23/12/2026, Tazz: with DLSS 5 they all but disappear, 1 by default): the full size ones
+// while its image is the one shown (NeuralRendering::Shown), with and without the volumetric fog.
+REXCVAR_DEFINE_DOUBLE(pgr4_native_tune_flare_car_dlss5, 1.0, "PGR4 native",
+                      "With DLSS 5 and the volumetric fog, the cars' flares (headlights), 1 the "
+                      "game's");
+REXCVAR_DEFINE_DOUBLE(pgr4_native_tune_flare_car_dlss5_no_fog, 1.0, "PGR4 native",
+                      "With DLSS 5, the cars' flares (headlights) without the volumetric fog, 1 the "
+                      "game's");
+// Local change (23/12/2026, Tazz): GRAPHICS's CAR FLARE EFFECT, FULL 1, MEDIUM 0.75, LIGHT 0.5, times
+// the four above (the full size ones); read at each of their draws (LightFlareFactor), nothing compiled.
+REXCVAR_DEFINE_INT32(pgr4_native_car_flare, 0, "PGR4 native",
+                     "The cars' headlights' flares (GRAPHICS): 0 full (the game's), 1 medium (0.75), "
+                     "2 light (0.5)");
 REXCVAR_DEFINE_BOOL(pgr4_native_tune_flare_car_apart, true, "PGR4 native",
                     "The cars' flares with their own tunings (pgr4_native_tune_flare_car); off: the "
                     "scenery's");
@@ -387,6 +413,26 @@ uint32_t DrawResolutionScale();  // render_targets.h
 bool EnhancedReflections() {
   return REXCVAR_GET(pgr4_native_enhanced_reflections) && !OriginalLook();
 }
+// Local change (23/12/2026): the light flares' factor given with their draw (draw.cpp, pgr4_dirt.z): 0
+// those compiled in (kFlare, kFlareHalo), otherwise 1 more than the factor. `car` a car's, `full` the full
+// size sprite (not the 320 pixel wide pass, blurred into the glow), `dlss5` DLSS 5's image the one shown.
+float LightFlareFactor(bool car, bool full, bool dlss5) {
+  // With ENHANCED EFFECTS off, the game's own (1) but for GRAPHICS's choice: the game's shader drew them
+  // then (its file was one of reflection_files_), and that choice had nothing to act on.
+  const bool ours = EnhancedReflections();
+  if (!car) return ours ? 0.0f : 2.0f;
+  const bool apart = REXCVAR_GET(pgr4_native_tune_flare_car_apart);
+  if (ours && !apart) return 0.0f;
+  const bool fog = REXCVAR_GET(pgr4_native_volumetric);
+  if (!full) return ours && fog ? float(1.0 + REXCVAR_GET(pgr4_native_tune_flare_car_halo)) : 2.0f;
+  const int32_t choice = REXCVAR_GET(pgr4_native_car_flare);
+  const double chosen = choice <= 0 ? 1.0 : choice == 1 ? 0.75 : 0.5;
+  if (!ours) return float(1.0 + chosen);
+  return float(1.0 + chosen * (dlss5 ? (fog ? REXCVAR_GET(pgr4_native_tune_flare_car_dlss5)
+                                            : REXCVAR_GET(pgr4_native_tune_flare_car_dlss5_no_fog))
+                                     : (fog ? REXCVAR_GET(pgr4_native_tune_flare_car)
+                                            : REXCVAR_GET(pgr4_native_tune_flare_car_no_fog))));
+}
 namespace {
 
 // The hooks' tunings as #defines (the pgr4_native_tune_* cvars).
@@ -454,18 +500,12 @@ std::string ShaderTuningDefines() {
       !REXCVAR_GET(pgr4_native_tune_flare_with_volumetric) || REXCVAR_GET(pgr4_native_volumetric);
   const double flare_k = tuned ? REXCVAR_GET(pgr4_native_tune_flare) : 0.75;
   const double flare_halo = tuned ? REXCVAR_GET(pgr4_native_tune_flare_halo) : 1.0;
-  // The cars' (pgr4_dirt.z): their own with the volumetric fog, V1.45's without it.
-  const bool car_apart = REXCVAR_GET(pgr4_native_tune_flare_car_apart);
-  const bool car_tuned = REXCVAR_GET(pgr4_native_volumetric);
-  const double car_k =
-      !car_apart ? flare_k : car_tuned ? REXCVAR_GET(pgr4_native_tune_flare_car) : 0.75;
-  const double car_halo =
-      !car_apart ? flare_halo : car_tuned ? REXCVAR_GET(pgr4_native_tune_flare_car_halo) : 1.0;
-  char flare[256];
+  // The cars' are not here (LightFlareFactor): this text is in every replaced shader's source, so that a
+  // value changed in it has them all compiled again at the next start.
+  char flare[128];
   std::snprintf(flare, sizeof(flare),
-                "#define PGR4_TUNE_kFlare %.6f\n#define PGR4_TUNE_kFlareHalo %.6f\n"
-                "#define PGR4_TUNE_kFlareCar %.6f\n#define PGR4_TUNE_kFlareCarHalo %.6f\n",
-                flare_k, flare_halo, car_k, car_halo);
+                "#define PGR4_TUNE_kFlare %.6f\n#define PGR4_TUNE_kFlareHalo %.6f\n", flare_k,
+                flare_halo);
   const std::string defines = std::string(text) + flare;
   return live ? defines + "#define PGR4_WATER_LIVE 1\n" : defines;
 }
@@ -975,6 +1015,7 @@ void ShaderReplacer::Initialize() {
   files_ = std::move(files);
   reflections_ = EnhancedReflections();
   decal_light_off_ = REXCVAR_GET(pgr4_native_decal_light_off) && !OriginalLook();
+  dof_scale_taps_ = REXCVAR_GET(pgr4_native_dof_scale_taps);
   param_gen_ = REXCVAR_GET(pgr4_native_replace_param_gen);
   interpolators_ = REXCVAR_GET(pgr4_native_replace_interpolators);
   ClassifyFiles();
@@ -994,7 +1035,7 @@ size_t ShaderReplacer::CachedCount() const {
 
 uint64_t ShaderReplacer::ContentStamp() {
   std::vector<std::pair<uint64_t, int64_t>> files;
-  bool enabled, decal_light_off;
+  bool enabled, decal_light_off, dof_scale_taps;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     files.reserve(files_.size());
@@ -1002,10 +1043,12 @@ uint64_t ShaderReplacer::ContentStamp() {
       files.emplace_back(hash, int64_t(time.time_since_epoch().count()));
     enabled = enabled_;
     decal_light_off = decal_light_off_;
+    dof_scale_taps = dof_scale_taps_;
   }
   std::sort(files.begin(), files.end());
   const uint64_t h = XXH3_64bits(files.data(), files.size() * sizeof(files[0]));
   const std::string rest = TuningDefines() + (enabled ? "|on" : "|off") + (decal_light_off ? "|decal" : "") +
+                           (dof_scale_taps ? "" : "|no_dof_taps") +
                            (param_gen_ ? "" : "|no_param_gen") +
                            (interpolators_ ? "" : "|interpolators_by_rank");
   return XXH3_64bits_withSeed(rest.data(), rest.size(), h);
@@ -1013,7 +1056,7 @@ uint64_t ShaderReplacer::ContentStamp() {
 
 std::vector<std::pair<std::string, std::string>> ShaderReplacer::ContentStampParts() {
   std::vector<std::pair<uint64_t, int64_t>> files;
-  bool enabled, decal_light_off;
+  bool enabled, decal_light_off, dof_scale_taps;
   {
     std::lock_guard<std::mutex> lock(mutex_);
     files.reserve(files_.size());
@@ -1021,6 +1064,7 @@ std::vector<std::pair<std::string, std::string>> ShaderReplacer::ContentStampPar
       files.emplace_back(hash, int64_t(time.time_since_epoch().count()));
     enabled = enabled_;
     decal_light_off = decal_light_off_;
+    dof_scale_taps = dof_scale_taps_;
   }
   std::sort(files.begin(), files.end());
   std::vector<std::pair<std::string, std::string>> parts;
@@ -1028,6 +1072,7 @@ std::vector<std::pair<std::string, std::string>> ShaderReplacer::ContentStampPar
   parts.emplace_back("tunings", TuningDefines());
   parts.emplace_back("replacements", enabled ? "on" : "off");
   parts.emplace_back("decal_light_off", decal_light_off ? "1" : "0");
+  parts.emplace_back("dof_scale_taps", dof_scale_taps ? "1" : "0");
   parts.emplace_back("param_gen", param_gen_ ? "1" : "0");
   parts.emplace_back("interpolators", interpolators_ ? "1" : "0");
   for (const auto& [hash, time] : files)
@@ -1038,6 +1083,7 @@ std::vector<std::pair<std::string, std::string>> ShaderReplacer::ContentStampPar
 void ShaderReplacer::ClassifyFiles() {
   reflection_files_.clear();
   decal_files_.clear();
+  dof_files_.clear();
   fog_volume_files_.clear();
   fog_shader_files_.clear();
   shadow_blend_files_.clear();  // local change (24/11/2026)
@@ -1048,11 +1094,15 @@ void ShaderReplacer::ClassifyFiles() {
     std::ifstream in(dir_ / name);
     const std::string text((std::istreambuf_iterator<char>(in)), {});
     // The cars' exterior mirrors' (DE108A45B02E2681, supersampled) are theirs too.
-    if (hash == 0xDE108A45B02E2681ull || text.find("car_") != std::string::npos ||
-        text.find("water_hooks.hlsli") != std::string::npos ||
-        text.find("road_reflect_hooks.hlsli") != std::string::npos)
+    // Not the light flares' (AB2BD72DF7FE8E7A, whose text has "car_"): theirs with ENHANCED EFFECTS off
+    // too, all the game's but GRAPHICS's CAR FLARE EFFECT (LightFlareFactor, 23/12/2026).
+    if (hash != 0xAB2BD72DF7FE8E7Aull &&
+        (hash == 0xDE108A45B02E2681ull || text.find("car_") != std::string::npos ||
+         text.find("water_hooks.hlsli") != std::string::npos ||
+         text.find("road_reflect_hooks.hlsli") != std::string::npos))
       reflection_files_.insert(hash);
     if (text.find("pgr4_decal_light") != std::string::npos) decal_files_.insert(hash);
+    if (text.find("pgr4_dof_scale_taps") != std::string::npos) dof_files_.insert(hash);
     if (text.find("fog_volume_hooks.hlsli") != std::string::npos) fog_volume_files_.insert(hash);
     if (text.find("XeFog") != std::string::npos) fog_shader_files_.insert(hash);
     if (text.find("PGR4_SHADOW_BLEND") != std::string::npos) shadow_blend_files_.insert(hash);
@@ -1111,9 +1161,7 @@ void ShaderReplacer::Poll() {
       // The light flares (AB2BD72DF7FE8E7A.ps.hlsl).
       const bool flares =
           value(tuning_wanted_, "kFlare ") != value(tuning_, "kFlare ") ||
-          value(tuning_wanted_, "kFlareHalo ") != value(tuning_, "kFlareHalo ") ||
-          value(tuning_wanted_, "kFlareCar ") != value(tuning_, "kFlareCar ") ||
-          value(tuning_wanted_, "kFlareCarHalo ") != value(tuning_, "kFlareCarHalo ");
+          value(tuning_wanted_, "kFlareHalo ") != value(tuning_, "kFlareHalo ");
       std::lock_guard<std::mutex> lock(mutex_);
       tuning_ = tuning_wanted_;
       uint32_t queued = 0, stale = 0;
@@ -1159,14 +1207,16 @@ void ShaderReplacer::Poll() {
   if (const bool enabled = REXCVAR_GET(pgr4_native_shader_replace) && !OriginalLook(),
       reflections = EnhancedReflections(),
       decal_off = REXCVAR_GET(pgr4_native_decal_light_off) && !OriginalLook(),
+      dof_taps = REXCVAR_GET(pgr4_native_dof_scale_taps),
       param_gen = REXCVAR_GET(pgr4_native_replace_param_gen),
       interpolators = REXCVAR_GET(pgr4_native_replace_interpolators);
       enabled != enabled_ || reflections != reflections_ || decal_off != decal_light_off_ ||
-      param_gen != param_gen_ || interpolators != interpolators_) {
+      dof_taps != dof_scale_taps_ || param_gen != param_gen_ || interpolators != interpolators_) {
     std::lock_guard<std::mutex> lock(mutex_);
     enabled_ = enabled;
     reflections_ = reflections;
     decal_light_off_ = decal_off;
+    dof_scale_taps_ = dof_taps;
     param_gen_ = param_gen;
     interpolators_ = interpolators;
     for (auto& [translation, code] : compiled_) retired_.push_back(std::move(code));
@@ -1174,9 +1224,10 @@ void ShaderReplacer::Poll() {
     ++files_epoch_;
     generation_.fetch_add(1, std::memory_order_acq_rel);
     REXLOG_INFO("PGR4 native shaders: replacements {}, enhanced reflections {}, the face's side {}, "
-                "interpolators by {}",
+                "interpolators by {}, the focus's taps {}",
                 enabled ? "on" : "off", reflections ? "on" : "off", param_gen ? "given" : "off",
-                interpolators ? "register" : "rank");
+                interpolators ? "register" : "rank",
+                dof_taps ? "at the resolution scale" : "the game's");
     return;
   }
   if (!enabled_ || ++poll_ < kPollFrames) return;
@@ -1214,6 +1265,7 @@ bool ShaderReplacer::Prefetch(const DxbcShader::Translation& translation, bool f
     if (!enabled_ || files_.empty() || !files_.count(hash)) return false;
     if (!reflections_ && reflection_files_.count(hash)) return false;
     if (!decal_light_off_ && decal_files_.count(hash)) return false;
+    if (!dof_scale_taps_ && dof_files_.count(hash)) return false;
     if (fog_variant && !fog_shader_files_.count(hash)) return false;
   }
   Get(translation);
@@ -1227,6 +1279,7 @@ const std::vector<uint8_t>* ShaderReplacer::Get(const DxbcShader::Translation& t
     if (!enabled_ || !files_.count(hash)) return nullptr;
     if (!reflections_ && reflection_files_.count(hash)) return nullptr;
     if (!decal_light_off_ && decal_files_.count(hash)) return nullptr;
+    if (!dof_scale_taps_ && dof_files_.count(hash)) return nullptr;
     auto it = compiled_.find(&translation);
     if (it != compiled_.end()) return it->second->empty() ? nullptr : it->second.get();
     if (pending_.count(&translation)) return nullptr;

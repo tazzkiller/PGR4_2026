@@ -33,6 +33,7 @@
 #include <optional>
 #include <utility>
 #include <vector>
+#include <string>
 
 namespace pgr4::native {
 
@@ -112,6 +113,13 @@ class Upscaler {
   // Local change (pgr4 project): the overlay's (overlay.h).
   uint32_t render_width() const { return render_width_; }
   bool dlss() const { return dlss_; }
+  // Local change (23/12/2026, pgr4_native_dlss_failure_fallback): whether DLSS has run with its present
+  // options, or NGX failed to make it with them (then not asked again until they change: the
+  // renderer goes back to the last ones that ran); and the quality mode and preset they came from.
+  bool dlss_made() const { return dlss_made_; }
+  bool dlss_failed() const { return dlss_failed_; }
+  const std::string& dlss_mode() const { return dlss_mode_; }
+  const std::string& dlss_preset() const { return dlss_preset_; }
   // Local addition (11/12/2026, branch xe): Intel XeSS Super Resolution in place of FSR and DLSS
   // (--pgr4_native_xess, xess.h).
   bool xess() const { return xess_; }
@@ -275,6 +283,9 @@ class Upscaler {
   // and output sizes; 0 none yet.
   bool dlss_ = false;
   uint64_t dlss_options_ = 0;
+  uint64_t DlssOptionsKey() const;
+  bool dlss_made_ = false, dlss_failed_ = false;  // dlss_made(), dlss_failed()
+  std::string dlss_mode_, dlss_preset_;
   // XeSS in place of FSR (local addition, branch xe): its context (xess_context_handle_t), quality
   // mode (xess_quality_settings_t), init flags, the velocity scale last set, the least render
   // height of its range, and a zero responsive mask for the frames without the reactive mask.

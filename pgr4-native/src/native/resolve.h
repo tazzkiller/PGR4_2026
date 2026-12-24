@@ -118,6 +118,9 @@ struct ResolveParams {
   bool readback = false;
   // Local change (02/12/2026): the guest order of this resolve (g_resolve_order).
   uint64_t order = 0;
+  // Local change (24/12/2026): the photo's resolve, its left and top edge filled (Resolver::Copy,
+  // pgr4_native_photo_edge_fill).
+  bool fill_edge = false;
 };
 
 // What Resolver::WriteReadBack wrote (local change, 02/12/2026: the lock write-back's probe): the

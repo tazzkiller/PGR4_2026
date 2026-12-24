@@ -357,6 +357,9 @@ bool FrameGenerationRequested() { return DlssRequested(); }
 // Local change (11/12/2026, branch xe): not while suspended (XeSS-FG's swapchain: Suspend); the
 // menu offers it all the same (FrameGenerationSupported), its choice bringing Streamline's back.
 bool FrameGenerationActive() { return g.active && g.fg && !g.suspended && !g.fg_unloaded; }
+bool FrameGenerationChosen() {
+  return FrameGenerationActive() && DlssRequested() && REXCVAR_GET(pgr4_native_dlss_fg);
+}
 bool FrameGenerationSupported() { return g.active && g.fg; }
 bool FrameGenerationOn() { return g.active && g.fg && g.fg_mode == int(sl::DLSSGMode::eOn); }
 bool SkipGeneration() { return g.fg_skip > 0; }
@@ -547,6 +550,14 @@ void ShutDownFrameGeneration(const char* why) {
               "result {}, 0 OK; DLSS-G on since the last time: {})",
               why, int(off), int(fr), g.fg_used ? "yes" : "no");
   g.fg_used = false;
+}
+
+void FreeDlss(const char* why) {
+  if (!g.active) return;
+  const sl::Result r = g.api.freeResources(sl::kFeatureDLSS, sl::ViewportHandle(1));
+  // eErrorInvalidParameter: no feature for that viewport (never evaluated since the last time).
+  REXLOG_INFO("PGR4 native DLSS: the feature given back {} (slFreeResources: result {}, 0 OK, {} none made)",
+              why, int(r), int(sl::Result::eErrorInvalidParameter));
 }
 
 bool FrameGenerationRanThisSession() { return g.fg_ran; }

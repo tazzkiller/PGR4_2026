@@ -217,7 +217,12 @@ class DrawRenderer {
   void EnableEncodeFeed(bool on);
   void SetEncodeWrites(const RegWrite* writes, uint32_t n);
   void BeginDrawSide(const uint32_t* regs);
-  void EndDrawSide();
+  // Local change (23/12/2026, pgr4_native_scenery_groups): `copies`: the draws after this one that
+  // are copies of it (the same scenery model at another place) may be given to AddCopy, which
+  // answers false for any other; asked of a draw for which CopiesMayFollow, once made.
+  void EndDrawSide(bool copies = false);
+  bool CopiesMayFollow() const;
+  bool AddCopy(const DrawState& s, const DrawPrep& prep, const RegWrite* writes, uint32_t n);
   void FlushEncode();
   void ApplyEncodeWrites(const RegWrite* writes, uint32_t n);
   // Write the clear or resolve into the draw log while one is open (draw-debug.txt bit 16).

@@ -67,6 +67,8 @@ class NeuralRendering {
   // last opaque composite, where Apply goes (before it).
   // `ps`: its pixel shader's hash (the probe's).
   bool AtDraw(const uint32_t* regs, uint64_t ps);
+  // A draw into the front buffer's surface.
+  bool IsFront(const uint32_t* regs) const;
   // Every resolve, before it: true at the front buffer's when no HUD was drawn, and at a menu's
   // copy of its finished scene (Apply then).
   bool AtResolve(const ResolveParams& p);
@@ -77,7 +79,10 @@ class NeuralRendering {
              GpuTimer* timer);
 
   // Whether this frame's scene goes through the model before DLSS (pgr4_native_dlss5_before_upscale).
+  // In the photo mode always (pgr4_native_dlss5_photo_before, local change, 23/12/2026).
   bool Before() const { return active_ && before_; }
+  // The last frame (NativeRenderer::frame_index) the model ran on: the photo effects' probe (draw.cpp).
+  static uint64_t RanFrame();
   // The model's pass over the scene DLSS is about to take, `scene` (RGBA16F, linear, `width` x
   // `height` texels of it; NON_PIXEL_SHADER_RESOURCE in and out), with DLSS's own depth and motion.
   // Whatever fails, the scene is left as it is. The list's compute state changes.
@@ -89,6 +94,9 @@ class NeuralRendering {
   // whatever its setting, which stays as it is (pgr4_native_dlss5_alone; Tazz, 20/12/2026). From
   // its first image to the frame it is off for.
   static bool Alone();
+  // Whether the model's image is the one shown, whatever that setting (23/12/2026, the cars' flares
+  // of their own under it: shader_replace.cpp pgr4_native_tune_flare_car_dlss5).
+  static bool Shown();
   // The sharpening (Upscaler::Sharpen) left out too: no longer (Tazz, 21/12/2026), only with
   // pgr4_native_dlss5_sharpen off.
   static bool SharpeningOut();
@@ -143,7 +151,6 @@ class NeuralRendering {
     bool reset = false;
   };
 
-  bool IsFront(const uint32_t* regs) const;
   void ReadExposure(const uint32_t* regs, uint64_t ps);
   // The model as the settings ask for an image of this size, and its textures; false: not now.
   bool Prepare(uint32_t width, uint32_t height);
@@ -178,6 +185,7 @@ class NeuralRendering {
   D3D12Device& device_;
   const Resolver* resolver_ = nullptr;
   bool before_ = false;   // this frame's place: before the upscale
+  bool photo_ = false;    // this frame's place is the photo mode's (pgr4_native_dlss5_photo_before)
   bool reduced_ = false;  // the model at another size than the image
   uint32_t pass_ = 0;     // Views: the frame's next descriptors
   Exposure exposure_;

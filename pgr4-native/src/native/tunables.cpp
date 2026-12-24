@@ -48,6 +48,8 @@ std::atomic<int32_t> g_pgr4_world_max_lod{-1};
 std::atomic<int32_t> g_pgr4_force_world_max_lod{-1};
 // The Graphics page's ENHANCED DETAILS at Ultra+, the game's original look off.
 std::atomic<bool> g_pgr4_details_ultra_plus{false};
+// Its distance: 1 original, 1.5 high, 2 ultra and ultra+ (the 3D crowd's too, src/pgr4_hooks.cpp).
+std::atomic<float> g_pgr4_details_distance{1.0f};
 
 namespace pgr4::native {
 namespace {
@@ -190,6 +192,8 @@ void DetailsApply(uint8_t* base) {
   const int32_t details =
       REXCVAR_GET(pgr4_native_original_look) ? 0 : std::clamp(REXCVAR_GET(pgr4_native_details), 0, 3);
   g_pgr4_details_ultra_plus.store(details == 3, std::memory_order_relaxed);
+  const float distance = details == 0 ? 1.0f : details == 1 ? 1.5f : 2.0f;
+  g_pgr4_details_distance.store(distance, std::memory_order_relaxed);
   // pgr4_crowd_flags_no_fade, looked at each frame: its switch, the details, the number of views.
   const bool flags = details == 3 && REXCVAR_GET(pgr4_crowd_flags_no_fade) &&
                      int32_t(Be32(base + 0x82B5EDD4u)) < 2;
@@ -233,7 +237,6 @@ void DetailsApply(uint8_t* base) {
     if (lod_offset) Release(base, *lod_offset);
     if (force_lod) Release(base, *force_lod);
   } else {
-    const float distance = details == 1 ? 1.5f : 2.0f;
     g_pgr4_force_world_max_lod.store(details == 1 ? 5 : 10, std::memory_order_relaxed);
     REXCVAR_SET(pgr4_draw_distance, double(distance));
     REXCVAR_SET(pgr4_draw_distance_mask, 127);

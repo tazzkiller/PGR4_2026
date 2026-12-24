@@ -2,6 +2,7 @@
 // See d3d_state.h for the model.
 #include "d3d_state.h"
 
+#include "crowd_groups.h"  // development (23/12/2026): the constants of the crowd's groups
 #include "guest_memory.h"
 
 #define WIN32_LEAN_AND_MEAN
@@ -30,7 +31,28 @@ REXCVAR_DEFINE_BOOL(pgr4_native_draw_log_stack, false, "PGR4 native",
                     "caller's stack frame (local change, pgr4 project)");
 
 namespace pgr4::native {
+// Development (crowd_groups.h).
+CrowdRegsCheck g_crowd_regs_check;
+const uint32_t* TrackedRegs() { return GuestState().regs(); }
+
 namespace {
+// The first draw after the crowd's: each constant put back as it was, written since by the game, or
+// still the crowd's (wrong).
+void CheckCrowdRegs(const uint32_t* regs) {
+  CrowdRegsCheck& c = g_crowd_regs_check;
+  c.armed = false;
+  ++c.draws;
+  for (uint32_t i = 0; i < c.count; ++i) {
+    const uint32_t* const now = regs + c.reg[i];
+    if (!std::memcmp(now, c.want[i], 16)) {
+      ++c.same;
+    } else if (!std::memcmp(now, c.left[i], 16)) {
+      ++c.wrong, c.wrong_reg = c.reg[i];
+    } else {
+      ++c.rewritten;
+    }
+  }
+}
 
 // The state the flushing calls send by dirty mask: (device offset, first register, registers,
 // dirty mask (device + 8 * mask), the mask bit of the first register, registers per bit). The
@@ -405,6 +427,8 @@ void GuestStateTracker::AfterCall(const uint8_t* base, uint32_t fn_addr, const C
     default:
       break;
   }
+  if (game_draw && g_crowd_regs_check.armed) [[unlikely]]  // development (crowd_groups.h)
+    CheckCrowdRegs(regs_);
 }
 
 void GuestStateTracker::AfterImmediateVs(const uint8_t* base, const uint32_t r[8]) {

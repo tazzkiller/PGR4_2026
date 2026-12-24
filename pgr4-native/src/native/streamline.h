@@ -31,6 +31,9 @@ bool DlssRequested();
 // available after SetDevice.
 bool FrameGenerationRequested();
 bool FrameGenerationActive();
+// Local addition (23/12/2026): DLSS-G is the player's choice and loaded, generating or not at this
+// frame: the same in the menus and in the race (FrameGenerationOn is off without a scene).
+bool FrameGenerationChosen();
 // Local addition (11/12/2026, branch xe): DLSS-G and Reflex supported, suspended or not (the menu's).
 bool FrameGenerationSupported();
 // Local addition (11/12/2026, branch xe): while XeSS-FG's proxy swapchain is the window's, DLSS-G and
@@ -50,6 +53,10 @@ void LoadFrameGeneration(bool load, const std::function<void()>& wait_idle);
 bool FrameGenerationShouldLoad(bool xess_fg);
 bool FrameGenerationLoadChange();
 void ShutDownFrameGeneration(const char* why);
+// Local change (23/12/2026, pgr4_native_dlss_free_first): DLSS Super Resolution's feature given back
+// (slFreeResources, viewport 1). The GPU idle and no list that evaluates it left unsubmitted (the
+// programming guide's rule); made again at its next evaluate.
+void FreeDlss(const char* why);
 // Local addition (12/12/2026, branch xe): NVIDIA's Streamline sample turns DLSS-G off in a frame that
 // is then presented (StreamlineSample::RenderScene, then donut's Present) and makes the swapchain
 // again only at the next frame's start (DeviceManagerOverride_DX12::BeginFrame); DLSS-G's guide:
