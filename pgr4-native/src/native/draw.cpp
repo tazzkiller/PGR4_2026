@@ -800,6 +800,10 @@ REXCVAR_DEFINE_BOOL(pgr4_native_precompile_probe, false, "PGR4 native",
 REXCVAR_DEFINE_BOOL(pgr4_native_library_save_menus_only, true, "PGR4 native",
                     "The pipeline library saved in the menus only, never in a race");
 bool Pgr4GtaoScreen();  // src/pgr4_menu.cpp: a race's, the garage's, a replay's or photo screen
+// Local change (29/12/2026): the launcher's test of the PC (pgr4_pc_test) makes only its race's.
+REXCVAR_DEFINE_BOOL(pgr4_native_prewarm, true, "PGR4 native",
+                    "The recorded pipelines made ahead at the start (off: each at its first draw, the "
+                    "frame waiting for it: PGR4Launcher's test of the PC, which measures one race)");
 REXCVAR_DEFINE_BOOL(pgr4_native_prewarm_thread, true, "PGR4 native",
                     "The start's prewarm translates on a thread of its own, the draw thread only "
                     "making the pipelines");
@@ -4238,6 +4242,7 @@ bool DrawRenderer::Impl::Initialize() {
       std::error_code base_ec;
       if (!std::filesystem::exists(base_list, base_ec)) base_list.clear();
       store.Open(dir, sizeof(PipelineKey), kPipelineKeyVersion, base_list);
+      if (!REXCVAR_GET(pgr4_native_prewarm)) store.NoPrewarm();  // local change (29/12/2026)
       library_path = dir / "pipelines.d3d12lib";
       // Local change (22/11/2026): the small library, and the precompile's fold into the big one
       // (before the workers open the library).

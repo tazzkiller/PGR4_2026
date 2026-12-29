@@ -278,6 +278,9 @@ class TextureCache {
     textures = resident_bytes_;
   }
   size_t texture_count() const { return textures_.size(); }
+  // Local change (29/12/2026, test_frame.h): the HD versions still to come: the area's preload, those of
+  // the last frame's textures.
+  uint64_t HdToCome() const;
   uint64_t resident_bytes() const { return resident_bytes_; }
 
  private:
@@ -386,6 +389,8 @@ class TextureCache {
   bool original_look_ = false;  // OriginalLook as the replaced textures were loaded
   bool hd_on_ = true;  // pgr4_native_texture_hd as Retire last saw it
   std::atomic<uint64_t> hd_frame_bytes_{0};  // HD file bytes uploaded this frame (TakeHd)
+  std::atomic<uint64_t> hd_waiting_{0};      // Gets of this frame left without their HD version yet
+  uint64_t hd_waited_ = 0;                   // the last frame's (HdToCome)
   // Local change (pgr4 project): the video memory of the device's adapter (QueryVideoMemoryInfo,
   // local segment): the budget Windows gives the process and its use, read every 30 Retires.
   // 0 until read (offline, or no DXGI 1.4 adapter): no limit from it.

@@ -11,6 +11,7 @@
 #include <rex/hook.h>
 #include <rex/input/input.h>  // PadUnplugCount (the race pause on an unplug)
 #include "pgr4_haptics.h"  // the controllers' haptic simulation (haptics v2)
+#include "pgr4_online_sessions.h"  // the wait before an online race
 #include "pgr4_pad_audio.h"  // Watch (a DualSense come over USB)
 #include "pgr4_sight.h"  // the scenery in sight down the streets (Ultra+)
 #include "../pgr4-native/src/native/crowd_groups.h"  // development: the constants of the crowd's groups
@@ -629,13 +630,16 @@ REXCVAR_DEFINE_BOOL(pgr4_ui_clock_probe, false, "PGR4",
                     "Development: the UI's frame time and the game clock's, in the log");
 void Pgr4BringWindowToFront();  // src/pgr4_menu.cpp
 bool Pgr4Precompiling();       // src/pgr4_profile.cpp
+bool Pgr4PcTest();             // src/pgr4_pc_test.cpp
 REX_EXTERN(sub_826A03A8);  // a UI sound (object, index): hooked below
 void Pgr4CadenceFrame(const uint8_t* base);  // below: the frame-rate audit's counts
 void Pgr4AudioProbeAttach(const uint8_t* base);  // src/pgr4_audio_probe.cpp
+void Pgr4RaceSoundWatch(const uint8_t* base);    // src/pgr4_race_sound.cpp
 void Pgr4HapticsStartProbe(const uint8_t* base);  // below
 REX_HOOK_RAW(sub_824C6FD8) {
   ++g_frame_no;
   Pgr4AudioProbeAttach(base);  // the development audio probe's game side (off: returns at once)
+  Pgr4RaceSoundWatch(base);  // the game's output left silent, in the log
   Pgr4HapticsStartProbe(base);  // the race start's haptics probe (development)
   {
     // A frame of 1/30 s, give or take 3 %, is one console frame (at a 30 FPS limit, every frame).
@@ -725,7 +729,7 @@ REX_HOOK_RAW(sub_824C6FD8) {
   }
   // The window in front once more after a second of frames, if it was not shown yet when the
   // app asked (src/pgr4_app.h).
-  if (g_frame_no == 60 && !Pgr4Precompiling()) Pgr4BringWindowToFront();
+  if (g_frame_no == 60 && !Pgr4Precompiling() && !Pgr4PcTest()) Pgr4BringWindowToFront();
   if (REXCVAR_GET(pgr4_ui_clock_probe) && g_frame_no % 300 == 0) {
     const uint8_t* ui = base + 0x82CAAA64;
     const uint8_t* game = base + 0x82A8131C;
@@ -3045,11 +3049,12 @@ uint32_t Be32(const uint8_t* base, uint32_t a) {
 REX_EXTERN(__imp__sub_8265C268);
 REX_EXTERN(sub_8266C398);
 REX_HOOK_RAW(sub_8265C268) {
+  const uint32_t core = ctx.r3.u32;
   if (!REXCVAR_GET(pgr4_net_start_probe)) {
     __imp__sub_8265C268(ctx, base);
+    Pgr4OnlineStartWait(ctx, base, core);
     return;
   }
-  const uint32_t core = ctx.r3.u32;
   const PPCContext saved = ctx;
   std::string seen = fmt::format("flags {} {} {}", base[core], base[core + 1], base[core + 7]);
   const uint32_t list = Be32(base, core + 64);
@@ -3074,6 +3079,7 @@ REX_HOOK_RAW(sub_8265C268) {
     last = seen;
     REXLOG_INFO("PGR4 race start check: {}", seen);
   }
+  Pgr4OnlineStartWait(ctx, base, core);
 }
 // pgr4_audio_occlusion_probe: the vehicles' audio occlusion (sub_826A12A8, from their occlusion
 // queries: 0 heard, 1 hidden), 8 vehicles per viewport at 0x82C8A2E0, read by the car and bike
@@ -6878,6 +6884,34 @@ REX_HOOK_RAW(sub_8238BD38) {
   }
 }
 
+// Local change (27/12/2026, Tazz: "we have B each time to leave already"): BACK no longer goes back in the
+// menus, so that held to say yes to a notice (pgr4_online_friends.cpp) it never leaves a screen as well.
+// The game's frame (sub_824C1F98, for each controller) sends BUTTON_BACK when sub_822DC9E0(pad r3, action
+// r4 = 5) says that action was just pressed. The game's table (sub_8230FC50) has two buttons for it: B (0xD,
+// at +0x214) and BACK (5, at +0x218), 0x1A where an action has no second one, as here. Nothing else reads
+// action 5. BACK's own message stays (BUTTON_XBOXBACK, bit 5 of +0x6B8: the photo mode's defaults), and what
+// it does in a race (action 0x12).
+REXCVAR_DEFINE_BOOL(pgr4_menu_back_b_only, true, "PGR4",
+                    "Only B goes back in the menus; the BACK button keeps its own uses");
+bool Pgr4P2Probe();  // src/pgr4_profile.cpp: development, pgr4_native_capture_dir set
+REX_EXTERN(__imp__sub_822DC9E0);
+REX_HOOK_RAW(sub_822DC9E0) {
+  constexpr uint32_t kGoBack = 5, kBackButton = 5, kNoButton = 0x1A;
+  const uint32_t pad = ctx.r3.u32, second = pad + 0x1F0 + 8 * kGoBack;
+  if (ctx.r4.u32 != kGoBack || !REXCVAR_GET(pgr4_menu_back_b_only) ||
+      rex::memory::load_and_swap<uint32_t>(base + second) != kBackButton) {
+    __imp__sub_822DC9E0(ctx, base);
+    return;
+  }
+  rex::memory::store_and_swap<uint32_t>(base + second, kNoButton);
+  __imp__sub_822DC9E0(ctx, base);
+  rex::memory::store_and_swap<uint32_t>(base + second, kBackButton);
+  if (Pgr4P2Probe() && (rex::memory::load_and_swap<uint32_t>(base + pad + 0x6A4) >> kBackButton & 1))
+    REXLOG_INFO("PGR4 back probe: BACK pressed on controller {}: goes back {}, buttons {:08X}",
+                (pad - 0x82A90694) / 0x760 + 1, ctx.r3.u32 & 0xFF,
+                rex::memory::load_and_swap<uint32_t>(base + pad + 0x6A4));
+}
+
 // Local change (15/11/2026, Tazz): manual gear presses kept until a physics step takes them, at any
 // frame rate. A press lasts one frame in the controls (an up and a down byte, set by sub_822DC9E0
 // on the frame the button goes down), but the gearbox reads them only in the 60 Hz physics step.
@@ -9448,4 +9482,163 @@ REX_HOOK_RAW(sub_824C32F0) {
 REX_EXTERN(__imp__sub_824C3DF0);
 REX_HOOK_RAW(sub_824C3DF0) {
   MenuLightTurn(base, 2, 0x82AB4DFCu, 0x82AB4C08u, [&] { __imp__sub_824C3DF0(ctx, base); });
+}
+
+// The cockpit's rear-view mirror. The game films the rear in a picture 4.4 times as wide as it is tall
+// (its camera at 0x82ACA9F0: 424 x 96, the aspect 0x821B3F54) and lays it on the mirror's glass with the
+// coordinates of the car's model (vsCarMirror0-5: U and V both divided by c44.y, 320 for the vehicles,
+// sub_824347F0; 0 to 320 is the whole picture). Most cars' glasses take the whole picture. Some take its
+// whole width but a quarter of its height only (Audi RS4: U 2 to 316, V 122 to 196), laid as if the picture
+// were square: it shows 4.4 times too tall, on the console too. With pgr4_mirror_full_height, as a car's
+// model is made ready (sub_82421D60, before it is drawn), such a glass gets the height the others have: as
+// large a share of the picture in height as in width, and no more than what lays it undistorted. A glass
+// which has it is left as it is, and so are the wing mirrors (parts 0x9D and 0x9E).
+REXCVAR_DEFINE_BOOL(pgr4_mirror_full_height, true, "PGR4",
+                    "Cockpit mirrors: the cars whose rear-view mirror shows only a slice of the rear picture, "
+                    "stretched in height, show its whole height as the other cars do (read as a car loads)");
+REXCVAR_DEFINE_BOOL(pgr4_mirror_probe, false, "PGR4",
+                    "Development: every mirror's glass of each car loaded, with its picture's stretch, in the log");
+namespace {
+constexpr uint32_t kMirrorAspect = 0x821B3F54;  // 4.4f, the rear picture's
+// A vertex or index buffer's bytes: its address is at +24.
+uint8_t* BufferBytes(uint8_t* base, uint32_t buffer) {
+  const uint32_t a = Be32(base, buffer + 24) & ~3u;
+  return GuestBytes(base, a >= 0xA0000000u ? a : 0xA0000000u + a);
+}
+int16_t BeS16(const uint8_t* p) { return int16_t(uint16_t(p[0]) << 8 | p[1]); }
+struct MirrorGlass {
+  std::vector<uint16_t> points;  // every vertex its two levels of detail use
+  double stretch = 0;            // the picture's height over its width as laid on the glass, 1 undistorted
+  int u0 = 0, u1 = 0, v0 = 0, v1 = 0;
+};
+// The glass as its vertices lay the picture on it: the ranges over all its points, the stretch from the
+// first level's triangles, each weighted by its area.
+MirrorGlass ReadMirrorGlass(const uint8_t* vertices, uint32_t stride, uint32_t uv, const uint8_t* indices,
+                            const uint32_t (&start)[2], const uint32_t (&count)[2], double aspect) {
+  MirrorGlass g;
+  double along_u = 0, along_v = 0;
+  for (int level = 0; level < 2; ++level) {
+    uint32_t strip[3] = {}, run = 0;
+    for (uint32_t i = 0; i < count[level]; ++i) {
+      const uint16_t x = uint16_t(BeS16(indices + 2 * size_t(start[level] + i)));
+      if (x == 0xFFFF) {  // the strip's end
+        run = 0;
+        continue;
+      }
+      g.points.push_back(x);
+      strip[0] = strip[1], strip[1] = strip[2], strip[2] = x;
+      if (++run < 3 || level) continue;
+      double p[3][3], t[3][2];
+      for (int k = 0; k < 3; ++k) {
+        const uint8_t* const v = vertices + size_t(strip[k]) * stride;
+        for (int c = 0; c < 3; ++c) p[k][c] = BeS16(v + 2 * c);
+        for (int c = 0; c < 2; ++c) t[k][c] = BeS16(v + uv + 2 * c);
+      }
+      double e[2][3], d[2][2];
+      for (int k = 0; k < 2; ++k) {
+        for (int c = 0; c < 3; ++c) e[k][c] = p[k + 1][c] - p[0][c];
+        for (int c = 0; c < 2; ++c) d[k][c] = t[k + 1][c] - t[0][c];
+      }
+      const double det = d[0][0] * d[1][1] - d[0][1] * d[1][0];
+      if (det == 0) continue;  // a triangle without area in the picture
+      double du = 0, dv = 0, area = 0;
+      for (int c = 0; c < 3; ++c) {
+        const double pu = (e[0][c] * d[1][1] - e[1][c] * d[0][1]) / det;
+        const double pv = (e[1][c] * d[0][0] - e[0][c] * d[1][0]) / det;
+        du += pu * pu, dv += pv * pv;
+        const int a = (c + 1) % 3, b = (c + 2) % 3;
+        const double n = e[0][a] * e[1][b] - e[0][b] * e[1][a];
+        area += n * n;
+      }
+      along_u += std::sqrt(area) * std::sqrt(du);
+      along_v += std::sqrt(area) * std::sqrt(dv);
+    }
+  }
+  std::sort(g.points.begin(), g.points.end());
+  g.points.erase(std::unique(g.points.begin(), g.points.end()), g.points.end());
+  if (along_u > 0) g.stretch = aspect * along_v / along_u;
+  for (size_t i = 0; i < g.points.size(); ++i) {
+    const uint8_t* const t = vertices + size_t(g.points[i]) * stride + uv;
+    const int u = BeS16(t), v = BeS16(t + 2);
+    if (!i) g.u0 = g.u1 = u, g.v0 = g.v1 = v;
+    g.u0 = std::min(g.u0, u), g.u1 = std::max(g.u1, u);
+    g.v0 = std::min(g.v0, v), g.v1 = std::max(g.v1, v);
+  }
+  return g;
+}
+// The model's pieces to draw (at model + 0xBCC, 36 bytes each, their count at + 0xBA4: +0x17 the pass, 7 the
+// mirrors' glasses, +0x19 the part, +0x20 the vertex declaration) and their buffers under the same number
+// (at model + 0xBD0: +4 the vertices, +8 a vertex's size, +12 the indices, +16 and +24 the starts and the
+// counts of the two levels of detail), as sub_82443A30 lists them.
+void FitMirrors(uint8_t* base, uint32_t model) {
+  const bool on = REXCVAR_GET(pgr4_mirror_full_height);
+  const bool probe = REXCVAR_GET(pgr4_mirror_probe) && !REXCVAR_GET(pgr4_native_capture_dir).empty();
+  if (!on && !probe) return;
+  const uint32_t pieces = Be32(base, model + 0xBCC), buffers = Be32(base, model + 0xBD0);
+  const uint32_t n = Be32(base, model + 0xBA4);
+  if (!pieces || !buffers || n != Be32(base, model + 0xBB0)) return;
+  const double aspect = BeF(base + kMirrorAspect);
+  for (uint32_t k = 0; k < n; ++k) {
+    const uint32_t piece = pieces + k * 36, b = buffers + k * 36;
+    if (base[piece + 0x17] != 7) continue;
+    const uint32_t part = base[piece + 0x19];
+    const bool wing = part == 0x9D || part == 0x9E;
+    if (wing && !probe) continue;
+    const uint32_t declaration = Be32(base, piece + 0x20), vb = Be32(base, b + 4);
+    const uint32_t stride = Be32(base, b + 8), ib = Be32(base, b + 12);
+    if (!declaration || !vb || !ib) continue;
+    // The first texture coordinates' place in a vertex (the declaration: its count at +24, its elements at
+    // +52, 12 bytes each: +2 the offset, +9 the usage, 5 the coordinates, +10 the index; sub_826CA518).
+    uint32_t uv = 0;
+    for (uint32_t e = 0, m = Be32(base, declaration + 24); e < m && e < 16; ++e) {
+      const uint8_t* const at = base + declaration + 52 + 12 * e;
+      if (at[9] == 5 && at[10] == 0) uv = uint32_t(at[2]) << 8 | at[3];
+    }
+    const uint32_t start[2] = {Be32(base, b + 16), Be32(base, b + 20)};
+    const uint32_t count[2] = {Be32(base, b + 24), Be32(base, b + 28)};
+    if (!uv || uv + 4 > stride) {
+      REXLOG_WARN("PGR4 mirror: car {:08X} part {:02X} piece {}: no picture coordinates (vertex of {} bytes, "
+                  "at {}), left as it is",
+                  Be32(base, model + 0xA0), part, k, stride, uv);
+      continue;
+    }
+    uint8_t* const vertices = BufferBytes(base, vb);
+    const uint8_t* const indices = BufferBytes(base, ib);
+    const MirrorGlass g = ReadMirrorGlass(vertices, stride, uv, indices, start, count, aspect);
+    const int width = g.u1 - g.u0, height = g.v1 - g.v0;
+    // The height to show: the same share of the picture as in width, no more than what lays it undistorted.
+    const double grow = height > 0 ? std::min(g.stretch, double(width) / height) : 0.0;
+    bool moved = false;
+    if (on && !wing && (grow - 1.0) * height > 1.0) {  // more to gain than the coordinates' own step
+      // Around its own middle, within what the glass takes of the picture in width (or in height already).
+      const double half = grow * height / 2, middle = (g.v0 + g.v1) / 2.0;
+      const double low = std::min(g.u0, g.v0) + half, high = std::max(g.u1, g.v1) - half;
+      const double centre = std::max(low, std::min(middle, high));
+      for (uint16_t x : g.points) {
+        uint8_t* const at = vertices + size_t(x) * stride + uv + 2;
+        const int old = BeS16(at), v = int(std::lround(centre + grow * (old - middle)));
+        if (v == old) continue;
+        at[0] = uint8_t(uint32_t(v) >> 8), at[1] = uint8_t(v);
+        moved = true;
+      }
+    }
+    if (!moved && !probe) continue;
+    const MirrorGlass a =
+        moved ? ReadMirrorGlass(vertices, stride, uv, indices, start, count, aspect) : g;
+    // A fault: not the height wanted (to the coordinates' rounding), a glass out of the part of the picture it
+    // had in width, or a stretch not reduced.
+    const bool fault = moved && (std::abs(a.v1 - a.v0 - grow * height) > 1.0 || a.v0 < std::min(g.u0, g.v0) - 1 ||
+                                 a.v1 > std::max(g.u1, g.v1) + 1 || a.stretch >= g.stretch);
+    REXLOG_INFO("PGR4 mirror: car {:08X} part {:02X} piece {}: {} points, across {} to {}, up {} to {} -> {} "
+                "to {}, stretch {:.2f} -> {:.2f}: {}",
+                Be32(base, model + 0xA0), part, k, g.points.size(), g.u0, g.u1, g.v0, g.v1, a.v0, a.v1,
+                g.stretch, a.stretch, fault ? "FAULT" : moved ? "fitted" : "as it is");
+  }
+}
+}  // namespace
+REX_EXTERN(__imp__sub_82421D60);
+REX_HOOK_RAW(sub_82421D60) {
+  const uint32_t model = ctx.r3.u32;
+  __imp__sub_82421D60(ctx, base);
+  FitMirrors(base, model);
 }

@@ -89,6 +89,8 @@ REXCVAR_DEFINE_BOOL(pgr4_native_d3d12_debug, false, "PGR4 native",
 REXCVAR_DEFINE_BOOL(pgr4_native_pix, false, "PGR4 native",
                     "Debug: load PIX's WinPixGpuCapturer.dll (the newest under "
                     "%ProgramFiles%\\Microsoft PIX) before the device, for GPU captures");
+bool Pgr4PcTest();  // src/pgr4_pc_test.cpp: the launcher's test of the PC
+void Pgr4PcTestLost(const char* what);  // ... ended: too much for this card, the launcher tries lighter
 
 namespace pgr4::native {
 
@@ -103,6 +105,10 @@ uint32_t GpuVendorId() { return g_gpu_vendor; }
 bool Failed(HRESULT hr, const char* what) {
   if (SUCCEEDED(hr)) return false;
   REXLOG_ERROR("PGR4 native: {} failed: HRESULT {:08X}", what, uint32_t(hr));
+  // Local change (29/12/2026): no memory left, or the card lost: the launcher's test measures nothing without it.
+  if ((hr == E_OUTOFMEMORY || hr == DXGI_ERROR_DEVICE_REMOVED || hr == DXGI_ERROR_DEVICE_RESET ||
+       hr == DXGI_ERROR_DEVICE_HUNG) && Pgr4PcTest())
+    Pgr4PcTestLost(what);
   return true;
 }
 
@@ -1011,6 +1017,9 @@ void D3D12Device::CopyToBackBuffer(ID3D12Resource* image) {
 }
 
 bool D3D12Device::Present() {
+  // Local change (29/12/2026): the launcher's test of the PC draws its frames and presents none: a limit of the
+  // driver's (Tazz's NVIDIA one: 162 a second) or the screen's would be measured instead of the PC.
+  if (Pgr4PcTest()) return true;
   // Local change: Reflex/PCL present markers around it (DLSS-G presents its frames from here).
   streamline::Marker(sl::PCLMarker::ePresentStart);
   // Local addition (branch xe): XeLL's markers and XeSS-FG's present id and state around it, as the

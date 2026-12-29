@@ -643,3 +643,55 @@ address = 0x823FDF34  # rlwinm r9,r9,1,0,30
 name = "Pgr4CrowdShadowHook"
 registers = ["r9", "r30"]
 after_instruction = true
+
+# The player's own radios (src/pgr4_radios.cpp). More than 10 radios on: a slot's offset in the music object
+# (the object's register second), from the 11th on in a table of ours.
+[[midasm_hook]]
+address = 0x8269CDB8  # mulli r11,r11,1608 (sub_8269CCE0)
+name = "Pgr4MusicSlotHook"
+registers = ["r11", "r31"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x8269D4FC  # mulli r9,r30,1608 (sub_8269D498)
+name = "Pgr4MusicSlotHook"
+registers = ["r9", "r31"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x8269D748  # mulli r11,r11,1608 (sub_8269D498)
+name = "Pgr4MusicSlotHook"
+registers = ["r11", "r31"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x8269DF64  # mulli r10,r11,1608 (sub_8269DE10)
+name = "Pgr4MusicSlotHook"
+registers = ["r10", "r29"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x8269EA44  # mulli r11,r11,1608 (sub_8269E9B8)
+name = "Pgr4MusicSlotHook"
+registers = ["r11", "r31"]
+after_instruction = true
+
+# Their tracks without an artist, an album, a label or a year: the lines of the menu (sub_825B21F8) and of a
+# race's banner (sub_8261B090), right before the game writes them.
+[[midasm_hook]]
+address = 0x825B3330  # mr r7,r17
+name = "Pgr4TrackArtistHook"
+registers = ["r5", "r6", "r7", "r25", "r31"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x825B33A0  # mr r7,r17
+name = "Pgr4TrackLabelHook"
+registers = ["r5", "r6", "r7", "r25", "r31"]
+after_instruction = true
+
+[[midasm_hook]]
+address = 0x8261B6B4  # mr r10,r28
+name = "Pgr4SongBannerHook"
+registers = ["r5", "r6", "r7", "r8", "r10", "r31"]
+after_instruction = true

@@ -1582,6 +1582,10 @@ Overlay::Actions Overlay::Build(const Info& info) {
     ImGui::EndTabItem();
   }
   if (tabs && ImGui::BeginTabItem("Tests")) {
+    // Local change (29/12/2026)
+    ImGui::SeparatorText("Succes");
+    if (ImGui::Button("Simuler un succes")) actions.simulate_achievement = true;
+    ImGui::TextDisabled("Montre l'avis d'un succes au hasard : rien n'est debloque ni enregistre.");
     ImGui::SeparatorText("Textures HD");
     bool hd = REXCVAR_GET(pgr4_native_texture_hd);
     if (ImGui::Checkbox("Textures HD", &hd)) REXCVAR_SET(pgr4_native_texture_hd, hd);

@@ -114,3 +114,6 @@ game_data_root = ''
 update_data_root = ''
 content_root = ''
 dlc_root = ''
+# The folder of the prepared shaders ('': Documents\pgr4\cache; 'cache': the cache folder beside pgr4.exe;
+# or any folder's full path). A new folder starts empty: the launcher prepares the shaders again.
+cache_root = ''

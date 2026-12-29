@@ -17,6 +17,14 @@
 
 #include <windows.h>
 
+#include "hd_pack.h"  // local addition (28/12/2026)
+#include "pgr4_achievement_notice.h"
+#include "pgr4_online.h"
+#include "pgr4_online_boards.h"
+#include "pgr4_online_friends.h"
+#include "pgr4_online_sessions.h"
+#include "pgr4_pc_test.h"
+#include "pgr4_radios.h"
 #include "native/neural_rendering.h"
 #include "native/overlay.h"
 #include "native/render_targets.h"
@@ -91,8 +99,12 @@ REXCVAR_DECLARE(int32_t, pgr4_native_fps_limit);
 REXCVAR_DECLARE(bool, pgr4_native_gtao);      // pgr4-native scene_effects.cpp
 namespace pgr4::native {
 REXCVAR_DECLARE(bool, pgr4_native_texture_hd);  // pgr4-native textures.cpp
+REXCVAR_DECLARE(std::string, pgr4_native_texture_hd_pack);
 }
 using pgr4::native::FLAGS_pgr4_native_texture_hd_storage_;
+using pgr4::native::FLAGS_pgr4_native_texture_hd_pack_storage_;
+REXCVAR_DECLARE(bool, pgr4_menu_hd_needs_pack);  // further on
+REXCVAR_DECLARE(bool, pgr4_menu_volumetric_always);  // further on
 REXCVAR_DECLARE(bool, pgr4_native_enhanced_reflections);  // pgr4-native shader_replace.cpp
 REXCVAR_DECLARE(int32_t, pgr4_native_details);  // pgr4-native tunables.cpp
 REXCVAR_DECLARE(bool, pgr4_crowd_all_3d);  // src/pgr4_hooks.cpp
@@ -109,6 +121,7 @@ REXCVAR_DECLARE(double, pgr4_native_sharpen_fsr);
 bool Pgr4SignOutAsked();
 void Pgr4SignOutSecondPlayer();
 bool Pgr4P2Probe();  // development: player 2's sign-in and sign-out probe (pgr4_native_capture_dir)
+void Pgr4SaveMenuSwitch(const char* key, bool value);  // pgr4_hooks.cpp: a switch kept in pgr4.toml
 
 namespace {
 
@@ -333,6 +346,31 @@ enum Text : uint32_t {
   // kDlss5Light.
   kCarFlareRow,
   kFlareMedium,
+  // Local change (27/12/2026, docs/plan_en_ligne.md): the online mode's (pgr4_online.h), in place of the
+  // game's texts naming Xbox LIVE, Gold, the Guide button or the console (kOnlineTexts). Every glyph
+  // checked against the game's own texts of each language (work/etape2/poser_menu.py, all ok).
+  kOnlinePlay,  // Tazz: « "Jouer sur Xbox LIVE" doit devenir "Jouer en Ligne" »
+  kOnlinePlayHelp,
+  kMultiPlayerOnlineHelp,  // the main menu's MULTIPLAYER, with an account connected
+  kOnlineHeader,
+  kOnlineNeed,
+  kOnlineLost,
+  kTooManyProfiles,
+  kOnThisPc,
+  kProfileWarning,
+  kNoNetwork,
+  kOnlineScoreboards,  // Tazz: « tu mettras CLASSEMENTS EN LIGNE »
+  // Local change (28/12/2026, docs/plan_en_ligne.md, step 8): the leaderboards' and ghosts' texts that
+  // name Xbox LIVE, without it.
+  kOnlineScoreboard,
+  kGettingScoreboard,
+  kGhostHelp,
+  kGettingTargets,
+  kGettingGhost,
+  kPartyGaming,  // the same day: the title of the parties' windows
+  // Local change (29/12/2026): the volumetric effects turned on without their shaders
+  // (PN_AskVolumetric).
+  kVolumetricRestart,
   kTextCount
 };
 // IDS_OVER_A_SYSTEM_LINK_HELP (PGR4UIStrings.loc), the Multiplayer menu's system link line:
@@ -343,6 +381,31 @@ constexpr uint32_t kIdsSystemLinkHelp = 0x7699B523;
 constexpr uint32_t kIdsLocalXenonHelp = 0xBC1CBF62;
 // IDS_MULTI_PLAYER_HELP, the main menu's Multiplayer line: Xbox LIVE no longer named.
 constexpr uint32_t kIdsMultiPlayerHelp = 0x00B21147;
+// The game's texts given ours where the online mode is offered (Pgr4OnlineOffered).
+struct OnlineText {
+  uint32_t game;
+  Text ours;
+};
+constexpr OnlineText kOnlineTexts[] = {
+    {0x930DCDD9, kOnlinePlay},      // IDS_ON_XBOX_LIVE
+    {0xB28CD025, kOnlinePlayHelp},  // IDS_ON_XBOX_LIVE_HELP
+    {0x89F4A2CC, kOnlineHeader},    // IDS_XBOX_LIVE, the popups' title
+    {0x64FD0E03, kOnlineHeader},    // IDS_NEED_GOLD_HEADER
+    {0x2FC6D5B0, kOnlineNeed},      // IDS_NEED_GOLD_TEXT
+    {0xA96EB367, kOnlineNeed},      // IDS_NETWORK_JOIN_PROFILE_PROBLEM: no account connected (sub_82651418)
+    {0x0DA9BCBD, kOnlineLost},      // IDS_NET_CABLE_REMOVED
+    {0xB37B7B2C, kTooManyProfiles},  // IDS_TOO_MANY_PROFILES_TEXT
+    {0x4F30E2F0, kOnThisPc},        // IDS_LOCAL_XENON
+    {0x8A8C9051, kProfileWarning},  // IDS_PROFILE_WARNING
+    {0xA697CCB2, kNoNetwork},       // IDS_SYS_LINK_NO_CONNECTION
+    {0x2DE85886, kOnlineScoreboards},  // IDS_XBL_SCOREBOARDS
+    {0x1E41864F, kOnlineScoreboard},  // IDS_XBOX_LIVE_LEADERBOARD
+    {0x4FA53BE0, kGettingScoreboard},  // IDS_GETTING_LEADERBOARD
+    {0x2A797387, kGhostHelp},  // IDS_GHOST_XL_HELP
+    {0x48D25D38, kGettingTargets},  // IDS_TIME_ATTACK_GETTING_TARGETS
+    {0x02345619, kGettingGhost},  // IDS_DOWNLOADING_GHOST_XBOX_LIVE
+    {0xCD8B95EE, kPartyGaming},  // IDS_PARTY: the game's own words, Xbox LIVE aside
+};
 // The texts no language changes.
 const char16_t* const kTexts[kTextCount] = {
     nullptr, nullptr, nullptr, u"NVIDIA DLSS", u"AMD FSR", nullptr, nullptr, nullptr, nullptr,
@@ -354,7 +417,7 @@ const char16_t* const kTexts[kTextCount] = {
     nullptr,  nullptr,  nullptr,  nullptr,  nullptr,  nullptr,  nullptr, nullptr,
     nullptr,  u"X2",    u"X3",    u"X4",    u"X5",    u"X6",    u"MSAA",
     u"DLSS FRAME GENERATION", u"FSR FRAME GENERATION", nullptr, u"60%", u"70%", u"80%", u"90%",
-    u"100%", u"110%", u"120%", u"130%", u"140%", u"150%", u"V1.96 (TAZZ)",
+    u"100%", u"110%", u"120%", u"130%", u"140%", u"150%", u"V2.0 (TAZZ)",
 };
 
 // The others, in each of the game's languages (the loc folders' order), every glyph one the game's
@@ -375,7 +438,12 @@ constexpr Text kLocalized[] = {kTitle,     kUpscaler,     kUpscalerOff, kQuality
                                kAspectRow, kVolumetricRow, kSplitRow, kSplitHorizontal,
                                kSplitVertical, kSplitNextRace, kDeleteHint, kDeletePhoto,
                                kDeleteReplay, kAchEntry, kAchHelp, kAchLocked, kAchUnlocked,
-                               kVibEnhanced, kVibOriginal};
+                               kVibEnhanced, kVibOriginal,
+                               kOnlinePlay, kOnlinePlayHelp, kMultiPlayerOnlineHelp, kOnlineHeader,
+                               kOnlineNeed, kOnlineLost, kTooManyProfiles, kOnThisPc,
+                               kProfileWarning, kNoNetwork, kOnlineScoreboards,
+                               kOnlineScoreboard, kGettingScoreboard, kGhostHelp,
+                               kGettingTargets, kGettingGhost, kPartyGaming};
 constexpr size_t kLocalizedCount = std::size(kLocalized);
 const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
     {  // cz
@@ -442,6 +510,23 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Získáno",
         u"VYLEPŠENÁ",
         u"PŮVODNÍ",
+        u"HRÁT ONLINE",
+        u"Najděte si perfektní soupeře přes internet",
+        u"Hrajte s ostatními online, na rozdělené obrazovce nebo v síti (LAN nebo VPN)",
+        u"ONLINE",
+        u"Chcete-li hrát online, potřebujete účet přihlášený ve spouštěči a připojení k internetu.",
+        u"Stav připojení online se změnil. Veškerý neuložený postup byl ztracen.",
+        u"V této herní oblasti máte přihlášeno příliš mnoho profilů hráče. Odhlaste přebytečné profily hráče.",
+        u"HRÁT NA TOMTO PC",
+        u"Upozornění: Pokud změníte svůj profil hráče nebo stav online během hraní hry PGR 4, ztratíte veškerý neuložený postup.",
+        u"Tento počítač není připojen k žádné síti. Než začnete hrát přes přímé propojení, zkontrolujte kabel nebo Wi-Fi.",
+        u"ŽEBŘÍČKY ONLINE",
+        u"ŽEBŘÍČEK ONLINE",
+        u"Načítání žebříčku...",
+        u"Zvolte jedno z nejlepších stínových vozidel z žebříčků online",
+        u"Získávání cílů souboje s časem. ~~/n~~Počkejte prosím...",
+        u"Stahování stínového vozidla... Počkejte prosím.",
+        u"SKUPINA",
     },
     {  // de
         u"GRAFIK",
@@ -507,6 +592,23 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Freigeschaltet am",
         u"VERBESSERT",
         u"ORIGINAL",
+        u"ONLINE SPIELEN",
+        u"Finde online die perfekten Gegner",
+        u"Spiele mit anderen online, im geteilten Bildschirm oder über ein Netzwerk (LAN oder VPN)",
+        u"ONLINE",
+        u"Um online zu spielen, brauchst du ein im Launcher angemeldetes Konto und eine Internetverbindung.",
+        u"Dein Online-Verbindungsstatus hat sich geändert. Nicht gespeicherter Fortschritt ging dabei verloren.",
+        u"Für diesen Spielbereich sind zu viele Spielerprofile angemeldet. Bitte melde weitere Profile ab.",
+        u"DIESER PC",
+        u"Achtung: Durch das Verändern des Spielerprofils oder des Online-Status während PGR 4 gehen nicht gespeicherte Spielfortschritte verloren.",
+        u"Dieser PC ist mit keinem Netzwerk verbunden. Überprüfe das Kabel oder das WLAN, bevor du über System Link spielst.",
+        u"ONLINE-BESTENLISTEN",
+        u"ONLINE-BESTENLISTE",
+        u"Bestenliste wird geladen...",
+        u"Wählen Sie einen der Top-Geister aus den Online-Bestenlisten.",
+        u"'Gegen die Zeit'-Ziele werden heruntergeladen. ~~/n~~Bitte warten...",
+        u"Geist wird heruntergeladen... Bitte warten.",
+        u"TEAMSPIELE",
     },
     {  // en
         u"GRAPHICS",
@@ -572,6 +674,23 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Unlocked on",
         u"ENHANCED",
         u"ORIGINAL",
+        u"PLAY ONLINE",
+        u"Find the perfect opponents online",
+        u"Play with others online, in split screen or over a network (LAN or VPN)",
+        u"ONLINE",
+        u"To play online, you need an account open in the launcher and an Internet connection.",
+        u"Your online connection status has changed. Any unsaved progress has been lost.",
+        u"You have too many gamer profiles signed in to play in this game area. Please sign out additional profiles.",
+        u"PLAY ON THIS PC",
+        u"Warning: Changing your gamer profile or online status while playing PGR 4 will result in the loss of any unsaved progress.",
+        u"This PC is not connected to a network. Check its cable or its Wi-Fi before playing over System Link.",
+        u"ONLINE LEADERBOARDS",
+        u"ONLINE LEADERBOARD",
+        u"Getting Leaderboard...",
+        u"Choose one of the top ghosts from the online Leaderboards",
+        u"Acquiring Time Attack Targets. ~~/n~~One moment please ...",
+        u"Downloading Ghost... Please Wait.",
+        u"PARTY GAMING",
     },
     {  // es
         u"GRÁFICOS",
@@ -637,6 +756,23 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Conseguido el",
         u"MEJORADA",
         u"ORIGINAL",
+        u"JUGAR EN LÍNEA",
+        u"Encuentra a los adversarios perfectos en línea",
+        u"Juega con otros en línea, en pantalla dividida o en red (LAN o VPN)",
+        u"EN LÍNEA",
+        u"Para jugar en línea necesitas una cuenta abierta en el lanzador y una conexión a Internet.",
+        u"El estado de tu conexión en línea ha cambiado. Los progresos sin guardar se han perdido.",
+        u"Has iniciado sesiones con demasiados perfiles de jugador en esta área de juego. Cierra las sesiones de más perfiles de jugador.",
+        u"JUGAR EN ESTE PC",
+        u"Atención: Si cambias tu perfil de jugador o tu estado en línea mientras juegas con PGR 4 se perderán todos los progresos sin guardar.",
+        u"Este PC no está conectado a ninguna red. Comprueba el cable o la red Wi-Fi antes de jugar el modo Interconexión.",
+        u"MARCADORES EN LÍNEA",
+        u"MARCADOR EN LÍNEA",
+        u"Obteniendo marcador...",
+        u"Elige uno de los mejores fantasmas de los marcadores en línea",
+        u"Adquiriendo objetivos de Ataque por tiempos. ~~/n~~Un momento...",
+        u"Descargando fantasma... Espera.",
+        u"JUEGOS EN GRUPO",
     },
     {  // fr
         u"GRAPHISMES",
@@ -702,6 +838,23 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Débloqué le",
         u"AMÉLIORÉE",
         u"ORIGINALE",
+        u"JOUER EN LIGNE",
+        u"Trouvez des adversaires de taille en ligne",
+        u"Jouez avec d'autres joueurs en ligne, en écran partagé ou en réseau (LAN ou VPN)",
+        u"EN LIGNE",
+        u"Pour jouer en ligne, il faut un compte ouvert dans le lanceur et une connexion Internet.",
+        u"Le statut de votre connexion en ligne a changé. Toute progression non sauvegardée a été perdue.",
+        u"Vous avez actuellement trop de profils de joueur actifs pour le mode de jeu choisi. Veuillez déconnecter les autres profils.",
+        u"SUR CE PC",
+        u"Attention : Changer votre profil de joueur ou votre statut en ligne pendant que vous jouez à PGR 4 causera la perte de tous les progrès non enregistrés.",
+        u"Ce PC n'est connecté à aucun réseau. Vérifiez son câble ou son Wi-Fi avant de jouer en liaison multiconsole.",
+        u"CLASSEMENTS EN LIGNE",
+        u"CLASSEMENT EN LIGNE",
+        u"Téléchargement du classement...",
+        u"Choisissez l'un des meilleurs fantômes des classements en ligne",
+        u"Chargement des objectifs du Contre-la-montre. ~~/n~~Veuillez patienter...",
+        u"Téléchargement du fantôme en cours... Veuillez patienter.",
+        u"PARTIES EN GROUPE",
     },
     {  // hu
         u"GRAFIKA",
@@ -767,6 +920,23 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Megszerezve:",
         u"JAVÍTOTT",
         u"EREDETI",
+        u"JÁTÉK ONLINE",
+        u"Találj tökéletes ellenfeleket az interneten",
+        u"Játssz másokkal online, osztott képernyőn vagy hálózaton (LAN vagy VPN)",
+        u"ONLINE",
+        u"Az online játékhoz az indítóban bejelentkezett fiók és internetkapcsolat szükséges.",
+        u"Online kapcsolati státuszod megváltozott. Az elmentetlen folyamatok elvesztek.",
+        u"Ehhez a játéktípushoz túl sok játékosprofillal jelentkeztél be. Kérjük, hogy a többi játékosprofillal jelentkezz ki.",
+        u"JÁTÉK EZEN A PC-N",
+        u"Figyelem: Ha PGR 4 játék közben megváltoztatod játékosprofilodat vagy online státuszodat, minden el nem mentett eredményed elvész.",
+        u"Ez a PC nem csatlakozik hálózathoz. Ellenőrizd a kábelt vagy a Wi-Fi-t, mielőtt rendszerkapcsolatban játszanál.",
+        u"ONLINE TOPLISTÁK",
+        u"ONLINE TOPLISTA",
+        u"Toplista lekérdezése...",
+        u"Csúcs szellemautó választása az online Toplistákról",
+        u"Idő elleni verseny – célok letöltése. ~~/n~~Egy pillanat ...",
+        u"Szellemautó letöltése... Kis türelmet...",
+        u"CSAPATJÁTÉK",
     },
     {  // it
         u"GRAFICA",
@@ -832,6 +1002,23 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Sbloccato il",
         u"MIGLIORATA",
         u"ORIGINALE",
+        u"GIOCA ONLINE",
+        u"Trova avversari adatti online",
+        u"Gioca con altri online, in schermo condiviso o in rete (LAN o VPN)",
+        u"ONLINE",
+        u"Per giocare online servono un account aperto nel launcher e una connessione a Internet.",
+        u"Lo stato della connessione online è cambiato. I progressi non salvati sono persi.",
+        u"Il numero di profili giocatore connessi è eccessivo per giocare in quest'area di gioco. Scollega alcuni profili.",
+        u"GIOCA SU QUESTO PC",
+        u"Attenzione: La modifica del tuo profilo giocatore o del tuo stato online mentre giochi a PGR 4 causa la perdita dei progressi non salvati.",
+        u"Questo PC non è connesso a nessuna rete. Controlla il cavo o il Wi-Fi prima di giocare tramite System Link.",
+        u"CLASSIFICHE ONLINE",
+        u"CLASSIFICA ONLINE",
+        u"Caricamento classifica...",
+        u"Scegli uno dei migliori fantasmi dalle classifiche online",
+        u"Acquisizione obiettivi Sfida al cronometro. ~~/n~~Attendi...",
+        u"Download fantasma... Attendi.",
+        u"PARTITE IN GRUPPO",
     },
     {  // ja
         u"グラフィック",
@@ -897,6 +1084,23 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"獲得日:",
         u"高品質",
         u"オリジナル",
+        u"オンラインでプレイ",
+        u"オンラインで最適なライバルと対戦",
+        u"オンライン、画面分割、ネットワーク (LAN または VPN) で他のプレイヤーと対戦",
+        u"オンライン",
+        u"オンラインでプレイするには、ランチャーでサインインしたアカウントとインターネット接続が必要です",
+        u"オンラインの接続状況が変更されました。保存されていないデータは失われました",
+        u"ゲーム エリアにサインインしているゲーマー プロフィールが多すぎます。他のプロフィールからサインアウトしてください",
+        u"この PC",
+        u"警告: PGR 4 のプレイ中にゲーマー プロフィールまたはオンラインの接続状況を変更すると、保存されていないデータは失われます",
+        u"この PC はネットワークに接続されていません。システム リンクでプレイする前に、LAN ケーブルまたは Wi-Fi を確認してください",
+        u"オンライン ランキング",
+        u"オンライン ランキング",
+        u"ランキングを取得中...",
+        u"オンライン ランキング上位のゴースト",
+        u"タイム アタック目標を取得しています~~/n~~しばらくお待ちください...",
+        u"ゴーストをダウンロード中です... しばらくお待ちください",
+        u"パーティー ゲーム",
     },
     {  // ko
         u"그래픽",
@@ -962,6 +1166,23 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"달성일:",
         u"향상됨",
         u"오리지널",
+        u"온라인 레이스",
+        u"온라인에서 가장 알맞은 상대를 검색합니다.",
+        u"온라인, 화면 분할 또는 네트워크(LAN 또는 VPN)로 다른 플레이어와 함께 플레이합니다.",
+        u"온라인",
+        u"온라인으로 플레이하려면 런처에서 로그인한 계정과 인터넷 연결이 필요합니다.",
+        u"온라인 연결상태가 변경되었습니다. 저장하지 않은 진행 내용은 잃게 됩니다.",
+        u"로그인된 게이머 프로필이 너무 많으므로 게임을 실행할 수 없습니다. 다른 게이머 프로필은 로그아웃하십시오.",
+        u"오프라인 레이스",
+        u"경고: PGR 4를 플레이 중에 게이머 프로필이나 온라인 정보를 변경하면 저장하지 않은 진행 내용은 잃게 됩니다.",
+        u"이 PC가 네트워크에 연결되어 있지 않습니다. 시스템 연결로 플레이하기 전에 케이블이나 Wi-Fi를 확인하십시오.",
+        u"온라인 순위표",
+        u"온라인 순위표",
+        u"순위표를 불러오는 중입니다.",
+        u"온라인 순위표에서 상위권 고스트를 선택합니다 .",
+        u"타임 어택 목표를 가져오는 중입니다. 잠시 기다려 주십시오 .",
+        u"고스트를 다운로드하는 중입니다. 잠시 기다려 주십시오 .",
+        u"파티 게임",
     },
     {  // pl
         u"GRAFIKA",
@@ -1027,6 +1248,23 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Zdobyto",
         u"ULEPSZONE",
         u"ORYGINALNE",
+        u"GRAJ ONLINE",
+        u"Znajdź idealnych przeciwników przez Internet",
+        u"Graj z innymi online, na podzielonym ekranie lub w sieci (LAN lub VPN)",
+        u"ONLINE",
+        u"Aby grać online, potrzebujesz konta zalogowanego w programie startowym i połączenia z Internetem.",
+        u"Status połączenia online uległ zmianie. Wszelkie niezapisane zmiany zostały utracone.",
+        u"Masz za dużo zalogowanych profilów graczy, by móc grać w tym obszarze gry. Wyloguj dodatkowe profile graczy.",
+        u"GRAJ NA TYM PC",
+        u"Uwaga: Zmiana profilu gracza lub statusu online podczas gry w PGR 4 spowoduje utratę wszelkich niezapisanych postępów.",
+        u"Ten komputer nie jest podłączony do żadnej sieci. Sprawdź kabel lub Wi-Fi, zanim rozpoczniesz grę przez połączenie systemowe.",
+        u"RANKINGI ONLINE",
+        u"RANKING ONLINE",
+        u"Pozyskiwanie Rankingu...",
+        u"Wybierz jeden z najlepszych fantomów online",
+        u"Pozyskiwanie czasówek. ~~/n~~Jedną chwilę...",
+        u"Pobieranie fantomu... Proszę czekać.",
+        u"GRY DRUŻYNOWE",
     },
     {  // ru
         u"ГРАФИКА",
@@ -1092,6 +1330,23 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"Получено",
         u"УЛУЧШЕННАЯ",
         u"ОРИГИНАЛЬНАЯ",
+        u"ИГРАТЬ ОНЛАЙН",
+        u"Найдите идеальных соперников онлайн",
+        u"Играйте с другими онлайн, на разделенном экране или по сети (LAN или VPN)",
+        u"ОНЛАЙН",
+        u"Для игры онлайн нужны учетная запись, открытая в лаунчере, и подключение к Интернету.",
+        u"Состояние сетевого соединения изменено. Любое несохраненное прохождение было утеряно.",
+        u"Для игры в этой зоне слишком много активных профилей игроков. Выйдите из лишних профилей игроков.",
+        u"ИГРАТЬ НА ЭТОМ ПК",
+        u"Внимание! Изменение вашего профиля игрока или сетевого статуса во время игры в PGR 4 приведёт к потере несохранённых данных.",
+        u"Этот компьютер не подключен к сети. Проверьте кабель или Wi-Fi перед игрой по связи между консолями.",
+        u"СПИСКИ ЛИДЕРОВ ОНЛАЙН",
+        u"СПИСОК ЛИДЕРОВ ОНЛАЙН",
+        u"Загрузка списка лидеров...",
+        u"Выберите один из наилучших призраков из списков лидеров онлайн",
+        u"Загрузка трасс для заезда на время. ~~/n~~Подождите...",
+        u"Загрузка призрака... Подождите.",
+        u"КОМАНДА",
     },
     {  // sc
         u"图形",
@@ -1157,6 +1412,23 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"解锁日期：",
         u"增强",
         u"原版",
+        u"在线游戏",
+        u"在线寻找最适合您的对手",
+        u"通过在线、分屏或网络 (LAN 或 VPN) 与其他玩家对战",
+        u"在线",
+        u"要在线游戏，您需要在启动程序中登录帐户并连接网络。",
+        u"在线连接状态已更改。任何未保存的内容都已丢失。",
+        u"在此游戏区域中，您登录的玩家档案过多，以至于无法进行游戏。请注销其他档案。",
+        u"在本 PC 上玩游戏",
+        u"警告 ：PGR 4 游戏过程中更改您的玩家档案或在线状态，将导致任何未保存的进度丢失。",
+        u"本 PC 没有连接到网络。通过系统互联进行游戏之前，请确认网线或 Wi-Fi 已连接。",
+        u"在线排行榜",
+        u"在线排行榜",
+        u"正在读取排行榜...",
+        u"从在线排行榜选择一辆顶级参照车",
+        u"正在获取计时赛目标。~~/n~~请稍候...",
+        u"正在下载参照车... ~~/n~~请稍候。",
+        u"派对游戏",
     },
     {  // tc
         u"視訊",
@@ -1222,6 +1494,23 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"解鎖日期：",
         u"增強",
         u"原版",
+        u"線上遊戲",
+        u"在線上尋找最合適的對手",
+        u"透過線上、分割畫面或網路 (LAN 或 VPN) 與其他車手競速",
+        u"線上",
+        u"要玩線上遊戲，請先在啟動程式登入帳號並連上網路。",
+        u"您的線上連線狀態已改變，所有未儲存的進度已遺失。",
+        u"有太多的玩家設定檔登入，請登出多餘的設定檔。",
+        u"單機多人",
+        u"警告：在進行 PGR 4 遊戲時，變更玩家設定檔或線上連線狀態，會造成任何尚未儲存的進度遺失。",
+        u"這部 PC 沒有連上網路。在玩系統連線遊戲前，請確認網路線或 Wi-Fi 有接妥。",
+        u"線上排行榜",
+        u"線上排行榜",
+        u"取得排行榜資料中...",
+        u"選擇線上排行榜中最頂尖的幽靈車",
+        u"取得計時賽目標時間中。~~/n~~請稍候...",
+        u"下載幽靈車中，請稍候...",
+        u"組隊遊戲",
     },
 };
 
@@ -1418,6 +1707,35 @@ const char16_t* TextIn(Lang lang, Text t) {
         u"DUALSENSE 효과",    u"EFEKTY DUALSENSE",   u"ЭФФЕКТЫ DUALSENSE", u"DUALSENSE 效果",
         u"DUALSENSE 效果"};
     return kName[lang];
+  }
+  // Every character checked against the game's own texts of each language (work/loc_dump); Korean
+  // without the word shader, whose first letter the game's texts do not have.
+  if (t == kVolumetricRestart) {
+    static constexpr const char16_t* kMessage[kLangCount] = {
+        u"Hra se musí restartovat, aby se načetly shadery těchto efektů. Probíhající závod bude "
+        u"ztracen. Restartovat nyní?",
+        u"Das Spiel muss neu gestartet werden, um die Shader dieser Effekte zu laden. Ein "
+        u"laufendes Rennen geht verloren. Jetzt neu starten?",
+        u"The game must restart to load the shaders of these effects. A race in progress will be "
+        u"lost. Restart now?",
+        u"El juego debe reiniciarse para cargar los shaders de estos efectos. Se perderá la "
+        u"carrera en curso. ¿Reiniciar ahora?",
+        u"Le jeu doit redémarrer pour charger les shaders de ces effets. Une course en cours sera "
+        u"perdue. Redémarrer maintenant ?",
+        u"Az effektek árnyalóinak betöltéséhez újra kell indítani a játékot. A folyamatban lévő "
+        u"verseny elvész. Újraindítás most?",
+        u"Il gioco deve essere riavviato per caricare gli shader di questi effetti. Una gara in "
+        u"corso andrà persa. Riavviare ora?",
+        u"エフェクトのシェーダーを読み込むため、ゲームの再起動が必要です。進行中のレースは失われます。再起動しますか?",
+        u"이 효과를 불러오려면 게임을 다시 시작해야 합니다. 진행 중인 레이스는 사라집니다. 지금 "
+        u"다시 시작하시겠습니까?",
+        u"Aby wczytać shadery tych efektów, trzeba ponownie uruchomić grę. Trwający wyścig "
+        u"zostanie utracony. Uruchomić teraz?",
+        u"Чтобы загрузить шейдеры этих эффектов, нужно перезапустить игру. Текущая гонка будет "
+        u"потеряна. Перезапустить сейчас?",
+        u"需要重新启动游戏以加载这些效果的着色器。正在进行的比赛将会丢失。现在重新启动吗?",
+        u"需要重新啟動遊戲以載入這些效果的著色器。進行中的比賽將會遺失。現在重新啟動嗎？"};
+    return kMessage[lang];
   }
   if (t == kUpscalerXess) return u"INTEL XESS";
   // ~~/sN~~: the game's own size of a text, in hundredths; N so that the name ends before the line's
@@ -1670,7 +1988,9 @@ Values CurrentValues() {
   v.details = std::clamp(REXCVAR_GET(pgr4_native_details), 0, 3);
   v.crowd3d = REXCVAR_GET(pgr4_crowd_all_3d) ? 1 : 0;
   v.car_flare = std::clamp(REXCVAR_GET(pgr4_native_car_flare), 0, 2);
-  v.volumetric = REXCVAR_GET(pgr4_native_volumetric) ? 1 : 0;
+  // On with both: the launcher's choice (their shaders prepared) and the game's own switch.
+  v.volumetric =
+      REXCVAR_GET(pgr4_native_volumetric_effects) && REXCVAR_GET(pgr4_native_volumetric) ? 1 : 0;
   v.sharp[1] = std::clamp(int(std::lround(REXCVAR_GET(pgr4_native_sharpen_dlss) * 20)), 0, 20);
   v.sharp[2] = std::clamp(int(std::lround(REXCVAR_GET(pgr4_native_sharpen_fsr) * 20)), 0, 20);
   v.sharp[3] = std::clamp(int(std::lround(REXCVAR_GET(pgr4_native_sharpen_xess) * 20)), 0, 20);
@@ -1718,6 +2038,25 @@ int ShownKind(const Values& v) {
   return v.upscaler ? v.upscaler : (pgr4::native::streamline::Active() ? 1 : 2);
 }
 
+// Local addition (28/12/2026, Tazz: « en jeu l'option ne doit pas apparaître quand le pack n'est pas
+// présent »): the HD textures' pack (hd_pack.h), looked for once, at the game's start (Pgr4FindHdPack),
+// as the renderer lists it once: one put there while the game runs is not in it before the next start.
+bool HdPackThere() {
+  static const bool there = [] {
+    const std::string name = REXCVAR_GET(pgr4_native_texture_hd_pack);
+    wchar_t exe[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    pgr4::HdPack pack;
+    if (!name.empty())
+      pack = pgr4::FindHdPack(std::filesystem::path(exe).parent_path() / std::filesystem::path(name));
+    REXLOG_INFO("PGR4 HD textures: the pack is {} ({} entries, {} bytes); GRAPHICS {} its row",
+                pack.state, pack.entries, pack.bytes,
+                pack.there || !REXCVAR_GET(pgr4_menu_hd_needs_pack) ? "has" : "does not have");
+    return pack.there;
+  }();
+  return there;
+}
+
 // The page's rows, all of them: the page shows MSAA without an upscaler, the quality and frame
 // generation (when that upscaler has it) with one (PN_Layout).
 std::vector<Row> RowsFor(Page page, const Values& v) {
@@ -1747,7 +2086,9 @@ std::vector<Row> RowsFor(Page page, const Values& v) {
   if (page == kGraphicsPage) {
     // IMAGE AND SMOOTHNESS: the upscaler, its page on A (PN_open).
     rows.push_back({"image", kImageOpen, upscalers, upscaler});
-    rows.push_back({"hd", kHdRow, {kOffFemPlural, kOnFemPlural}, v.hd});
+    // Local change (28/12/2026): without its pack no row, and its setting left as it is (DecodePage).
+    if (HdPackThere() || !REXCVAR_GET(pgr4_menu_hd_needs_pack))
+      rows.push_back({"hd", kHdRow, {kOffFemPlural, kOnFemPlural}, v.hd});
     rows.push_back({"reflect", kReflectRow, {kOffMascPlural, kOnMascPlural}, v.reflect});
     rows.push_back({"details", kDetailsRow, {kDetailOriginal, kDetailHigh, kDetailUltra, kDetailUltraPlus},
                     v.details});
@@ -1756,7 +2097,9 @@ std::vector<Row> RowsFor(Page page, const Values& v) {
     // Local change (21/11/2026, Tazz): the volumetric fog and lights, the overlay's checkbox
     // (pgr4_native_volumetric, read at each frame), off by default.
     // Local change (22/11/2026): only with the launcher's VOLUMETRIC EFFECTS on.
-    if (REXCVAR_GET(pgr4_native_volumetric_effects))
+    // Local change (29/12/2026, Tazz: « je voudrais que le choix soit tjs disponible »): always;
+    // turned on without the launcher's, the restart is asked first (PN_AskVolumetric).
+    if (REXCVAR_GET(pgr4_native_volumetric_effects) || REXCVAR_GET(pgr4_menu_volumetric_always))
       rows.push_back({"volumetric", kVolumetricRow, {kOffMascPlural, kOnMascPlural}, v.volumetric});
     // GTAO (in races, the garage, replays and the photo mode): hidden on 03/11/2026 (1.3 ms a frame at
     // scale 3 for little to see), back on 14/11/2026 at Tazz's request; off by default (pgr4_native_gtao).
@@ -2018,6 +2361,22 @@ std::string PageScript(Page page, const Values& values) {
     s += "  GUI.restart_title = " + Id(kRestartTitle) + "\n";
     s += "  GUI.restart_message = " + Id(kRestartMessage) + "\n";
   }
+  // Local change (29/12/2026): the volumetric effects' shaders: the launcher prepares them at each
+  // start when its own choice is on (pgr4_native_volumetric_effects, which the running game never
+  // changes). Off as the game started: they are missing, turning the effects on asks to restart.
+  if (page == kGraphicsPage) {
+    const bool prepared = REXCVAR_GET(pgr4_native_volumetric_effects);
+    if (!prepared && REXCVAR_GET(pgr4_menu_volumetric_always)) {
+      s += "  GUI.restart_title = " + Id(kRestartTitle) + "\n";
+      s += "  GUI.volumetric_message = " + Id(kVolumetricRestart) + "\n";
+    }
+    REXLOG_INFO("PGR4 menu: volumetric effects {}, their shaders {} by the launcher "
+                "(pgr4_native_volumetric_effects {}, pgr4_native_volumetric {}){}",
+                values.volumetric ? "on" : "off", prepared ? "prepared" : "not prepared", prepared,
+                REXCVAR_GET(pgr4_native_volumetric),
+                prepared && r && !r->volumetrics() ? " FAULT: prepared, the renderer has none"
+                                                   : "");
+  }
   // Local addition (12/12/2026, branch xe): XeSS-FG chosen after DLSS-G ran in this session applies
   // at the next launch (NativeRenderer::XessFgNeedsRelaunch): the restart asked on leaving (PN_AskXefg).
   if (page != kDisplayPage && NativeRenderer::XessFgNeedsRelaunch() &&
@@ -2097,6 +2456,7 @@ function StartLoop(a) return true end
 function MessageUpdate(msg, a, b, c, d)
   if GUI.finished == true then return end
   if (msg == "BUTTON_BACK" or msg == "BUTTON_NEXT") and PN_AskRestart() then return end
+  if (msg == "BUTTON_BACK" or msg == "BUTTON_NEXT") and PN_AskVolumetric() then return end
   if (msg == "BUTTON_BACK" or (msg == "BUTTON_NEXT" and not (PN_open ~= nil and GUI.visible[GUI.optionChosen + 1] == PN_open))) and PN_AskXefg() then return end
   if (msg == "BUTTON_BACK" or msg == "BUTTON_NEXT") and PN_TellNextRace() then return end
   if msg == "BUTTON_BACK" then
@@ -2146,6 +2506,25 @@ function PN_AskRestart()
     end,
   }
   SetupCustomPopup("PGR4_RESTART")
+  return true
+end
+-- The volumetric effects turned on while the launcher has not prepared their shaders
+-- (GUI.volumetric_message): the restart asked as the render scale's, through the launcher, which
+-- prepares them. No: off again.
+function PN_AskVolumetric()
+  if GUI.volumetric_message == nil then return false end
+  if CustomPopup == nil or SetupCustomPopup == nil then return false end
+  if UIButtons.GetSelection(GUI.volumetric_ID) ~= 1 then return false end
+  CustomPopup.Data["PGR4_VOLUMETRIC"] = {
+    darken = true,
+    title_text_ID = GUI.restart_title,
+    message_text_ID = GUI.volumetric_message,
+    next_text_ID = UIText.IDS_YES_A,
+    back_text_ID = UIText.IDS_NO_B,
+    next_screen = "Intro\\PX_" .. PN_Digits() .. ".lua",
+    back_CB = function() UIButtons.SetSelection(GUI.volumetric_ID, 0) end,
+  }
+  SetupCustomPopup("PGR4_VOLUMETRIC")
   return true
 end
 -- XeSS chosen with its frame generation after DLSS-G ran in this session (GUI.xefg_relaunch): it
@@ -3595,6 +3974,101 @@ end
 )lua";
 }
 
+// Local change (27/12/2026, pgr4_online.h): "PLAY ONLINE" in the MULTIPLAYER menu. There (Tazz: « on
+// grise pas on le retire »), it can always be opened: the game's two questions (XboxLive.ReadyForUse,
+// Profile.VerifyForXBL) are yes while this menu asks them, the game being online only from the next
+// page on. The account lost or found while the menu is open (table.getn of pgr4_online_probe, 2312
+// long): the menu made again, where it was, without the line or with it.
+std::string OnlineLineLua() {
+  if (!Pgr4OnlineOffered()) return {};
+  return std::string("local pgr4_online_line = ") + (Pgr4OnlineLine() ? "true" : "false") + R"lua(
+local pgr4_online_init, pgr4_online_message, pgr4_online_update = Init, MessageUpdate, FrameUpdate
+local pgr4_online_probe = {}
+for i = 1, 2312 do pgr4_online_probe[i] = true end
+local function pgr4_online_yes() return true end
+local function pgr4_online_open(f, ...)
+  if not pgr4_online_line then return f(...) end
+  local ready, verify = XboxLive.ReadyForUse, Profile.VerifyForXBL
+  XboxLive.ReadyForUse, Profile.VerifyForXBL = pgr4_online_yes, pgr4_online_yes
+  local result = f(...)
+  XboxLive.ReadyForUse, Profile.VerifyForXBL = ready, verify
+  return result
+end
+function Init() pgr4_online_open(pgr4_online_init) end
+function MessageUpdate(...) return pgr4_online_open(pgr4_online_message, ...) end
+function FrameUpdate(...)
+  pgr4_online_open(pgr4_online_update, ...)
+  if GUI.finished ~= true and CustomPopup.CurrentData == nil and
+     table.getn(pgr4_online_probe) == 1 then
+    GUI.finished = true
+    StoreMenuSelection(GUI.menu_ID)
+    UIScreen.SetNextScreen("Intro\\MultiPlayerMenu.lua")
+  end
+end
+)lua";
+}
+
+// An entry this build does not serve yet, `value` in its menu: a popup instead, with the game's own
+// words `text` (docs/plan_en_ligne.md: ranked races, step 7; leaderboards, step 8).
+std::string OnlineLaterLua(int value, const char* text) {
+  return "local pgr4_later_value, pgr4_later_text = " + std::to_string(value) + ", UIText." + text +
+         R"lua(
+local pgr4_later_message = MessageUpdate
+function MessageUpdate(message, ...)
+  if GUI.finished ~= true and message == "BUTTON_NEXT" and
+     UIButtons.GetSelection(GUI.menu_ID) == pgr4_later_value then
+    PlayMenuNext()
+    CustomPopup.Data["PGR4_ONLINE_LATER"] = {
+      darken = true,
+      title_text_ID = UIText.IDS_XBOX_LIVE,
+      message_text_ID = pgr4_later_text,
+      next_text_ID = UIText.IDS_CONTINUE_A,
+      no_back = true,
+    }
+    SetupCustomPopup("PGR4_ONLINE_LATER")
+    return false
+  end
+  return pgr4_later_message(message, ...)
+end
+)lua";
+}
+
+// The online page (Intro\XboxLiveMenu.lua): back to the MULTIPLAYER menu once the account is lost.
+std::string OnlinePageLua() {
+  return (Pgr4BoardsServed() ? std::string() : OnlineLaterLua(1, "IDS_LEADERBOARD_ERROR")) + R"lua(
+local pgr4_online_update = FrameUpdate
+local pgr4_online_probe = {}
+for i = 1, 2312 do pgr4_online_probe[i] = true end
+function FrameUpdate(...)
+  pgr4_online_update(...)
+  if GUI.finished ~= true and CustomPopup.CurrentData == nil and not UIScreen.IsPopupActive() and
+     table.getn(pgr4_online_probe) == 1 then
+    GUI.finished = true
+    UIScreen.SetNextScreen("Intro\\MultiPlayerMenu.lua")
+  end
+end
+)lua";
+}
+
+// In place of the online page when the account was lost on the way: the MULTIPLAYER menu, asked from
+// FrameUpdate (from Init it is lost: pgr4_signout_to_title). The same for an invitation accepted, whose
+// page (Shared\ProcessGameInvite.lua) ends what GUIBank began.
+constexpr const char* kOnlineGone = R"lua(
+local gone = false
+function Init() UIGlobals.ProcessingGameInvite = false end
+function StartLoop(a) return true end
+function MessageUpdate(m, a, b, c, d) end
+function FrameUpdate(t)
+  if not gone then
+    gone = true
+    UIScreen.SetNextScreen("Intro\\MultiPlayerMenu.lua")
+  end
+end
+function Render() end
+function End() end
+function EndLoop(a) return true end
+)lua";
+
 std::string MultiPlayerMenuWhiteHelp(PPCContext& ctx, uint8_t* base, const std::string& name) {
   return WrapGameScript(ctx, base, name, R"lua(
 local pgr4_init = Init
@@ -3609,7 +4083,7 @@ function Init()
   pgr4_init()
   UIButtons.AddButton = add
 end
-)lua");
+)lua" + OnlineLineLua());
 }
 
 // GUIBank's GlobalUpdate (Screens\GUIBank.lua, run every frame): during a system link game it
@@ -3820,6 +4294,16 @@ void Pgr4BringWindowToFront() {
   SetActiveWindow(hwnd);
 }
 
+// Local addition (28/12/2026): at the game's start (pgr4_app.h).
+void Pgr4FindHdPack() { HdPackThere(); }
+REXCVAR_DEFINE_BOOL(pgr4_menu_hd_needs_pack, true, "PGR4",
+                    "GRAPHICS has its HD TEXTURES row only with their pack beside the game "
+                    "(pgr4_native_texture_hd_pack; off: always); read each time the page opens");
+REXCVAR_DEFINE_BOOL(pgr4_menu_volumetric_always, true, "PGR4",
+                    "GRAPHICS always has its VOLUMETRIC EFFECTS row: turned on while the launcher "
+                    "has not prepared their shaders (pgr4_native_volumetric_effects off as the "
+                    "game started), the game asks to restart (off: the row only with the "
+                    "launcher's choice on)");
 REXCVAR_DEFINE_BOOL(pgr4_signout_title_from_update, true, "PGR4",
                     "Player 2's sign-out goes on to the title screen from GUIBank's GlobalUpdate, "
                     "as the game does on a profile change (off: from Intro\\PGR4_SignOut2.lua's "
@@ -3972,6 +4456,19 @@ struct AchEntry {
 // on Xbox LIVE).
 constexpr uint32_t kAchUnreachable[] = {13, 14, 15, 47, 61, 62, 63, 65};
 
+AchEntry AchRead(const rex::system::util::XdbfGameData& db, const auto& e) {
+  AchEntry a;
+  a.id = uint16_t(e.id);
+  a.image_id = uint32_t(e.image_id);
+  a.gamerscore = uint16_t(e.gamerscore);
+  for (uint32_t x = 1; x < 13; ++x) {
+    const auto language = rex::system::XLanguage(x);
+    a.label[x] = db.GetStringTableEntry(language, uint16_t(e.label_id));
+    a.description[x] = db.GetStringTableEntry(language, uint16_t(e.description_id));
+  }
+  return a;
+}
+
 // The title's achievements in the XDBF's order (ids 12 to 65 for PGR4), read once; without those
 // above with pgr4_menu_achievements_hide_unreachable.
 const std::vector<AchEntry>& AchCatalog() {
@@ -3996,15 +4493,7 @@ const std::vector<AchEntry>& AchCatalog() {
         left_out += " " + std::to_string(uint16_t(e.id));
         continue;
       }
-      AchEntry a;
-      a.id = uint16_t(e.id);
-      a.image_id = uint32_t(e.image_id);
-      a.gamerscore = uint16_t(e.gamerscore);
-      for (uint32_t x = 1; x < 13; ++x) {
-        const auto language = rex::system::XLanguage(x);
-        a.label[x] = db.GetStringTableEntry(language, uint16_t(e.label_id));
-        a.description[x] = db.GetStringTableEntry(language, uint16_t(e.description_id));
-      }
+      AchEntry a = AchRead(db, e);
       points += a.gamerscore;
       list.push_back(std::move(a));
     }
@@ -4085,6 +4574,24 @@ AchStrings AchTexts(Lang lang, const AchEntry& a) {
   if (s.name.empty() || (!missing.empty() && (lacks(s.name) || lacks(s.description))))
     s = get(1);
   return s;
+}
+
+// For the notice of any of them (pgr4_achievement_notice.h): those the screen leaves out too.
+const AchEntry* AchAny(uint32_t id) {
+  static std::mutex mutex;
+  static std::map<uint32_t, AchEntry> others;
+  const std::vector<AchEntry>& list = AchCatalog();
+  const auto listed = std::find_if(list.begin(), list.end(), [&](const AchEntry& a) { return a.id == id; });
+  if (listed != list.end()) return &*listed;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (const auto it = others.find(id); it != others.end()) return &it->second;
+  auto* kernel = rex::system::kernel_state();
+  if (!kernel) return nullptr;
+  const rex::system::util::XdbfGameData db = kernel->title_xdbf();
+  if (!db.is_valid()) return nullptr;
+  for (const auto& e : db.GetAchievements())
+    if (uint32_t(uint16_t(e.id)) == id) return &others.emplace(id, AchRead(db, e)).first->second;
+  return nullptr;
 }
 
 // The PC's local date of a FILETIME, written as in `lang` (empty if there is none).
@@ -4280,6 +4787,21 @@ uint32_t SetPhotoTextureAlpha(uint8_t* base, uint32_t texture, bool alpha) {
 }
 
 }  // namespace
+
+// Local change (29/12/2026): for the notice of an achievement (pgr4_achievement_notice.h).
+std::vector<uint32_t> Pgr4AchievementsListed() {
+  std::vector<uint32_t> ids;
+  for (const AchEntry& a : AchCatalog()) ids.push_back(a.id);
+  return ids;
+}
+bool Pgr4AchievementOf(uint32_t id, int language, std::u16string& name, uint32_t& image) {
+  const AchEntry* const a = AchAny(id);
+  if (!a) return false;
+  name = AchTexts(Lang(std::clamp(language, 0, int(kLangCount) - 1)), *a).name;
+  image = a->image_id;
+  return true;
+}
+uint32_t Pgr4PictureTexel(uint32_t x, uint32_t y, uint32_t width) { return PhotoTexelOffset(x, y, width); }
 
 REX_EXTERN(sub_826C87A0);  // the surface of a texture's level (r3 texture, r4 level)
 REX_EXTERN(sub_826C8C40);  // the surface's D3DSURFACE_DESC (width at +0x18, height at +0x1C)
@@ -4928,6 +5450,9 @@ REX_HOOK_RAW(sub_82883CC0) {
   }
   g_script.clear();
   g_script_pos = 0;
+  if (Pgr4PcTestScript(base, name, &g_script)) return;  // local change (29/12/2026): the PC's test
+  // Local change (27/12/2026): the online mode, before the screen's Init.
+  const bool online_there = Pgr4OnlineScreen(ctx, base, name);
   if (const std::string dir = REXCVAR_GET(pgr4_script_dump_dir); !dir.empty()) {
     std::string file = name;
     for (char& c : file)
@@ -4936,6 +5461,27 @@ REX_HOOK_RAW(sub_82883CC0) {
     std::filesystem::remove(std::filesystem::path(dir) / file, ec);  // read again from the start
   }
   const std::string previous = std::exchange(g_last_screen, name);
+  // Local change (27/12/2026): the friends' window and the pages it opens from (pgr4_online_friends.h).
+  Pgr4FriendsScreen(name);
+  if (EndsWithNoCase(name, kFriendsScript)) {
+    g_script = Pgr4FriendsWindowLua();
+    return;
+  }
+  if (EndsWithNoCase(name, "Shared\\ProcessGameInvite.lua") && !online_there) {
+    g_script = kOnlineGone;
+    return;
+  }
+  if (Pgr4Online() && Pgr4FriendsOn()) {
+    const bool party = EndsWithNoCase(name, "Party\\PartyLobby.lua");
+    if (party || EndsWithNoCase(name, "PlayTime\\Lobby.lua")) {
+      if (std::string script = WrapGameScript(ctx, base, name,
+                                              party ? Pgr4FriendsPartyLua() : Pgr4FriendsLobbyLua());
+          !script.empty()) {
+        g_script = std::move(script);
+        return;
+      }
+    }
+  }
   // Our options pages' own screens (Intro\PG_, PA_, PK_, PR_, PX_, PN_, PD_: the values carried in
   // the name, below) show over the screen that opened them, the pause menu or the main menu: they
   // leave the race screen as it was (pgr4_menu_pages_keep_screen; 21/11/2026, a setting changed
@@ -5184,6 +5730,66 @@ function EndLoop(a) return true end
       return;
     }
   }
+  if (EndsWithNoCase(name, "Intro\\XboxLiveMenu.lua") && Pgr4OnlineOffered()) {
+    if (!online_there) {
+      g_script = kOnlineGone;
+      return;
+    }
+    if (std::string script = WrapGameScript(ctx, base, name, OnlinePageLua() + Pgr4FriendsPageLua());
+        !script.empty()) {
+      g_script = std::move(script);
+      return;
+    }
+  }
+  if (EndsWithNoCase(name, "Intro\\MainMenu.lua")) {
+    if (const std::string line = Pgr4FriendsMainMenuLua(); !line.empty()) {
+      if (std::string script = WrapGameScript(ctx, base, name, line); !script.empty()) {
+        g_script = std::move(script);
+        return;
+      }
+    }
+  }
+  if (EndsWithNoCase(name, "Party\\PartyMenu.lua") && Pgr4Online() && !Pgr4OnlineRanked()) {
+    if (std::string script = WrapGameScript(ctx, base, name, OnlineLaterLua(0, "IDS_LSP_UNAVAILABLE"));
+        !script.empty()) {
+      g_script = std::move(script);
+      return;
+    }
+  }
+  // Local change (28/12/2026): the ghosts' manager looks at PGR on Demand's right only where that service is
+  // there (LSP.LSPServiceUnavailable), and leaves its two lines lit without it: both stay grey, as they are
+  // without the leaderboards.
+  if (EndsWithNoCase(name, "GhostManager\\MainMenu.lua") && Pgr4OnlineBoards() && Pgr4GhostsServed()) {
+    if (std::string script = WrapGameScript(ctx, base, name, R"lua(
+local pgr4_init = Init
+function Init()
+  pgr4_init()
+  UIButtons.SetMenuItemActive(GUI.ghost_menu.ID, 1, false)
+  UIButtons.SetMenuItemActive(GUI.ghost_menu.ID, 3, false)
+end
+)lua");
+        !script.empty()) {
+      g_script = std::move(script);
+      return;
+    }
+  }
+  // Local change (27/12/2026): the search's list asks NetParty.CheckSessionContentInUse about the session
+  // chosen the time before, and only then notes the one chosen now.
+  if (EndsWithNoCase(name, "PlayTime\\XBLChooseSession.lua") && Pgr4OnlineCheckChosen()) {
+    if (std::string script = WrapGameScript(ctx, base, name, R"lua(
+local pgr4_update = MessageUpdate
+function MessageUpdate(msg, ...)
+  if msg == "BUTTON_NEXT" then
+    UIGlobals.NetSessionIndexToJoin = UIButtons.GetSelection(GUI.host_select.ID)
+  end
+  return pgr4_update(msg, ...)
+end
+)lua");
+        !script.empty()) {
+      g_script = std::move(script);
+      return;
+    }
+  }
   if (EndsWithNoCase(name, "Intro\\MultiPlayerMenu.lua")) {
     if (std::string script = MultiPlayerMenuWhiteHelp(ctx, base, name); !script.empty()) {
       g_script = std::move(script);
@@ -5192,7 +5798,8 @@ function EndLoop(a) return true end
   }
   if (EndsWithNoCase(name, "Screens\\GUIBank.lua")) {
     if (std::string script = GuiBankLostHost(ctx, base, name); !script.empty()) {
-      g_script = std::move(script) + HudSideBySideLua();  // local change (25/11/2026)
+      g_script = std::move(script) + HudSideBySideLua() +  // local change (25/11/2026)
+                 Pgr4FriendsNoticeLua();                    // local change (27/12/2026)
       return;
     }
   }
@@ -5296,11 +5903,20 @@ function EndLoop(a) return true end
     g_script = PageScript(kGraphicsPage, DecodePage(name.substr(first, name.size() - 4 - first)));
     return;
   }
-  // The render scale, confirmed: saved, and the game restarts.
+  // The render scale, or the volumetric effects' shaders, confirmed: saved, and the game restarts.
   if (const size_t at = name.find("Intro\\PX_"); at != std::string::npos && EndsWith(name, ".lua")) {
     const size_t first = at + std::strlen("Intro\\PX_");
     g_close_game = CloseGameWindow;
-    ApplyPage(DecodePage(name.substr(first, name.size() - 4 - first)), g_page_values, true);
+    const Values v = DecodePage(name.substr(first, name.size() - 4 - first));
+    // Local change (29/12/2026): the launcher's choice on too, in pgr4.toml only: the launcher
+    // reads it there and prepares the shaders; this game goes on without them until it closes.
+    if (v.volumetric && !REXCVAR_GET(pgr4_native_volumetric_effects)) {
+      Pgr4SaveMenuSwitch("pgr4_native_volumetric_effects", true);
+      Pgr4SaveMenuSwitch("pgr4_native_volumetric", true);
+      REXLOG_INFO("PGR4 menu: volumetric effects turned on without their shaders: both settings on "
+                  "in pgr4.toml, the game restarts for the launcher to prepare them");
+    }
+    ApplyPage(v, g_page_values, true);
     g_script = kQuitScreen;
     return;
   }
@@ -5383,7 +5999,50 @@ struct HiddenWeatherText {
 };
 HiddenWeatherText g_hidden_weather_text[std::size(kHiddenWeathers)];
 constexpr uint32_t kHiddenWeatherChars = 80;  // ReadGuestText stops at 64
+
+// Local change (27/12/2026): the online mode's text in place of the game's `asked`, or `asked`.
+uint32_t OnlineTextFor(const uint8_t* base, uint32_t asked) {
+  if (Pgr4OnlineOffered())
+    for (const OnlineText& text : kOnlineTexts)
+      if (text.game == asked) return kTextBase + text.ours;
+  return asked;
+}
+
+// Local change (27/12/2026): the question before this player leaves their party (IDS_LEAVE_PARTY, asked by
+// PartyLobby.lua alone), without the line under it, which said they would be sent out of it, as a leader
+// can now do. The game's own text in each language, a line break, the question, a line break and that
+// line, up to the second break. `game`: that text; itself when it has no second line.
+constexpr uint32_t kIdsLeaveParty = 0x9F64F2BC;
+constexpr uint32_t kLeavePartyChars = 128;  // 61 at most (German)
+uint32_t g_leave_party_text = 0;            // in guest memory
+uint32_t g_leave_party_said = 0;            // the text last told to the log
+uint32_t LeavePartyText(uint8_t* base, uint32_t game) {
+  constexpr std::u16string_view kBreak = u"~~/n~~";
+  const std::u16string text = ReadGuestText(base, game, 512);
+  if (text.empty()) return game;  // not in this text manager
+  const size_t end = text.find(kBreak, kBreak.size());
+  const bool cut = end != std::u16string::npos && end < kLeavePartyChars;
+  std::lock_guard<std::mutex> lock(g_text_mutex);
+  if (std::exchange(g_leave_party_said, game) != game) {
+    REXLOG_INFO("PGR4 online: the question to leave a party: {} of its {} characters shown{}",
+                cut ? end : text.size(), text.size(), cut ? "" : " (FAULT: no second line found)");
+  }
+  if (!cut) return game;
+  if (!g_leave_party_text)
+    g_leave_party_text = rex::system::kernel_memory()->SystemHeapAlloc(kLeavePartyChars * 2);
+  if (!g_leave_party_text) return game;
+  for (size_t i = 0; i <= end; ++i) {
+    const char16_t c = i < end ? text[i] : u'\0';
+    base[g_leave_party_text + 2 * i] = uint8_t(c >> 8);
+    base[g_leave_party_text + 2 * i + 1] = uint8_t(c & 0xFF);
+  }
+  return g_leave_party_text;
+}
 }  // namespace
+
+REXCVAR_DEFINE_BOOL(pgr4_online_leave_short, true, "PGR4",
+                    "The question before leaving a party, without the game's line that says one will be removed "
+                    "from it");
 
 // sub_8289B1D0(locmgr, hash): the UTF-16BE text of a text id.
 REX_EXTERN(__imp__sub_8289B1D0);
@@ -5395,6 +6054,10 @@ REX_HOOK_RAW(sub_8289B1D0) {
   }
   if (asked >= kLevelNameBase && asked < kLevelNameBase + kLevelNames * kLevelNumbers) {
     ctx.r3.u64 = LevelNameText(ctx, base, asked - kLevelNameBase);
+    return;
+  }
+  if (Pgr4RadiosHasText(asked)) {  // local change (28/12/2026): the player's own radios
+    ctx.r3.u64 = Pgr4RadiosText(base, asked);
     return;
   }
   if (asked >= kWeatherBase && asked < kWeatherBase + std::size(kHiddenWeathers)) {
@@ -5416,17 +6079,34 @@ REX_HOOK_RAW(sub_8289B1D0) {
     ctx.r3.u64 = t.guest;
     return;
   }
+  // Local change (27/12/2026): another of the game's own texts, which says what happened online. Those
+  // the title update brought (from 0x1000 on) are its program's: *(0x82CA1780), as sub_828814C0 asks it.
+  if (const uint32_t why = Pgr4OnlineText(asked); why != asked) {
+    const auto word = [base](uint32_t at) { return rex::memory::load_and_swap<uint32_t>(base + at); };
+    const uint32_t update = word(0x82CA1780);
+    if (why < 0x7FFF && update) {
+      ctx.r3.u64 = update;
+      ctx.r4.u64 = why - 0x1000;
+      rex::runtime::ResolveIndirectFunction(word(word(update) + 4))(ctx, base);
+    } else {
+      ctx.r4.u64 = why;
+      __imp__sub_8289B1D0(ctx, base);
+    }
+    return;
+  }
   // The game's texts given ours instead.
   const uint32_t id =
       asked == kIdsSystemLinkHelp    ? kTextBase + kSystemLinkHelp
-      : asked == kIdsMultiPlayerHelp ? kTextBase + kMultiPlayerHelp
+      : asked == kIdsMultiPlayerHelp
+          ? kTextBase + (Pgr4OnlineReady(base) ? kMultiPlayerOnlineHelp : kMultiPlayerHelp)
       : asked == kIdsLocalXenonHelp
           ? kTextBase + (rex::input::PlayStationLayout() ? kLocalXenonHelpPs : kLocalXenonHelp)
-          : asked;
+          : OnlineTextFor(base, asked);
   // Local change (03/12/2026): the achievements' screen's texts too (kAchBase), in the language
   // found the same way.
   const bool achievement = id >= kAchBase && id < kAchBase + kAchIds;
-  if ((id >= kTextBase && id < kTextBase + kTextCount) || achievement) {
+  const bool friends = Pgr4FriendsHasText(id);  // local change (27/12/2026)
+  if ((id >= kTextBase && id < kTextBase + kTextCount) || achievement || friends) {
     const uint64_t locmgr = ctx.r3.u64;
     ctx.r4.u64 = kIdsGraphicsText;
     __imp__sub_8289B1D0(ctx, base);
@@ -5453,7 +6133,8 @@ REX_HOOK_RAW(sub_8289B1D0) {
       }
       if (g_lang != before) REXLOG_INFO("PGR4 menu: page language {}", uint32_t(g_lang));
     }
-    if (const uint32_t addr = achievement ? AchGuestText(g_lang, id - kAchBase)
+    if (const uint32_t addr = friends       ? Pgr4FriendsText(base, id, g_lang)
+                              : achievement ? AchGuestText(g_lang, id - kAchBase)
                                           : GuestText(g_lang, Text(id - kTextBase))) {
       ctx.r3.u64 = addr;
       return;
@@ -5462,6 +6143,8 @@ REX_HOOK_RAW(sub_8289B1D0) {
     ctx.r4.u64 = asked;
   }
   __imp__sub_8289B1D0(ctx, base);
+  if (asked == kIdsLeaveParty && REXCVAR_GET(pgr4_online_leave_short))  // local change (27/12/2026)
+    ctx.r3.u64 = LeavePartyText(base, ctx.r3.u32);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -5479,7 +6162,9 @@ namespace {
 // 0x1074, main menu value 7), and the Multiplayer menu's IDS_ON_XBOX_LIVE (PLAY ON XBOX LIVE):
 // its split screen and system link stay. The Options menu's IDS_CHANGE_SAVE_LOCATION (value 10)
 // too: the save always goes to the one storage device the PC has.
-constexpr uint32_t kHiddenTexts[] = {0x5375EAB6, 0x1074, 0x930DCDD9, 0x1C44C3BE};
+// Local change (27/12/2026): IDS_ON_XBOX_LIVE stays with an account connected (Pgr4OnlineLine).
+constexpr uint32_t kIdsOnXboxLive = 0x930DCDD9;
+constexpr uint32_t kHiddenTexts[] = {0x5375EAB6, 0x1074, kIdsOnXboxLive, 0x1C44C3BE};
 // The main menu's MULTIPLAYER (value 1), after which go the game's PGR SHOP (IDS_ACHIEVEMENTS,
 // value 2), PC DISPLAY (value 99) and PC GRAPHICS (value 6), our texts, then the game's OPTIONS
 // (value 5); the game's own PGR SHOP and OPTIONS, added later, go. PGR ON DEMAND stays last. The
@@ -5621,6 +6306,22 @@ REX_HOOK_RAW(sub_825DEF08) {
       return;
     }
   }
+  // Local change (27/12/2026): the friends' scripts (pgr4_online_friends.h): a number back, pushed on
+  // the Lua stack as sub_82506330 does (its top at +8).
+  if (LuaNumber(ctx, base, ctx.r3.u32, 2) == kFriendsKind) {
+    const uint32_t L = ctx.r3.u32;
+    const double answer = Pgr4FriendsCall(base, LuaNumber(ctx, base, L, 1), LuaNumber(ctx, base, L, 3));
+    Pgr4DrawAchievementPicture(ctx, base);  // local change (29/12/2026): the notice just put up may ask for one
+    const uint32_t top = LoadBe32(base, L + 8);
+    uint64_t bits;
+    std::memcpy(&bits, &answer, 8);
+    StoreBe32(base, top, uint32_t(bits >> 32));
+    StoreBe32(base, top + 4, uint32_t(bits));
+    StoreBe32(base, top + 8, 3);  // LUA_TNUMBER
+    StoreBe32(base, L + 8, top + 16);
+    ctx.r3.u64 = 1;
+    return;
+  }
   // Local change (04/12/2026): the DUALSENSE EFFECTS rows' save (AdaptiveGeneralLua,
   // PauseOptionsLua): the selection (0 OFF, kDsPresetFirst + 0-2 a preset) and the page; nothing
   // enumerated, no results.
@@ -5692,7 +6393,7 @@ REX_HOOK_RAW(sub_82893F68) {
       return;
     }
     for (const uint32_t hidden : kHiddenTexts)
-      if (id == hidden) {
+      if (id == hidden && !(id == kIdsOnXboxLive && Pgr4OnlineLine())) {
         g_skip_help = true;
         ctx.r3.u64 = 0;  // no results
         return;
@@ -5853,8 +6554,9 @@ REX_HOOK_RAW(sub_82521A00) {
   std::memcpy(&count, &bits, 8);
   // Local change: GlobalUpdate's question (table.getn of its 2311-long probe): 1 once Back + Start
   // asked for player 2's sign-out (Pgr4SignOutAsked), else 0.
-  if (count == 2311.0) {
-    count = Pgr4SignOutAsked() ? 1.0 : 0.0;
+  // Local change (27/12/2026): the same for the online line (OnlineLineLua), 2312 long.
+  if (count == 2311.0 || count == 2312.0) {
+    count = (count == 2311.0 ? Pgr4SignOutAsked() : Pgr4OnlineLineChanged(base)) ? 1.0 : 0.0;
     std::memcpy(&bits, &count, 8);
     StoreBe32(base, slot, uint32_t(bits >> 32));
     StoreBe32(base, slot + 4, uint32_t(bits));
@@ -6911,7 +7613,6 @@ REX_HOOK_RAW(sub_82579B20) {
 // after it the same way. X hands the row's value to Profile.ToggleCheat (sub_825E56D0), which keeps
 // five bytes in the profile, 0 to 4: ours has its own value and is kept in pgr4.toml, the profile
 // untouched.
-void Pgr4SaveMenuSwitch(const char* key, bool value);  // pgr4_hooks.cpp
 namespace {
 constexpr uint32_t kCheatEventsValue = 100, kLastGameCheat = 1;
 constexpr uint32_t kLocManager = 0x82CA178C;  // sub_8289B1D0's, as sub_828814C0 gives it

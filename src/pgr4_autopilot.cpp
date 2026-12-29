@@ -37,6 +37,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "pgr4_online_sessions.h"
+
 REXCVAR_DEFINE_STRING(pgr4_autopilot_dir, "", "PGR4",
                       "Development: the test driver's folder (drive.txt, drive_status.txt); empty: off");
 REXCVAR_DEFINE_DOUBLE(pgr4_autopilot_steer_gain, 2.2, "PGR4",
@@ -476,8 +478,10 @@ void Pgr4RaceWeather(const uint8_t* base) {
     return s;
   };
   g_pgr4_guest_base = base;
-  const auto force = [base](uint32_t at, int32_t value) {
-    if (value < 0) return;
+  // Local change (27/12/2026): online, every PC has the weather the host chose.
+  const bool host_s = Pgr4OnlineSameRace();
+  const auto force = [base, host_s](uint32_t at, int32_t value) {
+    if (value < 0 || host_s) return;
     auto* b = const_cast<uint8_t*>(base) + at;
     b[0] = uint8_t(value >> 24); b[1] = uint8_t(value >> 16); b[2] = uint8_t(value >> 8); b[3] = uint8_t(value);
   };
@@ -495,7 +499,8 @@ void Pgr4RaceWeather(const uint8_t* base) {
     if (!readable(entry) || be32(entry + 4) != city) continue;
     city_name = text_at(be32(entry));
     const uint32_t records = be32(entry + 0x14), record_count = be32(entry + 0x18);
-    if (const std::string wanted = REXCVAR_GET(pgr4_debug_weather_name); !wanted.empty() && readable(records)) {
+    if (const std::string wanted = REXCVAR_GET(pgr4_debug_weather_name);
+        !wanted.empty() && !host_s && readable(records)) {
       for (uint32_t w = 0; w < record_count && w < 64; ++w)
         if (text_at(be32(records + w * 0x7C)).find(wanted) != std::string::npos) {
           lighting = w;

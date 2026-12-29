@@ -5,6 +5,7 @@
 #include "profile.h"
 #include "render_targets.h"  // DrawResolutionScale
 #include "rebuild_probe.h"  // development (08/12/2026): the pipeline rebuild timed
+#include "xpress_huffman.h"  // local change: the HD pack's entries unpacked by the game itself
 
 #include <rex/filesystem.h>
 #include <rex/graphics/pipeline/texture/info.h>
@@ -454,6 +455,19 @@ REXCVAR_DEFINE_STRING(pgr4_native_texture_hd_trace, "", "PGR4 native",
 REXCVAR_DEFINE_BOOL(pgr4_native_texture_hd_reload, false, "PGR4 native",
                     "Set: the HD textures' folder listed again and every HD texture read again "
                     "(new or changed files without restarting); set back to false at once");
+// Local change (27/12/2026, Tazz: "et mon jeu a crash"): Windows had no memory left to give (RAM and
+// page file promised to the last MB), an HD file's buffer threw std::bad_alloc on its reader's thread
+// and nothing caught it: the whole game ended. Now that file counts as one that cannot be read, a case
+// MakeHd's callers already have: the texture keeps the game's own version.
+REXCVAR_DEFINE_BOOL(pgr4_native_texture_hd_no_memory_guard, true, "PGR4 native",
+                    "An HD texture Windows has no memory for keeps the game's version; off: the game "
+                    "ends there, as before");
+// Local change (28/12/2026, Tazz: "sur steamdeck le jeu crash avec le pack hd"): the pack's entries were
+// unpacked by Windows' Cabinet.dll, whose functions Proton does not have: the game ended at the first
+// one. Now by the game itself, the same bytes (xpress_huffman.h).
+REXCVAR_DEFINE_BOOL(pgr4_native_texture_hd_own_unpack, true, "PGR4 native",
+                    "The HD pack unpacked by the game itself, as Proton (Steam Deck) needs; off: by "
+                    "Windows' Cabinet.dll, as before");
 REXCVAR_DEFINE_BOOL(pgr4_native_texture_watch, false, "PGR4 native",
                     "Development: write in the log an HD version shown on a content that is not its own");
 REXCVAR_DEFINE_BOOL(pgr4_native_texture_hd, true, "PGR4 native",
@@ -564,9 +578,29 @@ void HdRead(const std::filesystem::path& pack, const HdSource& s, std::vector<ui
     out = std::move(packed);
     return;
   }
+  out.resize(s.usize);  // before the decompressor: it may throw (HdReadGuarded)
+  if (s.algo == pgr4::xpress::kXpressHuffman && REXCVAR_GET(pgr4_native_texture_hd_own_unpack)) {
+    const uint64_t t0 = NowNs();
+    pgr4::xpress::Fault fault;
+    if (!pgr4::xpress::Unpack(packed.data(), packed.size(), out.data(), out.size(), &fault)) {
+      PGR4_LOG_FIRST(8, WARN,
+                     "PGR4 native textures: pack entry at {} not unpacked (FAULT: {}; {} of {} bytes "
+                     "read, {} of {} made)",
+                     s.offset, fault.what, fault.in, packed.size(), fault.out, out.size());
+      out.clear();
+      return;
+    }
+    PGR4_LOG_FIRST(1, INFO,
+                   "PGR4 native textures: the HD pack unpacked by the game itself: its first entry, {} "
+                   "bytes from {}, in {:.2f} ms",
+                   out.size(), packed.size(), (NowNs() - t0) / 1e6);
+    return;
+  }
   DECOMPRESSOR_HANDLE d = nullptr;
-  if (!CreateDecompressor(s.algo, nullptr, &d)) return;
-  out.resize(s.usize);
+  if (!CreateDecompressor(s.algo, nullptr, &d)) {
+    out.clear();
+    return;
+  }
   SIZE_T got = 0;
   if (!Decompress(d, packed.data(), packed.size(), out.data(), out.size(), &got) ||
       got != s.usize) {
@@ -574,6 +608,25 @@ void HdRead(const std::filesystem::path& pack, const HdSource& s, std::vector<ui
     out.clear();
   }
   CloseDecompressor(d);
+}
+// Local change (27/12/2026, pgr4_native_texture_hd_no_memory_guard): HdRead, a file there is no memory
+// for left empty, as one that cannot be read.
+void HdReadGuarded(const std::filesystem::path& pack, const HdSource& s, uint64_t hash,
+                   std::vector<uint8_t>& out) {
+  if (!REXCVAR_GET(pgr4_native_texture_hd_no_memory_guard)) return HdRead(pack, s, out);
+  try {
+    HdRead(pack, s, out);
+  } catch (const std::bad_alloc&) {
+    std::vector<uint8_t>().swap(out);
+    MEMORYSTATUSEX m = {};
+    m.dwLength = sizeof(m);
+    GlobalMemoryStatusEx(&m);
+    PGR4_LOG_FIRST(64, WARN,
+                   "PGR4 native textures: no memory for {:016X}'s HD file ({} KB): the game's own "
+                   "version kept; Windows can still give {} of {} MB, RAM free {} of {} MB",
+                   hash, (s.usize ? s.usize : s.csize) / 1024, m.ullAvailPageFile >> 20,
+                   m.ullTotalPageFile >> 20, m.ullAvailPhys >> 20, m.ullTotalPhys >> 20);
+  }
 }
 constexpr int kHdReaders = 2;
 void HdReader(HdFiles& hd) {
@@ -595,8 +648,8 @@ void HdReader(HdFiles& hd) {
       pack = hd.pack;
     }
     auto file = std::make_shared<HdData>();
-    HdRead(pack, path, file->file);
-    if (with_normal) HdRead(pack, normal, file->normal);
+    HdReadGuarded(pack, path, hash, file->file);
+    if (with_normal) HdReadGuarded(pack, normal, hash, file->normal);
     const size_t bytes = file->file.size() + file->normal.size();
     std::lock_guard<std::mutex> lock(hd.mutex);
     hd.asked.erase(hash);
@@ -2598,7 +2651,10 @@ bool TextureCache::Get(const uint32_t fetch_dwords[6], ID3D12GraphicsCommandList
   }
 #endif
   // Local change: an HD file the reader thread had not read at the upload, once it has.
-  if (t->hd_pending) TakeHd(*t, list, frame_fence);
+  if (t->hd_pending) {
+    TakeHd(*t, list, frame_fence);
+    if (t->hd_pending) hd_waiting_.fetch_add(1, std::memory_order_relaxed);
+  }
   // Local change: the HD version on or off as pgr4_native_texture_hd says, at once.
   if (t->hd_current) {
     const bool want = HdOnFor(t->hd_hash);
@@ -2904,6 +2960,10 @@ void TextureCache::PumpPreload(ID3D12GraphicsCommandList* list, uint64_t frame_f
   }
 }
 
+uint64_t TextureCache::HdToCome() const {
+  return HdOn() ? preload_list_.size() - preload_next_ + preload_asked_.size() + hd_waited_ : 0;
+}
+
 void TextureCache::SetNoScene(bool no_scene) {
   g_no_scene.store(no_scene, std::memory_order_relaxed);
 }
@@ -3045,6 +3105,7 @@ void TextureCache::Retire(uint64_t completed_fence) {
   }
   EvictOverBudget(completed_fence);
   hd_frame_bytes_.store(0, std::memory_order_relaxed);
+  hd_waited_ = hd_waiting_.exchange(0, std::memory_order_relaxed);
   // Local change: pgr4_native_texture_hd switched: every texture with an HD version follows at
   // once (the draws keep their bindings while the texture's generation stays, so Get would not).
   // Local change: pgr4_native_texture_hd_reload: every texture with an HD version takes it

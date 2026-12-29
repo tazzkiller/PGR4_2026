@@ -1,0 +1,281 @@
+rules_version = '2';
+
+// PGR4's friends, ranked levels and leaderboards (src/online/friends.h, levels.h, boards.h): who may read
+// and write what. The game talks to Firestore from its players' own PCs, so these rules alone keep one
+// player's data from another. Published by hand in the Firebase console (docs/regles_firestore.md);
+// without them nobody reads or writes anything.
+//
+//   names/<nickname in small letters>   { uid, name }         whose nickname it is, as they write it
+//   players/<uid>                       { here, doing, at, room, party }
+//                                       a player, as their friends see them; room and party only where
+//                                       friends may enter uninvited
+//   links/<uid>_<uid>                   { of, names, state, by, at, invites }
+//                                       two players, the smaller uid first
+//   levels/<player>                     { open, m3 to m7: { mu, sigma, games } }
+//                                       a player's level in each ranked discipline, and the championships
+//                                       they entered that are not counted yet
+//   races/<number>                      { mode, at, who, said, ended }
+//                                       a ranked championship: its players, then their reports of its end
+//   boards/<number>/scores/<player>     { note, name, what, at }
+//                                       a player's best on one of the game's leaderboards; m3 to m7: their
+//                                       level in a ranked discipline, without `what`
+//
+// Every date is the server's own (request.time): a PC's clock is worth nothing here.
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Firebase itself gives this address to one account only (src/online/account.cpp, AddressOf).
+    function signedIn() {
+      return request.auth != null
+          && request.auth.token.email is string
+          && request.auth.token.email.matches('[a-z][a-z0-9]{0,14}@pgr4[.]local');
+    }
+    function me() { return request.auth.uid; }
+    function small() { return request.auth.token.email.split('@')[0]; }
+    function next() { return request.resource.data; }
+    function nickname(text) { return text is string && text.matches('[A-Za-z][A-Za-z0-9]{0,14}'); }
+    function mine(text) { return nickname(text) && text.lower() == small(); }
+
+    // A nickname is asked for one at a time: nobody gets the list of them.
+    match /names/{name} {
+      allow get: if signedIn();
+      allow create, update: if signedIn() && name == small()
+                            && next().keys().hasOnly(['uid', 'name'])
+                            && next().uid == me() && mine(next().name);
+      allow delete: if signedIn() && name == small();
+    }
+
+    match /players/{uid} {
+      function linked() {
+        let pair = me() < uid ? me() + '_' + uid : uid + '_' + me();
+        return get(/databases/$(database)/documents/links/$(pair)).data.state == 'friends';
+      }
+      allow get: if signedIn() && (uid == me() || linked());
+      allow create, update: if signedIn() && uid == me()
+                            && next().keys().hasOnly(['here', 'doing', 'at', 'room', 'party'])
+                            && next().here is bool
+                            // The game's own thirteen (its XboxLive.SetPresence).
+                            && next().doing is int && next().doing >= 0 && next().doing <= 12
+                            && (!next().keys().hasAny(['room', 'party'])
+                                || (next().room is string && next().room.matches('[0-9A-F]{16}')
+                                    && next().party is bool))
+                            && next().at == request.time;
+      allow delete: if signedIn() && uid == me();
+    }
+
+    match /links/{pair} {
+      function now() { return resource.data; }
+      function other(two) { return two[0] == me() ? two[1] : two[0]; }
+      function changes(fields) { return next().diff(now()).affectedKeys().hasOnly(fields); }
+
+      // A request. The nickname given for the other is that very account's.
+      function asks() {
+        let two = pair.split('_');
+        return two.size() == 2 && two[0] < two[1] && me() in two
+            && next().keys().hasOnly(['of', 'names', 'state', 'by', 'at'])
+            && next().of == two
+            && next().state == 'asked' && next().by == me() && next().at == request.time
+            && next().names.keys().hasOnly(two)
+            && mine(next().names[me()])
+            && nickname(next().names[other(two)])
+            && get(/databases/$(database)/documents/names/$(next().names[other(two)].lower())).data
+               == {'uid': other(two), 'name': next().names[other(two)]};
+      }
+      // The one who was asked says yes.
+      function accepts() {
+        return now().state == 'asked' && now().by != me()
+            && next().state == 'friends'
+            && changes(['state', 'at']) && next().at == request.time;
+      }
+      // Whatever they were, but not over the other's own block.
+      function blocks() {
+        return now().state != 'blocked'
+            && next().state == 'blocked' && next().by == me()
+            && changes(['state', 'by', 'at', 'invites']) && next().at == request.time
+            && !('invites' in next());
+      }
+
+      function before() { return now().get('invites', {}); }
+      function after() { return next().get('invites', {}); }
+      // Into the party or the race with that number. Not again before 25 s: a notice stays 7 s on the
+      // other's screen (src/pgr4_online_friends.cpp), the rest is for one who would insist.
+      function invites() {
+        return now().state == 'friends' && changes(['invites'])
+            && after().diff(before()).affectedKeys().hasOnly([me()])
+            && after()[me()].keys().hasOnly(['room', 'party', 'at'])
+            && after()[me()].room is string && after()[me()].room.matches('[0-9A-F]{16}')
+            && after()[me()].party is bool
+            && after()[me()].at == request.time
+            && (!(me() in before())
+                || before()[me()].room == ''
+                || request.time > before()[me()].at + duration.value(25, 's'));
+      }
+      // An invitation taken back by who sent it, or answered by who got it: no number any more.
+      function empties(who) {
+        return who in before() && who in after()
+            && after().diff(before()).affectedKeys().hasOnly([who])
+            && after()[who].diff(before()[who]).affectedKeys().hasOnly(['room'])
+            && after()[who].room == '';
+      }
+      function ends() {
+        return now().state == 'friends' && changes(['invites'])
+            && (empties(now().of[0]) || empties(now().of[1]));
+      }
+
+      allow get, list: if signedIn() && me() in resource.data.of;
+      allow create: if signedIn() && asks();
+      allow update: if signedIn() && me() in resource.data.of
+                    && (accepts() || blocks() || invites() || ends());
+      // A request taken back or refused, a friend no more, one's own block lifted.
+      allow delete: if signedIn() && me() in resource.data.of
+                    && (now().state != 'blocked' || now().by == me());
+    }
+
+    // A player's number in the game: the first 48 bits of their uid's SHA-256 (src/online/levels.cpp,
+    // PlayerBits). It opens nothing.
+    function player() { return 'p' + hashing.sha256(me()).toHexString().lower()[0:12]; }
+    function newcomer() { return {'mu': 3, 'sigma': 1, 'games': 0}; }
+
+    match /levels/{who} {
+      function had() { return resource == null ? {} : resource.data; }
+      function open() { return had().get('open', []); }
+      function changes(fields) { return next().diff(had()).affectedKeys().hasOnly(fields); }
+
+      // Into a championship: with its own document, in the same write (races, joins).
+      function enters() {
+        let race = next().open[next().open.size() - 1];
+        return changes(['open'])
+            && race is string && race.matches('[0-9a-f]{16}') && !(race in open())
+            && next().open == open().concat([race])
+            && player() in getAfter(/databases/$(database)/documents/races/$(race)).data.who;
+      }
+      // One that has ended, once: what its reports say cannot be worked out here, only that they name this
+      // player, and that the new level is one that a single result can give (src/online/skill.cpp).
+      function counts() {
+        let gone = open().removeAll(next().open);
+        let race = get(/databases/$(database)/documents/races/$(gone[0])).data;
+        let before = had().get(race.mode, newcomer());
+        let after = next()[race.mode];
+        return gone.size() == 1 && next().open == open().removeAll(gone)
+            && changes(['open', race.mode])
+            && race.who.size() > 1 && player() in race.who && named(race)
+            && after.keys().hasOnly(['mu', 'sigma', 'games'])
+            && after.games is int && after.games == before.games + 1
+            && after.mu is number && after.sigma is number && after.sigma > 0
+            && after.sigma * after.sigma <= before.sigma * before.sigma + 0.0001001
+            && math.abs(after.mu - before.mu) <= 3 * before.sigma;
+      }
+      // One without a result for this player: nobody saw its end, or it went without them.
+      function gives() {
+        let gone = open().removeAll(next().open);
+        let race = /databases/$(database)/documents/races/$(gone[0]);
+        return gone.size() == 1 && next().open == open().removeAll(gone)
+            && changes(['open'])
+            && (!exists(race) || without(get(race).data));
+      }
+      function named(race) {
+        return race.get('said', {}).values().join('|').matches('.*[|]' + player() + ':.*');
+      }
+      function without(race) {
+        return race.get('said', {}).size() == 0
+             ? request.time > race.at + duration.value(1, 'd')
+             : !named(race);
+      }
+
+      // Shown to whoever plays with them, as on the console.
+      allow get: if signedIn();
+      allow create, update: if signedIn() && who == player() && (enters() || counts() || gives());
+      allow delete: if signedIn() && who == player();
+    }
+
+    match /races/{race} {
+      function was(field) { return resource == null ? {} : resource.data.get(field, {}); }
+      // At one's own level of that moment, before anybody has reported: all register within the game's own
+      // ten seconds (0x825D54D8), a minute is for the slow ones.
+      function joins() {
+        let mine = getAfter(/databases/$(database)/documents/levels/$(player())).data;
+        let level = mine.get(next().mode, newcomer());
+        let entry = next().who[player()];
+        return race.matches('[0-9a-f]{16}')
+            && next().keys().hasOnly(['mode', 'at', 'who'])
+            && next().mode in ['m3', 'm4', 'm5', 'm6', 'm7'] && next().at == request.time
+            && next().who.diff(was('who')).affectedKeys().hasOnly([player()])
+            && !(player() in was('who')) && next().who.size() <= 8
+            && entry.keys().hasOnly(['mu', 'sigma', 'host']) && entry.host is bool
+            && entry.mu == level.mu && entry.sigma == level.sigma
+            && race in mine.open;
+      }
+      function goesOn() {
+        return next().mode == resource.data.mode
+            && request.time < resource.data.at + duration.value(1, 'm');
+      }
+      // Its end as this player's PC saw it, once.
+      function reports() {
+        let text = next().said[player()];
+        return player() in resource.data.who && !(player() in was('said'))
+            && next().diff(resource.data).affectedKeys().hasOnly(['said', 'ended'])
+            && next().said.diff(was('said')).affectedKeys().hasOnly([player()])
+            && next().ended == request.time
+            && text is string && text.matches('[0-9]{1,3}([|]p[0-9a-f]{12}:-?[0-9]{1,18}:p[0-9a-f]{12}){1,8}');
+      }
+
+      allow get: if signedIn() && (resource == null || player() in resource.data.who);
+      allow create: if signedIn() && joins();
+      allow update: if signedIn() && (reports() || (joins() && goesOn()));
+    }
+
+    match /boards/{board}/scores/{who} {
+      function within(number, first, last) { return number >= first && number <= last; }
+      // The leaderboard is sorted by a note the game makes of the result (src/online/boards.cpp, Fits).
+      function best(least) { return least > 0 && next().note == 9223372036854775807 - least; }
+      function most(points) { return points > 0 && next().note == points; }
+      function medal(which, result) {
+        return within(which, 0, 4)
+            && next().note == [4294967296, 8589934592, 17179869184, 34359738368, 68719476736][which] + result;
+      }
+      function result() {
+        let number = board.matches('[1-9][0-9]{0,2}') ? int(board) : 0;
+        let what = next().what.split('[|]');
+        let made = int(what[within(number, 2, 596) || within(number, 796, 907) ? 1 : 3]);
+        return within(made, 0, 2147483647)
+            && ((what.size() == 8 && (within(number, 2, 596) || within(number, 796, 907)) && best(made))
+                || (what.size() == 7 && (within(number, 597, 716) || within(number, 908, 927))
+                    && medal(int(what[4]), made))
+                || (what.size() == 6 && within(number, 717, 730) && most(made))
+                || (what.size() == 6 && within(number, 731, 765) && best(made)));
+      }
+      function score() {
+        return next().keys().hasOnly(['note', 'name', 'what', 'at'])
+            && next().what is string && next().what.matches('-?[0-9]{1,19}([|]-?[0-9]{1,19}){5,7}')
+            && result()
+            && (resource == null || next().note > resource.data.note);
+      }
+      // As it is in levels, better or not.
+      function level() {
+        let mine = get(/databases/$(database)/documents/levels/$(player())).data[board];
+        return board in ['m3', 'm4', 'm5', 'm6', 'm7']
+            && next().keys().hasOnly(['note', 'name', 'at'])
+            && math.abs(next().note - (mine.mu - 3 * mine.sigma) * 1000000) <= 1;
+      }
+
+      allow read: if signedIn();
+      allow create, update: if signedIn() && who == player()
+                            && next().note is int && mine(next().name) && next().at == request.time
+                            && (score() || level());
+      allow delete: if signedIn() && who == player();
+    }
+
+    // How a player drove their best result there: the game's own file, no larger than its room for one.
+    match /boards/{board}/ghosts/{who} {
+      allow get: if signedIn();
+      allow create, update: if signedIn() && who == player()
+                            && next().keys().hasOnly(['note', 'file', 'at'])
+                            && next().file is bytes && next().file.size() > 0 && next().file.size() <= 524288
+                            && next().at == request.time
+                            && board.matches('[1-9][0-9]{0,2}')
+                            && next().note == get(/databases/$(database)/documents/boards/$(board)/scores/$(who)).data.note;
+      allow delete: if signedIn() && who == player();
+    }
+  }
+}

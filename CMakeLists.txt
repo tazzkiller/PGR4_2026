@@ -5,7 +5,7 @@
 # ../rexglue-sdk (commit bd833a2 + pgr4-native's patches), installed to out/install/win-amd64.
 
 cmake_minimum_required(VERSION 3.25)
-project(pgr4 LANGUAGES CXX)
+project(pgr4 LANGUAGES C CXX)  # C: the launcher's FFmpeg
 
 set(CMAKE_CXX_STANDARD 23)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -46,6 +46,7 @@ add_executable(pgr4 WIN32
     src/pgr4_freecam.cpp
     src/pgr4_audio_probe.cpp
     src/pgr4_audio_stages.cpp
+    src/pgr4_race_sound.cpp
     "${PGR4_NATIVE_COMMON}/title_launch.cpp"
     "${PGR4_NATIVE_SRC}/pgr4_d3d_trace.cpp"
     ${PGR4_NATIVE_SOURCES}
@@ -96,6 +97,8 @@ add_custom_command(TARGET pgr4 POST_BUILD
     # Intel XeSS's license (Intel Simplified Software License) with its DLLs (branch xe).
     COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PGR4_XESS_SDK}/LICENSE.txt"
         "$<TARGET_FILE_DIR:pgr4>/licenses/XeSS-LICENSE.txt")
+# The other libraries', in one file (29/12/2026).
+include(cmake/licenses.cmake)
 # The DLSS 5 model's caller (src/nr_relay/nr_relay.cpp, 20/12/2026): our own code, no NVIDIA file;
 # of no use, and nothing offered, without the player's nvngx_dlssnr.dll.
 add_library(pgr4_nr_relay SHARED "${PGR4_NATIVE_SRC}/nr_relay/nr_relay.cpp")
@@ -180,7 +183,116 @@ endif()
 
 # The release's launcher (src/launcher/launcher.cpp): Direct2D, no SDK; the C++ runtime linked in,
 # so it runs, and says so, where the Visual C++ Redistributable the game needs is missing.
-add_executable(pgr4_launcher WIN32 src/launcher/launcher.cpp res/pgr4.rc)
+# Local change (27/12/2026, docs/plan_en_ligne.md): with the player's online account
+# (src/online/account.cpp). The Firebase project's identifiers are not in the repository: from
+# firebase.toml of PGR4_ONLINE_IDS_DIR into a header of the build folder. Without them everything
+# builds the same and there is no online account.
+set(PGR4_ONLINE_IDS_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../online_ids" CACHE PATH
+    "Folder of the online services' identifiers (firebase.toml), outside the repository")
+set(PGR4_FIREBASE_API_KEY "")
+set(PGR4_FIREBASE_PROJECT "")
+if(EXISTS "${PGR4_ONLINE_IDS_DIR}/firebase.toml")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+        "${PGR4_ONLINE_IDS_DIR}/firebase.toml")
+    file(READ "${PGR4_ONLINE_IDS_DIR}/firebase.toml" pgr4_online_ids)
+    if(pgr4_online_ids MATCHES "(^|\n)[ \t]*api_key[ \t]*=[ \t]*[\"']([A-Za-z0-9_-]+)[\"']")
+        set(PGR4_FIREBASE_API_KEY "${CMAKE_MATCH_2}")
+    endif()
+    if(pgr4_online_ids MATCHES "(^|\n)[ \t]*project_id[ \t]*=[ \t]*[\"']([a-z0-9-]+)[\"']")
+        set(PGR4_FIREBASE_PROJECT "${CMAKE_MATCH_2}")
+    endif()
+    unset(pgr4_online_ids)
+endif()
+if(NOT PGR4_FIREBASE_API_KEY)
+    message(STATUS "PGR4: no Firebase identifiers in ${PGR4_ONLINE_IDS_DIR}: no online account")
+endif()
+# Epic Online Services (step 4): the same way from epic.toml, and Epic's own SDK (its licence does not
+# let it be in the repository: https://dev.epicgames.com, "EOS SDK" C 1.20.1.3, unpacked there).
+set(PGR4_EOS_SDK "${CMAKE_CURRENT_SOURCE_DIR}/../thirdparty/eos/SDK" CACHE PATH
+    "Epic Online Services' C SDK (Include, Lib, Bin)")
+set(pgr4_epic ON)
+foreach(key PRODUCT_ID SANDBOX_ID DEPLOYMENT_ID CLIENT_ID CLIENT_SECRET)
+    set(PGR4_EPIC_${key} "")
+endforeach()
+if(EXISTS "${PGR4_ONLINE_IDS_DIR}/epic.toml")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${PGR4_ONLINE_IDS_DIR}/epic.toml")
+    file(READ "${PGR4_ONLINE_IDS_DIR}/epic.toml" pgr4_online_ids)
+    foreach(key PRODUCT_ID SANDBOX_ID DEPLOYMENT_ID CLIENT_ID CLIENT_SECRET)
+        string(TOLOWER "${key}" name)
+        if(pgr4_online_ids MATCHES "(^|\n)[ \t]*${name}[ \t]*=[ \t]*[\"']([A-Za-z0-9_+/=.-]+)[\"']")
+            set(PGR4_EPIC_${key} "${CMAKE_MATCH_2}")
+        endif()
+    endforeach()
+    unset(pgr4_online_ids)
+endif()
+foreach(key PRODUCT_ID SANDBOX_ID DEPLOYMENT_ID CLIENT_ID CLIENT_SECRET)
+    if(NOT PGR4_EPIC_${key})
+        message(STATUS "PGR4: no Epic ${key} in ${PGR4_ONLINE_IDS_DIR}: no online mode")
+        set(pgr4_epic OFF)
+    endif()
+endforeach()
+if(NOT EXISTS "${PGR4_EOS_SDK}/Include/eos_sdk.h")
+    message(STATUS "PGR4: no Epic Online Services SDK in ${PGR4_EOS_SDK}: no online mode")
+    set(pgr4_epic OFF)
+endif()
+file(CONFIGURE OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/online_ids/pgr4_online_ids.h" CONTENT
+"// Made by CMakeLists.txt from PGR4_ONLINE_IDS_DIR: not to be published.
+#pragma once
+namespace pgr4::online {
+inline constexpr char kFirebaseApiKey[] = \"@PGR4_FIREBASE_API_KEY@\";
+inline constexpr char kFirebaseProject[] = \"@PGR4_FIREBASE_PROJECT@\";
+inline constexpr char kEpicProduct[] = \"@PGR4_EPIC_PRODUCT_ID@\";
+inline constexpr char kEpicSandbox[] = \"@PGR4_EPIC_SANDBOX_ID@\";
+inline constexpr char kEpicDeployment[] = \"@PGR4_EPIC_DEPLOYMENT_ID@\";
+inline constexpr char kEpicClient[] = \"@PGR4_EPIC_CLIENT_ID@\";
+inline constexpr char kEpicSecret[] = \"@PGR4_EPIC_CLIENT_SECRET@\";
+}
+" @ONLY)
+# The game shows that account to the server (src/online/link.cpp) and plays online with it
+# (src/pgr4_online.cpp, docs/plan_en_ligne.md, step 2).
+# Its parties and its races: src/pgr4_online_sessions.cpp, over src/online/service.h (step 3; the
+# test service: two games on one PC).
+target_sources(pgr4 PRIVATE src/pgr4_online.cpp src/pgr4_online_sessions.cpp src/online/account.cpp
+    src/online/link.cpp src/online/test_service.cpp src/online/epic_service.cpp)
+# The player's friends (step 6): in the same Firebase project, under config/firestore.rules.
+target_sources(pgr4 PRIVATE src/pgr4_online_friends.cpp src/pgr4_online_friends_text.cpp
+    src/pgr4_notice_sound.cpp src/online/web.cpp src/online/firestore.cpp src/online/friends.cpp)
+# The players' levels in the ranked races (step 7), in the same place.
+target_sources(pgr4 PRIVATE src/online/skill.cpp src/online/levels.cpp)
+# The leaderboards (step 8).
+target_sources(pgr4 PRIVATE src/pgr4_online_boards.cpp src/online/boards.cpp)
+# The player's own radios: the launcher's MY RADIOS page (src/radios.h), added to the game's.
+target_sources(pgr4 PRIVATE src/pgr4_radios.cpp)
+# The notice of an achievement unlocked, in the friends' notices' window.
+target_sources(pgr4 PRIVATE src/pgr4_achievement_notice.cpp)
+# The launcher's test of the PC (GRAPHICS OPTIONS): a race drawn hidden and measured.
+target_sources(pgr4 PRIVATE src/pgr4_pc_test.cpp)
+target_include_directories(pgr4 PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/online_ids")
+target_include_directories(pgr4 SYSTEM PRIVATE
+    "${PGR4_REXGLUE_SDK_SRC}/thirdparty/inja/third_party/include")  # nlohmann/json.hpp
+target_link_libraries(pgr4 PRIVATE winhttp bcrypt crypt32 iphlpapi ws2_32)
+# Epic's DLL is loaded by src/online/epic_service.cpp, once an account is connected: the game starts
+# and plays without it.
+if(pgr4_epic)
+    set_source_files_properties(src/online/epic_service.cpp PROPERTIES
+        COMPILE_DEFINITIONS PGR4_EPIC
+        INCLUDE_DIRECTORIES "${PGR4_EOS_SDK}/Include")
+    target_link_libraries(pgr4 PRIVATE "${PGR4_EOS_SDK}/Lib/EOSSDK-Win64-Shipping.lib" delayimp)
+    target_link_options(pgr4 PRIVATE "LINKER:/DELAYLOAD:EOSSDK-Win64-Shipping.dll")
+    add_custom_command(TARGET pgr4 POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${PGR4_EOS_SDK}/Bin/EOSSDK-Win64-Shipping.dll" "$<TARGET_FILE_DIR:pgr4>"
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${PGR4_EOS_SDK}/../ThirdPartyNotices/ThirdPartySoftwareNotice.txt"
+            "$<TARGET_FILE_DIR:pgr4>/licenses/EOS-ThirdPartySoftwareNotice.txt")
+endif()
+add_executable(pgr4_launcher WIN32 src/launcher/launcher.cpp src/online/account.cpp
+    src/online/friends.cpp src/online/levels.cpp src/online/boards.cpp src/online/skill.cpp
+    src/online/firestore.cpp src/online/web.cpp res/pgr4.rc)
+target_include_directories(pgr4_launcher PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/online_ids"
+    "${PGR4_REXGLUE_SDK_SRC}/thirdparty/inja/third_party/include"  # nlohmann/json.hpp
+    "${PGR4_REXGLUE_SDK_SRC}/include"  # rex/filesystem/disc_image.h: the game's disc image reader
+    "${PGR4_XESS_SDK}/inc")  # XeSS-FG's, for the OPTIONS page's frame generation on an Intel card
 set_target_properties(pgr4_launcher PROPERTIES OUTPUT_NAME "PGR4Launcher"
     MSVC_RUNTIME_LIBRARY "MultiThreaded")
 # pgr4.default.toml built in (#embed): written beside the executables when pgr4.toml is missing.
@@ -191,13 +303,13 @@ target_compile_definitions(pgr4_launcher PRIVATE UNICODE _UNICODE
 target_compile_options(pgr4_launcher PRIVATE -Wno-c23-extensions)
 # Local change (05/12/2026): the release's version, the one its GitHub release is tagged with
 # (v<version>): the launcher compares it with the latest release's and offers that one when newer.
-# Raise it with each release (the title screen's "V1.96 (TAZZ)", src/pgr4_menu.cpp, is apart).
-set(PGR4_VERSION "1.96")
+# Raise it with each release (the title screen's "V2.0 (TAZZ)", src/pgr4_menu.cpp, is apart).
+set(PGR4_VERSION "2.0")
 target_compile_definitions(pgr4_launcher PRIVATE PGR4_VERSION="${PGR4_VERSION}")
 # The release's zip inflated with stb_image's zlib decoder (public domain, the SDK's copy).
 target_include_directories(pgr4_launcher PRIVATE "${PGR4_REXGLUE_SDK_SRC}/thirdparty/stb")
 target_link_libraries(pgr4_launcher PRIVATE d2d1 d3d12 dwrite dxgi ole32 shell32 xinput iphlpapi
-    ws2_32 dwmapi uuid windowscodecs winhttp bcrypt)
+    ws2_32 dwmapi uuid windowscodecs winhttp bcrypt crypt32)
 # SDL3 for the controllers (local change: PlayStation ones too, and their family for the button
 # hints): its own static build from the SDK's sources, with the launcher's static C runtime (the
 # SDK's links the DLL one) and without what the launcher does not use.
@@ -215,6 +327,8 @@ add_subdirectory("${PGR4_REXGLUE_SDK_SRC}/thirdparty/sdl3" "${CMAKE_CURRENT_BINA
 set(CMAKE_MSVC_RUNTIME_LIBRARY "${pgr4_runtime_saved}")
 # The target itself: SDL3::SDL3-static is the SDK install's, imported with it.
 target_link_libraries(pgr4_launcher PRIVATE SDL3-static)
+include(cmake/launcher_ffmpeg.cmake)
+target_link_libraries(pgr4_launcher PRIVATE pgr4_launcher_ffmpeg)
 # Title Update 2 built into the launcher, installed by it beside itself when the game has none.
 # Off by default: the files are Microsoft's, for a build of one's own copy, not for publishing.
 option(PGR4_LAUNCHER_EMBED_TITLE_UPDATE "Build Title Update 2 into PGR4Launcher.exe" OFF)

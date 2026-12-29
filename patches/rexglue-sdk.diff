@@ -1,5 +1,5 @@
 diff --git a/cmake/rexglue_export_targets.cmake b/cmake/rexglue_export_targets.cmake
-index 2d40e1f..3505aa2 100644
+index 2d40e1f..fb10e3d 100644
 --- a/cmake/rexglue_export_targets.cmake
 +++ b/cmake/rexglue_export_targets.cmake
 @@ -11,7 +11,7 @@ set(REXGLUE_INSTALL_TARGETS
@@ -7,7 +7,7 @@ index 2d40e1f..3505aa2 100644
      disruptorplus renderdoc simde tomlplusplus
      aes128 mspack o1heap disasm xxhash
 -    libavcodec libavutil
-+    libavformat libavcodec libavutil
++    libavformat libavcodec libswresample libavutil
  )
  
  if(REXGLUE_USE_VULKAN)
@@ -60,10 +60,10 @@ index 37ccbf2..258ca60 100644
  }  // namespace rex::audio
 diff --git a/include/rex/audio/audio_media_player.h b/include/rex/audio/audio_media_player.h
 new file mode 100644
-index 0000000..795160a
+index 0000000..31c8415
 --- /dev/null
 +++ b/include/rex/audio/audio_media_player.h
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,297 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -82,6 +82,7 @@ index 0000000..795160a
 +#include <condition_variable>
 +#include <cstdint>
 +#include <deque>
++#include <filesystem>
 +#include <memory>
 +#include <mutex>
 +#include <span>
@@ -99,6 +100,7 @@ index 0000000..795160a
 +struct AVCodecContext;
 +struct AVFormatContext;
 +struct AVFrame;
++struct SwrContext;
 +
 +namespace rex::system {
 +class KernelState;
@@ -109,6 +111,17 @@ index 0000000..795160a
 +class AudioSystem;
 +
 +using XmpApp = kernel::xam::apps::XmpApp;
++
++// Local change (pgr4 project, 28/12/2026): the songs of the player's own that a title's playlists name. A song
++// whose file name (folder and extension apart, no case) is `name` is played from `path` on the PC, whatever its
++// format (rex/audio/song_file.h), instead of from the title's files. Replaces the ones given before.
++struct HostSong {
++  std::u16string name;
++  std::filesystem::path path;
++};
++void SetHostSongs(std::vector<HostSong> songs);
++// The playlists asked for one after the other of which not one song could be played, since the last one that was.
++uint32_t HostListsFailed();
 +
 +// Plays XMP title playlists: decodes the WMA or MP3 files a title registers and
 +// feeds the PCM to a host-format driver, outside the guest audio clients.
@@ -229,11 +242,21 @@ index 0000000..795160a
 +  void WorkerThreadMain();
 +  void PlaySong(const Request& request);
 +  PlayResult DecodeSong(const Request& request, AVFormatContext* format_context,
-+                        AVCodecContext* codec_context, int stream_index);
++                        AVCodecContext* codec_context, int stream_index, int host_channels = 0);
 +  // Appends the frame to pending_samples_ and submits every whole driver frame.
 +  // False when the song was stopped while waiting for a free slot.
 +  bool QueueFrame(const Request& request, const AVFrame* frame, int channel_count);
 +  bool SubmitFrame(const Request& request, float* samples);
++  // Local change (pgr4 project, 28/12/2026): a song of the player's own (SetHostSongs), read as it plays.
++  void PlayHostSong(const Request& request, const std::filesystem::path& path);
++  // Its frame, brought to the driver's floats, channels and rate when it is not (stereo at most: more channels
++  // are mixed down by FFmpeg's libswresample, its standard levels, without going over full scale).
++  bool QueueHostFrame(const Request& request, const AVFrame* frame, int channel_count);
++  SwrContext* host_converter_ = nullptr;
++  int host_format_ = -1, host_rate_ = 0, host_channels_ = 0, host_driver_rate_ = 0;
++  uint64_t host_layout_ = 0;
++  AVFrame* host_frame_ = nullptr;
++  uint32_t host_failures_ = 0;  // songs in a row that could not be played (guarded by mutex_)
 +  void DrainDriver(const Request& request);
 +  void EndSong(const Request& request, PlayResult result);
 +  std::span<uint8_t> LoadSongToMemory(const std::u16string& file_path);
@@ -801,6 +824,330 @@ index 471149c..a2dd5cd 100644
    void DestroyDriver(AudioDriver* driver) override;
  
   protected:
+diff --git a/include/rex/audio/song_file.h b/include/rex/audio/song_file.h
+new file mode 100644
+index 0000000..6f3dfd2
+--- /dev/null
++++ b/include/rex/audio/song_file.h
+@@ -0,0 +1,318 @@
++/**
++ * A song of the player's own, opened where it is on the PC and read as it plays.
++ *
++ * Local change (pgr4 project, 28/12/2026). The game's music player and its launcher open these files with this
++ * same code: what the launcher takes is what the game can play. The file is read by a thread of its own, one
++ * piece ahead: a drive waking up or a network folder gone never holds the caller, which gives up its wait as
++ * soon as it is told to stop (the title's thread waits for the music player's when it changes songs).
++ */
++
++#pragma once
++
++#include <algorithm>
++#include <chrono>
++#include <condition_variable>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <functional>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <thread>
++#include <utility>
++#include <vector>
++
++#if defined(_WIN32)
++#ifndef NOMINMAX
++#define NOMINMAX
++#endif
++#include <windows.h>
++#endif
++
++extern "C" {
++#include "libavcodec/avcodec.h"
++#include "libavformat/avformat.h"
++#include "libavformat/avio.h"
++}
++
++namespace rex::audio {
++
++// A file read by its own thread, by pieces, the next one ahead.
++class SongStream {
++ public:
++  explicit SongStream(std::filesystem::path path) : shared_(std::make_shared<Shared>()) {
++    shared_->path = std::move(path);
++    std::thread(Run, shared_).detach();
++  }
++  ~SongStream() {
++    std::lock_guard<std::mutex> lock(shared_->mutex);
++    shared_->quit = true;
++    shared_->changed.notify_all();
++  }
++  SongStream(const SongStream&) = delete;
++  SongStream& operator=(const SongStream&) = delete;
++
++  // Whether to give up: checked while waiting for the file.
++  std::function<bool()> stopped;
++
++  // The file's size, below 0 when it cannot be opened (or the wait was given up).
++  int64_t Size() {
++    std::unique_lock<std::mutex> lock(shared_->mutex);
++    return Wait(lock, [this] { return shared_->opened; }) ? shared_->size : -1;
++  }
++  int Read(uint8_t* out, int count) {
++    const int64_t size = Size();
++    if (size < 0) return AVERROR(EIO);
++    if (position_ >= size) return AVERROR_EOF;
++    const int64_t piece = position_ / kPiece;
++    std::unique_lock<std::mutex> lock(shared_->mutex);
++    if (shared_->want != piece) {
++      shared_->want = piece;
++      shared_->changed.notify_all();
++    }
++    Piece* loaded = nullptr;
++    if (!Wait(lock, [&] {
++          for (Piece& p : shared_->pieces)
++            if (p.index == piece) loaded = &p;
++          return loaded || shared_->failed;
++        }))
++      return AVERROR_EXIT;
++    if (!loaded) return AVERROR(EIO);
++    const int64_t at = position_ - piece * kPiece;
++    const int64_t left = int64_t(loaded->data.size()) - at;
++    if (left <= 0) return AVERROR(EIO);  // the file got shorter meanwhile
++    const int n = int(std::min<int64_t>(count, left));
++    std::memcpy(out, loaded->data.data() + at, size_t(n));
++    position_ += n;
++    return n;
++  }
++  int64_t Seek(int64_t offset, int whence) {
++    const int64_t size = Size();
++    if (size < 0) return AVERROR(EIO);
++    if (whence & AVSEEK_SIZE) return size;
++    switch (whence & ~AVSEEK_FORCE) {
++      case SEEK_SET: break;
++      case SEEK_CUR: offset += position_; break;
++      case SEEK_END: offset += size; break;
++      default: return AVERROR(EINVAL);
++    }
++    if (offset < 0 || offset > size) return AVERROR(EINVAL);
++    return position_ = offset;
++  }
++
++ private:
++  static constexpr int64_t kPiece = 256 * 1024;
++  struct Piece {
++    int64_t index = -1;
++    std::vector<uint8_t> data;
++  };
++  struct Shared {
++    std::filesystem::path path;
++    std::mutex mutex;
++    std::condition_variable changed;
++    bool opened = false, failed = false, quit = false;
++    int64_t size = -1, want = 0;
++    Piece pieces[2];  // the wanted one and the next
++  };
++
++  template <typename Ready>
++  bool Wait(std::unique_lock<std::mutex>& lock, Ready ready) {
++    while (!ready()) {
++      if (stopped && stopped()) return false;
++      shared_->changed.wait_for(lock, std::chrono::milliseconds(20));
++    }
++    return true;
++  }
++
++#if defined(_WIN32)
++  // The whole path, with Windows' prefix for long ones when it needs it.
++  static std::wstring LongPath(const std::filesystem::path& path) {
++    std::wstring p = path.wstring();
++    if (p.size() < MAX_PATH - 12 || p.rfind(L"\\\\?\\", 0) == 0) return p;
++    std::replace(p.begin(), p.end(), L'/', L'\\');
++    return p.rfind(L"\\\\", 0) == 0 ? L"\\\\?\\UNC" + p.substr(1) : L"\\\\?\\" + p;
++  }
++#endif
++
++  static void Run(std::shared_ptr<Shared> shared) {
++#if defined(_WIN32)
++    // Its owner can still move, rename or delete the file while it plays.
++    HANDLE file = CreateFileW(LongPath(shared->path).c_str(), GENERIC_READ,
++                              FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
++                              FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
++    LARGE_INTEGER bytes = {};
++    const bool ok = file != INVALID_HANDLE_VALUE && GetFileSizeEx(file, &bytes);
++    const int64_t size = ok ? bytes.QuadPart : -1;
++    const auto read = [&](int64_t offset, uint8_t* out, size_t count) -> size_t {
++      LARGE_INTEGER at;
++      at.QuadPart = offset;
++      DWORD got = 0;
++      if (!SetFilePointerEx(file, at, nullptr, FILE_BEGIN) || !ReadFile(file, out, DWORD(count), &got, nullptr))
++        return 0;
++      return got;
++    };
++#else
++    std::FILE* file = std::fopen(shared->path.c_str(), "rb");
++    int64_t size = -1;
++    if (file && fseeko(file, 0, SEEK_END) == 0) size = ftello(file);
++    const auto read = [&](int64_t offset, uint8_t* out, size_t count) -> size_t {
++      return fseeko(file, offset, SEEK_SET) == 0 ? std::fread(out, 1, count, file) : 0;
++    };
++#endif
++    std::unique_lock<std::mutex> lock(shared->mutex);
++    shared->size = size;
++    shared->opened = true;
++    shared->failed = size < 0;
++    shared->changed.notify_all();
++    while (!shared->quit && !shared->failed) {
++      // The wanted piece, then the one after it.
++      int64_t piece = -1;
++      for (int64_t p = shared->want; p <= shared->want + 1 && piece < 0; ++p)
++        if (p * kPiece < size && shared->pieces[0].index != p && shared->pieces[1].index != p) piece = p;
++      if (piece < 0) {
++        shared->changed.wait(lock);
++        continue;
++      }
++      Piece& slot = shared->pieces[shared->pieces[0].index == shared->want ||
++                                           shared->pieces[0].index == shared->want + 1
++                                       ? 1
++                                       : 0];
++      std::vector<uint8_t> data = std::move(slot.data);
++      slot.index = -1;
++      lock.unlock();
++      const size_t count = size_t(std::min<int64_t>(kPiece, size - piece * kPiece));
++      data.resize(count);
++      const size_t got = read(piece * kPiece, data.data(), count);
++      lock.lock();
++      data.resize(got);
++      // Only the wanted one missing is a failure: the one ahead is read again when its turn comes.
++      if (got || piece != shared->want) {
++        slot.index = got ? piece : -1;
++        slot.data = std::move(data);
++        if (!got) shared->changed.wait(lock);
++      } else {
++        shared->failed = true;
++      }
++      shared->changed.notify_all();
++    }
++    lock.unlock();
++#if defined(_WIN32)
++    if (file != INVALID_HANDLE_VALUE) CloseHandle(file);
++#else
++    if (file) std::fclose(file);
++#endif
++  }
++
++  std::shared_ptr<Shared> shared_;
++  int64_t position_ = 0;
++};
++
++// A song opened for decoding: its container, its first audio stream's decoder and its tags.
++class SongFile {
++ public:
++  enum class Error { kNone, kMissing, kNotMusic, kProtected };
++
++  SongFile() = default;
++  ~SongFile() { Close(); }
++  SongFile(const SongFile&) = delete;
++  SongFile& operator=(const SongFile&) = delete;
++
++  AVFormatContext* format = nullptr;
++  AVCodecContext* codec = nullptr;
++  int stream = -1;
++
++  Error Open(const std::filesystem::path& path, std::function<bool()> stopped = {}) {
++    Close();
++    file_ = std::make_unique<SongStream>(path);
++    file_->stopped = std::move(stopped);
++    if (file_->Size() < 0) return Error::kMissing;
++    constexpr int kBuffer = 32 * 1024;
++    auto* buffer = static_cast<uint8_t*>(av_malloc(kBuffer));
++    if (!buffer) return Error::kNotMusic;
++    io_ = avio_alloc_context(
++        buffer, kBuffer, 0, file_.get(),
++        [](void* f, uint8_t* out, int n) { return static_cast<SongStream*>(f)->Read(out, n); }, nullptr,
++        [](void* f, int64_t at, int whence) { return static_cast<SongStream*>(f)->Seek(at, whence); });
++    if (!io_) {
++      av_free(buffer);
++      return Error::kNotMusic;
++    }
++    format = avformat_alloc_context();
++    if (!format) return Error::kNotMusic;
++    format->pb = io_;
++    // Frees the context itself when it fails.
++    if (avformat_open_input(&format, nullptr, nullptr, nullptr) < 0) return Error::kNotMusic;
++    if (avformat_find_stream_info(format, nullptr) < 0) return Error::kNotMusic;
++    // Windows Media DRM, which nothing here can undo (asfdec_f.c names it in the tags).
++    for (const char* key : {"encryption", "ASF_Protection_Type"})
++      if (av_dict_get(format->metadata, key, nullptr, 0)) return Error::kProtected;
++    AVStream* best = nullptr;
++    for (unsigned i = 0; i < format->nb_streams && !best; ++i)
++      if (format->streams[i]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) best = format->streams[i];
++    if (!best) return Error::kNotMusic;
++    // iTunes' FairPlay: 'drms' instead of the codec.
++    if (best->codecpar->codec_tag == MKTAG('d', 'r', 'm', 's')) return Error::kProtected;
++    const AVCodec* decoder = avcodec_find_decoder(best->codecpar->codec_id);
++    if (!decoder || !(codec = avcodec_alloc_context3(decoder))) return Error::kNotMusic;
++    if (avcodec_parameters_to_context(codec, best->codecpar) < 0 || avcodec_open2(codec, decoder, nullptr) < 0 ||
++        codec->sample_rate <= 0 || codec->channels <= 0)
++      return Error::kNotMusic;
++    stream = best->index;
++    return Error::kNone;
++  }
++
++  // Whether some of it decodes: its first good frame. Read from the start, so for a file not played after.
++  bool Decodes() {
++    AVPacket* packet = av_packet_alloc();
++    AVFrame* frame = av_frame_alloc();
++    bool good = false;
++    while (packet && frame && !good) {
++      const int read = av_read_frame(format, packet);
++      if (read >= 0 && packet->stream_index != stream) {
++        av_packet_unref(packet);
++        continue;
++      }
++      avcodec_send_packet(codec, read < 0 ? nullptr : packet);
++      av_packet_unref(packet);
++      good = avcodec_receive_frame(codec, frame) >= 0 && frame->nb_samples > 0;
++      if (read < 0) break;
++    }
++    av_frame_free(&frame);
++    av_packet_free(&packet);
++    return good;
++  }
++
++  // The first of these tags the file has, empty for none: its own, else its stream's (Ogg). As the file gives
++  // it: UTF-8 for most, an old Windows code page for some WAV files.
++  std::string Tag(std::initializer_list<const char*> names) const {
++    for (const char* name : names) {
++      const AVDictionaryEntry* e = av_dict_get(format->metadata, name, nullptr, 0);
++      if (!e || !*e->value) e = av_dict_get(format->streams[stream]->metadata, name, nullptr, 0);
++      if (e && *e->value) return e->value;
++    }
++    return {};
++  }
++  // In seconds, 0 when the file does not say.
++  int Seconds() const {
++    return format->duration > 0 ? int((format->duration + AV_TIME_BASE / 2) / AV_TIME_BASE) : 0;
++  }
++
++  void Close() {
++    avcodec_free_context(&codec);
++    avformat_close_input(&format);
++    if (io_) {
++      av_freep(&io_->buffer);
++      avio_context_free(&io_);
++    }
++    file_.reset();
++    stream = -1;
++  }
++
++ private:
++  std::unique_ptr<SongStream> file_;
++  AVIOContext* io_ = nullptr;
++};
++
++}  // namespace rex::audio
 diff --git a/include/rex/audio/xma/context.h b/include/rex/audio/xma/context.h
 index 8426798..c4e2895 100644
 --- a/include/rex/audio/xma/context.h
@@ -894,6 +1241,382 @@ index 2b9a384..125531f 100644
  namespace filesystem {
  
  // Get executable path.
+diff --git a/include/rex/filesystem/devices/disc_image_device.h b/include/rex/filesystem/devices/disc_image_device.h
+index 2183212..f0b8067 100644
+--- a/include/rex/filesystem/devices/disc_image_device.h
++++ b/include/rex/filesystem/devices/disc_image_device.h
+@@ -11,16 +11,21 @@
+ 
+ #pragma once
+ 
++#include <filesystem>
+ #include <memory>
+ #include <string>
+ 
+ #include <rex/filesystem/device.h>
+-#include <rex/memory/mapped_memory.h>
++#include <rex/filesystem/disc_image.h>
+ 
+ namespace rex::filesystem {
+ 
+ class DiscImageEntry;
+ 
++// Local change (pgr4 project, 28/12/2026): the image is read in pieces, one host handle per open
++// file, as a folder's files are (HostPathDevice), and not mapped whole; its tables are checked
++// (disc_image.h). What the title sees of the volume, the files and the folders is what a folder
++// mounted read-only shows it.
+ class DiscImageDevice : public Device {
+  public:
+   DiscImageDevice(const std::string_view mount_path, const std::filesystem::path& host_path);
+@@ -30,60 +35,27 @@ class DiscImageDevice : public Device {
+   void Dump(string::StringBuffer* string_buffer) override;
+   Entry* ResolvePath(const std::string_view path) override;
+ 
+-  struct DiscInfo {
+-    size_t game_offset;
+-    size_t root_sector;
+-    size_t root_size;
+-    size_t host_size;
+-  };
+-
++  const std::filesystem::path& host_path() const { return host_path_; }
+   const Entry* root() const { return root_entry_.get(); }
+-  uint64_t file_count() const { return file_count_; }
+-  uint64_t total_file_size() const { return total_file_size_; }
+-  const DiscInfo& disc_info() const { return disc_info_; }
++  // The image's numbers (its nodes are dropped once the entries are made).
++  const DiscImageTree& disc_info() const { return disc_info_; }
+ 
+   const std::string& name() const override { return name_; }
+   uint32_t attributes() const override { return 0; }
+   uint32_t component_name_max_length() const override { return 255; }
+ 
+-  uint32_t total_allocation_units() const override {
+-    return uint32_t(mmap_->size() / sectors_per_allocation_unit() / bytes_per_sector());
+-  }
+-  uint32_t available_allocation_units() const override { return 0; }
++  uint32_t total_allocation_units() const override { return 128 * 1024; }
++  uint32_t available_allocation_units() const override { return 128 * 1024; }
+   uint32_t sectors_per_allocation_unit() const override { return 1; }
+   uint32_t bytes_per_sector() const override { return 0x200; }
+ 
+  private:
+-  enum class Error {
+-    kSuccess = 0,
+-    kErrorOutOfMemory = -1,
+-    kErrorReadError = -10,
+-    kErrorFileMismatch = -30,
+-    kErrorDamagedFile = -31,
+-  };
++  void AddChildren(DiscImageEntry* parent, const DiscImageNode& folder);
+ 
+   std::string name_;
+   std::filesystem::path host_path_;
+   std::unique_ptr<Entry> root_entry_;
+-  std::unique_ptr<memory::MappedMemory> mmap_;
+-  DiscInfo disc_info_{};
+-  uint64_t file_count_ = 0;
+-  uint64_t total_file_size_ = 0;
+-
+-  typedef struct {
+-    uint8_t* ptr;
+-    size_t size;         // Size (bytes) of total image.
+-    size_t game_offset;  // Offset (bytes) of game partition.
+-    size_t root_sector;  // Offset (sector) of root.
+-    size_t root_offset;  // Offset (bytes) of root.
+-    size_t root_size;    // Size (bytes) of root.
+-  } ParseState;
+-
+-  Error Verify(ParseState* state);
+-  bool VerifyMagic(ParseState* state, size_t offset);
+-  Error ReadAllEntries(ParseState* state, const uint8_t* root_buffer);
+-  bool ReadEntry(ParseState* state, const uint8_t* buffer, uint16_t entry_ordinal,
+-                 DiscImageEntry* parent);
++  DiscImageTree disc_info_;
+ };
+ 
+ }  // namespace rex::filesystem
+diff --git a/include/rex/filesystem/devices/disc_image_entry.h b/include/rex/filesystem/devices/disc_image_entry.h
+index 01dfc4a..bcc4014 100644
+--- a/include/rex/filesystem/devices/disc_image_entry.h
++++ b/include/rex/filesystem/devices/disc_image_entry.h
+@@ -11,11 +11,11 @@
+ 
+ #pragma once
+ 
++#include <filesystem>
++#include <memory>
+ #include <string>
+-#include <vector>
+ 
+ #include <rex/filesystem/entry.h>
+-#include <rex/memory/mapped_memory.h>
+ 
+ namespace rex::filesystem {
+ 
+@@ -24,29 +24,23 @@ class DiscImageDevice;
+ class DiscImageEntry : public Entry {
+  public:
+   DiscImageEntry(Device* device, Entry* parent, const std::string_view path,
+-                 memory::MappedMemory* mmap);
++                 const std::filesystem::path& image_path);
+   ~DiscImageEntry() override;
+ 
+   static std::unique_ptr<DiscImageEntry> Create(Device* device, Entry* parent,
+                                                 const std::string_view name,
+-                                                memory::MappedMemory* mmap);
++                                                const std::filesystem::path& image_path);
+ 
+-  memory::MappedMemory* mmap() const { return mmap_; }
+-  size_t data_offset() const { return data_offset_; }
+-  size_t data_size() const { return data_size_; }
++  // Of the file's first byte in the image.
++  uint64_t data_offset() const { return data_offset_; }
+ 
+   X_STATUS Open(uint32_t desired_access, File** out_file) override;
+ 
+-  bool can_map() const override { return true; }
+-  std::unique_ptr<memory::MappedMemory> OpenMapped(memory::MappedMemory::Mode mode, size_t offset,
+-                                                   size_t length) override;
+-
+  private:
+   friend class DiscImageDevice;
+ 
+-  memory::MappedMemory* mmap_;
+-  size_t data_offset_;
+-  size_t data_size_;
++  std::filesystem::path image_path_;
++  uint64_t data_offset_ = 0;
+ };
+ 
+ }  // namespace rex::filesystem
+diff --git a/include/rex/filesystem/devices/disc_image_file.h b/include/rex/filesystem/devices/disc_image_file.h
+index d20cba9..7a5c47b 100644
+--- a/include/rex/filesystem/devices/disc_image_file.h
++++ b/include/rex/filesystem/devices/disc_image_file.h
+@@ -13,6 +13,9 @@
+ 
+ #include <span>
+ 
++#include <memory>
++
++#include <rex/filesystem.h>
+ #include <rex/filesystem/file.h>
+ 
+ namespace rex::filesystem {
+@@ -21,7 +24,7 @@ class DiscImageEntry;
+ 
+ class DiscImageFile : public File {
+  public:
+-  DiscImageFile(uint32_t file_access, DiscImageEntry* entry);
++  DiscImageFile(uint32_t file_access, DiscImageEntry* entry, std::unique_ptr<FileHandle> image);
+   ~DiscImageFile() override;
+ 
+   void Destroy() override;
+@@ -40,7 +43,9 @@ class DiscImageFile : public File {
+   }
+ 
+  private:
+-  DiscImageEntry* entry_;
++  std::unique_ptr<FileHandle> image_;
++  const uint64_t offset_;  // of the file in the image
++  const size_t size_;
+ };
+ 
+ }  // namespace rex::filesystem
+diff --git a/include/rex/filesystem/disc_image.h b/include/rex/filesystem/disc_image.h
+new file mode 100644
+index 0000000..c86633c
+--- /dev/null
++++ b/include/rex/filesystem/disc_image.h
+@@ -0,0 +1,187 @@
++/**
++ * Xbox 360 disc image (GDFX): its file tree, read in pieces and checked.
++ *
++ * Local change (pgr4 project, 28/12/2026). The format as Xenia's disc_image_device.cpp (BSD) reads
++ * it: the magic at sector 32 of the game partition, itself at one of five offsets, then folder
++ * tables of binary tree nodes. Every offset and size is checked, so that a file cut short or
++ * damaged is told from one that is not a disc image. Standard library only: the game's device
++ * (DiscImageDevice) and its launcher read an image with the same code.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <cstring>
++#include <set>
++#include <string>
++#include <utility>
++#include <vector>
++
++namespace rex::filesystem {
++
++inline constexpr uint64_t kDiscImageSector = 2048;
++inline constexpr uint8_t kDiscImageFolder = 0x10;  // attribute
++
++struct DiscImageNode {
++  std::string name;
++  uint64_t offset = 0;  // in the host file
++  uint32_t size = 0;
++  uint8_t attributes = 0;
++  std::vector<DiscImageNode> children;  // a folder's, in the disc's (sorted) order
++
++  bool folder() const { return (attributes & kDiscImageFolder) != 0; }
++};
++
++struct DiscImageTree {
++  uint64_t game_offset = 0;  // of the game partition in the host file
++  uint32_t root_sector = 0;
++  uint32_t root_size = 0;
++  uint64_t timestamp = 0;  // the image's creation, FILETIME
++  uint64_t data_end = 0;   // end of the last file in the host file
++  uint64_t bytes = 0;      // of all the files
++  uint32_t files = 0;
++  uint32_t folders = 0;
++  DiscImageNode root;
++};
++
++enum class DiscImageResult {
++  kOk,
++  kNotDiscImage,  // no magic at any offset
++  kTruncated,     // the host file ends before a table or a file does
++  kDamaged,       // a table that makes no sense
++  kReadError,     // the host file did not read
++};
++
++namespace disc_image_detail {
++
++template <class Read>
++class Reader {
++ public:
++  Reader(uint64_t host_size, Read& read, DiscImageTree& tree)
++      : host_size_(host_size), read_(read), tree_(tree) {}
++
++  DiscImageResult Run() {
++    // Sector 32 of the game partition, at one of the places it is known at.
++    static constexpr uint64_t kOffsets[] = {0x00000000, 0x0000FB20, 0x00020600, 0x02080000,
++                                            0x0FD90000};
++    uint8_t volume[36];
++    bool found = false;
++    for (const uint64_t offset : kOffsets) {
++      const uint64_t at = offset + 32 * kDiscImageSector;
++      if (at + sizeof(volume) > host_size_) continue;
++      if (!read_(at, volume, sizeof(volume))) return DiscImageResult::kReadError;
++      if (std::memcmp(volume, "MICROSOFT*XBOX*MEDIA", 20) != 0) continue;
++      tree_.game_offset = offset;
++      found = true;
++      break;
++    }
++    if (!found) return DiscImageResult::kNotDiscImage;
++    tree_.root_sector = Load<uint32_t>(volume + 20);
++    tree_.root_size = Load<uint32_t>(volume + 24);
++    tree_.timestamp = Load<uint64_t>(volume + 28);
++    tree_.root.attributes = kDiscImageFolder;
++    tree_.root.offset = At(tree_.root_sector);
++    if (tree_.root_size < kNodeSize || tree_.root_size > kMaxTable)
++      return DiscImageResult::kDamaged;
++    return Folder(tree_.root, tree_.root_size, 0);
++  }
++
++ private:
++  static constexpr uint32_t kNodeSize = 14;  // before the name
++  static constexpr uint32_t kMaxTable = 32u << 20;
++  static constexpr int kMaxDepth = 64;
++
++  template <class T>
++  static T Load(const uint8_t* p) {
++    T value;  // little endian, as every host this runs on
++    std::memcpy(&value, p, sizeof(value));
++    return value;
++  }
++
++  uint64_t At(uint64_t sector) const { return tree_.game_offset + sector * kDiscImageSector; }
++
++  DiscImageResult Folder(DiscImageNode& folder, uint32_t size, int depth) {
++    // A table read twice is one that contains itself.
++    if (depth > kMaxDepth || size > kMaxTable || !tables_.insert(folder.offset).second)
++      return DiscImageResult::kDamaged;
++    if (folder.offset + size > host_size_) return DiscImageResult::kTruncated;
++    std::vector<uint8_t> table(size);
++    if (!read_(folder.offset, table.data(), size)) return DiscImageResult::kReadError;
++    if (size >= 2 && Load<uint16_t>(table.data()) == 0xFFFF) return DiscImageResult::kOk;  // empty
++
++    // The nodes in order (left, itself, right), without recursion: a tree may be a mere list.
++    std::vector<uint32_t> path;
++    std::set<uint32_t> seen;
++    uint32_t next = 0;
++    bool descend = true;
++    while (descend || !path.empty()) {
++      while (descend) {
++        const uint64_t at = uint64_t(next) * 4;
++        if (at + kNodeSize > size || !seen.insert(next).second) return DiscImageResult::kDamaged;
++        path.push_back(next);
++        next = Load<uint16_t>(table.data() + at);
++        descend = next != 0;
++      }
++      const uint8_t* node = table.data() + size_t(path.back()) * 4;
++      path.pop_back();
++      const uint8_t name_length = node[13];
++      if (!name_length || size_t(node - table.data()) + kNodeSize + name_length > size)
++        return DiscImageResult::kDamaged;
++      DiscImageNode child;
++      child.name.assign(reinterpret_cast<const char*>(node + kNodeSize), name_length);
++      child.offset = At(Load<uint32_t>(node + 4));
++      child.attributes = node[12];
++      const uint32_t length = Load<uint32_t>(node + 8);
++      if (child.folder()) {
++        ++tree_.folders;
++        if (length) {
++          if (const auto result = Folder(child, length, depth + 1); result != DiscImageResult::kOk)
++            return result;
++        }
++      } else {
++        if (length && child.offset + length > host_size_) return DiscImageResult::kTruncated;
++        child.size = length;
++        ++tree_.files;
++        tree_.bytes += length;
++        if (length && child.offset + length > tree_.data_end)
++          tree_.data_end = child.offset + length;
++      }
++      folder.children.push_back(std::move(child));
++      next = Load<uint16_t>(node + 2);
++      descend = next != 0;
++    }
++    return DiscImageResult::kOk;
++  }
++
++  const uint64_t host_size_;
++  Read& read_;
++  DiscImageTree& tree_;
++  std::set<uint64_t> tables_;
++};
++
++}  // namespace disc_image_detail
++
++/// The tree of the disc image in a host file of `host_size` bytes, read by
++/// `bool read(uint64_t offset, void* out, size_t size)` (true once every byte is there).
++template <class Read>
++DiscImageResult ReadDiscImage(uint64_t host_size, Read&& read, DiscImageTree& tree) {
++  tree = {};
++  return disc_image_detail::Reader<Read>(host_size, read, tree).Run();
++}
++
++inline const char* DiscImageResultText(DiscImageResult result) {
++  switch (result) {
++    case DiscImageResult::kOk:
++      return "read";
++    case DiscImageResult::kNotDiscImage:
++      return "not an Xbox 360 disc image";
++    case DiscImageResult::kTruncated:
++      return "cut short";
++    case DiscImageResult::kDamaged:
++      return "damaged";
++    default:
++      return "did not read";
++  }
++}
++
++}  // namespace rex::filesystem
 diff --git a/include/rex/graphics/command_processor.h b/include/rex/graphics/command_processor.h
 index da8e432..ac55b09 100644
 --- a/include/rex/graphics/command_processor.h
@@ -2125,7 +2848,7 @@ index d939d62..500d3a7 100644
  
  }  // namespace apps
 diff --git a/include/rex/system/kernel_state.h b/include/rex/system/kernel_state.h
-index 9b9cf9e..ffd54e8 100644
+index 9b9cf9e..6391efd 100644
 --- a/include/rex/system/kernel_state.h
 +++ b/include/rex/system/kernel_state.h
 @@ -32,6 +32,7 @@
@@ -2136,7 +2859,7 @@ index 9b9cf9e..ffd54e8 100644
  #include <rex/system/xam/app_manager.h>
  #include <rex/system/xam/content_manager.h>
  #include <rex/system/xam/user_profile.h>
-@@ -199,7 +200,28 @@ class KernelState {
+@@ -199,7 +200,46 @@ class KernelState {
  
    xam::AppManager* app_manager() const { return app_manager_.get(); }
    xam::ContentManager* content_manager() const { return content_manager_.get(); }
@@ -2152,6 +2875,24 @@ index 9b9cf9e..ffd54e8 100644
 +  // false if none was there. The profile object is kept alive, as a caller may still hold it.
 +  bool SignOutUser(uint32_t index);
 +  uint32_t signed_in_mask() const;
++
++  // pgr4 project (27/12/2026): what the titles are told of the user at `index` (XamUser*): the local
++  // profile, or, once player 1's online account is given (SetOnlineAccount), that account, the others
++  // being its guests: PGR4 knows one by the bits 0x00C0 of its xuid's top half word (0x49, 0x89 and
++  // 0xC9 in its sub_82650180, sub_826B0D38 and sub_829333C8) and by its guest number (sub_828A1A90).
++  // The local profile stays as it is: the saves and settings go by its xuid and name.
++  struct UserIdentity {
++    uint64_t xuid = 0;
++    std::string name;
++    // 0: nobody, 1: on this PC, 2: online. XamUserGetSigninState itself always answers for this PC:
++    // the project's hooks give this one to what is ready for it.
++    uint32_t signin_state = 0;
++    uint32_t guest_number = 0;
++  };
++  UserIdentity user_identity(uint32_t index) const;
++  // `xuid` 0x0009 then 48 bits; 0: offline. Nothing is broadcast.
++  void SetOnlineAccount(uint64_t xuid, const std::string& name);
++  uint64_t online_account() const;
 +  // pgr4 project: the title's stand-in for the system's sign-in UI. XamShowSigninUI reports the
 +  // UI open (XN_SYS_UI) and calls the handler (`panes`: the players it asks for), which returns
 +  // at once and calls FinishSigninUI when it is done, as the system UI runs beside the title.
@@ -2166,13 +2907,16 @@ index 9b9cf9e..ffd54e8 100644
  
    // Access must be guarded by the global critical region.
    util::ObjectTable* object_table() { return &object_table_; }
-@@ -353,7 +375,10 @@ class KernelState {
+@@ -353,7 +393,13 @@ class KernelState {
  
    std::unique_ptr<xam::AppManager> app_manager_;
    std::unique_ptr<xam::ContentManager> content_manager_;
 -  std::unique_ptr<xam::UserProfile> user_profile_;
 +  std::unique_ptr<xam::UserProfile> user_profiles_[4];
 +  std::vector<std::unique_ptr<xam::UserProfile>> signed_out_profiles_;  // SignOutUser
++  mutable std::mutex online_account_mutex_;
++  uint64_t online_account_ = 0;  // SetOnlineAccount
++  std::string online_account_name_;
 +  std::function<void(uint32_t)> signin_ui_handler_;
 +  std::unique_ptr<util::XmpVolumePatch> xmp_volume_patch_;
  
@@ -2688,7 +3432,7 @@ index 68274d2..d56cb53 100644
  #define REX_MEMORY_SIZE 0x100000000ull
  
 diff --git a/src/audio/CMakeLists.txt b/src/audio/CMakeLists.txt
-index d55f16a..716324d 100644
+index d55f16a..0c75db6 100644
 --- a/src/audio/CMakeLists.txt
 +++ b/src/audio/CMakeLists.txt
 @@ -4,8 +4,12 @@
@@ -2709,7 +3453,7 @@ index d55f16a..716324d 100644
  target_link_libraries(rexaudio
      PUBLIC rexcore SDL3::SDL3
 -    PRIVATE libavcodec libavutil
-+    PRIVATE libavformat libavcodec libavutil
++    PRIVATE libavformat libavcodec libswresample libavutil
  )
 diff --git a/src/audio/audio_driver.cpp b/src/audio/audio_driver.cpp
 index f01eb6a..765d0da 100644
@@ -2726,10 +3470,10 @@ index f01eb6a..765d0da 100644
  }  // namespace rex::audio
 diff --git a/src/audio/audio_media_player.cpp b/src/audio/audio_media_player.cpp
 new file mode 100644
-index 0000000..c97f683
+index 0000000..03f6a69
 --- /dev/null
 +++ b/src/audio/audio_media_player.cpp
-@@ -0,0 +1,1176 @@
+@@ -0,0 +1,1332 @@
 +/**
 + ******************************************************************************
 + * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -2753,6 +3497,7 @@ index 0000000..c97f683
 +#include <rex/audio/audio_media_player.h>
 +#include <rex/audio/audio_system.h>
 +#include <rex/audio/pacing_audio_driver.h>
++#include <rex/audio/song_file.h>
 +#include <rex/cvar.h>
 +#include <rex/filesystem.h>
 +#include <rex/filesystem/entry.h>
@@ -2780,6 +3525,9 @@ index 0000000..c97f683
 +#include "libavcodec/avcodec.h"
 +#include "libavformat/avformat.h"
 +#include "libavformat/avio.h"
++#include "libavutil/channel_layout.h"
++#include "libavutil/opt.h"
++#include "libswresample/swresample.h"
 +#if REX_COMPILER_MSVC
 +#pragma warning(pop)
 +#endif
@@ -2820,9 +3568,37 @@ index 0000000..c97f683
 +                      "Music Player volume (0.0-1.0) until the title sets one. Stands in for "
 +                      "the dashboard music volume setting, which defaults to 0.7.");
 +
++// Local change (pgr4 project, 28/12/2026): a shuffled playlist in a new order each time, as a shuffle is. Canary's
++// generator has no seed: the same songs came in the same order at every start. Read when a playlist is made.
++REXCVAR_DEFINE_BOOL(xmp_random_shuffle, true, "Audio",
++                    "Shuffled playlists in a new order each time; off: always the same one, as Canary "
++                    "(local change, pgr4 project)");
++
 +namespace rex::audio {
 +
 +namespace {
++
++// Local change (pgr4 project, 28/12/2026): SetHostSongs' songs, by name in lower case.
++std::atomic<uint32_t> g_host_lists_failed{0};
++std::mutex g_host_songs_mutex;
++std::unordered_map<std::u16string, std::filesystem::path> g_host_songs;
++
++std::u16string HostSongName(std::u16string_view file_path) {
++  const size_t slash = file_path.find_last_of(u"\\/");
++  std::u16string name(slash == std::u16string_view::npos ? file_path : file_path.substr(slash + 1));
++  if (const size_t dot = name.find_last_of(u'.'); dot != std::u16string::npos) name.resize(dot);
++  for (char16_t& c : name)
++    if (c >= u'A' && c <= u'Z') c += u'a' - u'A';
++  return name;
++}
++
++// The path of a song of the player's own, empty for one of the title's.
++std::filesystem::path HostSongPath(std::u16string_view file_path) {
++  std::lock_guard<std::mutex> lock(g_host_songs_mutex);
++  if (g_host_songs.empty()) return {};
++  const auto itr = g_host_songs.find(HostSongName(file_path));
++  return itr != g_host_songs.end() ? itr->second : std::filesystem::path();
++}
 +
 +// Same budget as a guest audio client: about 1.1 s of 44.1 kHz stereo.
 +constexpr uint32_t kQueuedFrames = 64;
@@ -2930,6 +3706,15 @@ index 0000000..c97f683
 +
 +}  // namespace
 +
++void SetHostSongs(std::vector<HostSong> songs) {
++  std::lock_guard<std::mutex> lock(g_host_songs_mutex);
++  g_host_songs.clear();
++  for (HostSong& song : songs) g_host_songs[HostSongName(song.name)] = std::move(song.path);
++}
++uint32_t HostListsFailed() {
++  return g_host_lists_failed.load(std::memory_order_relaxed);
++}
++
 +// Local change (pgr4 project, 26/11/2026): xmp_capture_probe_dir's probe.
 +struct AudioMediaPlayer::CaptureProbe {
 +  std::FILE* wav = nullptr;
@@ -2994,6 +3779,8 @@ index 0000000..c97f683
 +    SDL_DestroyAudioStream(capture_stream_);
 +    capture_stream_ = nullptr;
 +  }
++  swr_free(&host_converter_);
++  av_frame_free(&host_frame_);
 +}
 +
 +void AudioMediaPlayer::Setup() {
@@ -3072,6 +3859,7 @@ index 0000000..c97f683
 +    return X_STATUS_UNSUCCESSFUL;
 +  }
 +  active_playlist_ = playlist;
++  host_failures_ = 0;
 +
 +  if (!song_handle) {
 +    StartLocked(playlist->songs.front().get());
@@ -3092,6 +3880,10 @@ index 0000000..c97f683
 +}
 +
 +void AudioMediaPlayer::PlaySong(const Request& request) {
++  if (const std::filesystem::path host = HostSongPath(request.file_path); !host.empty()) {
++    PlayHostSong(request, host);
++    return;
++  }
 +  std::span<uint8_t> song_buffer = LoadSongToMemory(request.file_path);
 +  if (song_buffer.empty()) {
 +    REXAPU_ERROR("AudioMediaPlayer: cannot read {}", rex::string::to_utf8(request.file_path));
@@ -3155,10 +3947,113 @@ index 0000000..c97f683
 +  EndSong(request, result);
 +}
 +
++// Local change (pgr4 project, 28/12/2026): PlaySong for a song of the player's own. No file name in the log: it is
++// the player's.
++void AudioMediaPlayer::PlayHostSong(const Request& request, const std::filesystem::path& path) {
++  const std::string name = rex::string::to_utf8(HostSongName(request.file_path));
++  PlayResult result = PlayResult::kFailure;
++  {
++    SongFile song;
++    const SongFile::Error error = song.Open(path, [this, &request] { return !IsCurrent(request); });
++    if (!IsCurrent(request)) {
++      result = PlayResult::kForcedFinish;
++    } else if (error != SongFile::Error::kNone) {
++      REXAPU_WARN("AudioMediaPlayer: own song {} not played: {}", name,
++                  error == SongFile::Error::kMissing     ? "its file is not there any more"
++                  : error == SongFile::Error::kProtected ? "protected"
++                                                         : "not music that can be read");
++    } else {
++      const int channels = std::min(song.codec->channels, 2);
++      host_driver_rate_ = song.codec->sample_rate;
++      swr_free(&host_converter_);
++      if (SetupDriver(uint32_t(host_driver_rate_), uint32_t(channels))) {
++        bool started = false;
++        {
++          std::lock_guard<std::mutex> lock(mutex_);
++          if (IsCurrent(request)) {
++            state_.store(XmpApp::State::kPlaying, std::memory_order_release);
++            started = true;
++            host_failures_ = 0;
++            g_host_lists_failed.store(0, std::memory_order_relaxed);
++          }
++        }
++        if (started) {
++          REXAPU_INFO("AudioMediaPlayer: own song {}: {} {} Hz {} channels", name, song.codec->codec->name,
++                      song.codec->sample_rate, song.codec->channels);
++          OnStateChanged();
++          {
++            std::lock_guard<std::mutex> guard(driver_mutex_);
++            driver_->SetVolume(OutputVolume());
++          }
++          result = DecodeSong(request, song.format, song.codec, song.stream, channels);
++          if (result == PlayResult::kSuccessful) DrainDriver(request);
++        } else {
++          result = PlayResult::kForcedFinish;
++        }
++      } else {
++        REXAPU_ERROR("AudioMediaPlayer: driver initialization failed");
++      }
++    }
++  }
++  // One that cannot be played gives its place to the next, as at its end; not for ever when none can.
++  if (result == PlayResult::kFailure) {
++    std::lock_guard<std::mutex> lock(mutex_);
++    if (IsCurrent(request) && active_playlist_) {
++      if (++host_failures_ < active_playlist_->songs.size())
++        result = PlayResult::kSuccessful;
++      else
++        g_host_lists_failed.fetch_add(1, std::memory_order_relaxed);
++    }
++  }
++  EndSong(request, result);
++}
++
++bool AudioMediaPlayer::QueueHostFrame(const Request& request, const AVFrame* frame, int channel_count) {
++  if (frame->sample_rate == host_driver_rate_ && frame->channels == channel_count &&
++      (frame->format == AV_SAMPLE_FMT_FLTP || frame->format == AV_SAMPLE_FMT_FLT))
++    return QueueFrame(request, frame, channel_count);
++  const uint64_t layout = frame->channel_layout && av_get_channel_layout_nb_channels(frame->channel_layout) ==
++                                                       frame->channels
++                              ? frame->channel_layout
++                              : uint64_t(av_get_default_channel_layout(frame->channels));
++  if (!host_converter_ || host_format_ != frame->format || host_rate_ != frame->sample_rate ||
++      host_channels_ != frame->channels || host_layout_ != layout) {
++    swr_free(&host_converter_);
++    host_format_ = frame->format;
++    host_rate_ = frame->sample_rate;
++    host_channels_ = frame->channels;
++    host_layout_ = layout;
++    host_converter_ = swr_alloc_set_opts(nullptr, av_get_default_channel_layout(channel_count),
++                                         AV_SAMPLE_FMT_FLT, host_driver_rate_, int64_t(layout),
++                                         AVSampleFormat(frame->format), frame->sample_rate, 0, nullptr);
++    // The mix to stereo at most at full scale, as libswresample does by itself for integer samples.
++    if (host_converter_) av_opt_set_double(host_converter_, "rematrix_maxval", 1.0, 0);
++    if (!host_converter_ || swr_init(host_converter_) < 0) {
++      swr_free(&host_converter_);
++      REXAPU_WARN("AudioMediaPlayer: own song: samples of format {}, {} channels, cannot be converted",
++                  frame->format, frame->channels);
++      return true;
++    }
++  }
++  if (!host_frame_ && !(host_frame_ = av_frame_alloc())) return true;
++  av_frame_unref(host_frame_);
++  host_frame_->format = AV_SAMPLE_FMT_FLT;
++  host_frame_->channel_layout = uint64_t(av_get_default_channel_layout(channel_count));
++  host_frame_->channels = channel_count;
++  host_frame_->sample_rate = host_driver_rate_;
++  host_frame_->nb_samples = swr_get_out_samples(host_converter_, frame->nb_samples);
++  if (host_frame_->nb_samples <= 0 || av_frame_get_buffer(host_frame_, 0) < 0) return true;
++  const int got = swr_convert(host_converter_, host_frame_->data, host_frame_->nb_samples,
++                              const_cast<const uint8_t**>(frame->extended_data), frame->nb_samples);
++  if (got <= 0) return true;
++  host_frame_->nb_samples = got;
++  return QueueFrame(request, host_frame_, channel_count);
++}
++
 +AudioMediaPlayer::PlayResult AudioMediaPlayer::DecodeSong(const Request& request,
 +                                                          AVFormatContext* format_context,
 +                                                          AVCodecContext* codec_context,
-+                                                          int stream_index) {
++                                                          int stream_index, int host_channels) {
 +  AVPacket* packet = av_packet_alloc();
 +  AVFrame* frame = av_frame_alloc();
 +  if (!packet || !frame) {
@@ -3167,7 +4062,7 @@ index 0000000..c97f683
 +    return PlayResult::kFailure;
 +  }
 +
-+  const int channel_count = codec_context->channels;
++  const int channel_count = host_channels ? host_channels : codec_context->channels;
 +  PlayResult result = PlayResult::kSuccessful;
 +  pending_count_ = 0;
 +  bool end_of_file = false;
@@ -3203,7 +4098,8 @@ index 0000000..c97f683
 +        REXAPU_WARN("AudioMediaPlayer: error during decoding: {:X}", ret);
 +        break;
 +      }
-+      if (!QueueFrame(request, frame, channel_count)) {
++      if (!(host_channels ? QueueHostFrame(request, frame, channel_count)
++                          : QueueFrame(request, frame, channel_count))) {
 +        result = PlayResult::kForcedFinish;
 +        break;
 +      }
@@ -3424,6 +4320,7 @@ index 0000000..c97f683
 +  if (IsSongLoaded() || in_play_) {
 +    StopLocked(lock, false);
 +  }
++  host_failures_ = 0;
 +
 +  // There is no song with such ID?
 +  XmpApp::Song* song = AdjacentSongLocked(true);
@@ -3443,6 +4340,7 @@ index 0000000..c97f683
 +  if (IsSongLoaded() || in_play_) {
 +    StopLocked(lock, false);
 +  }
++  host_failures_ = 0;
 +
 +  XmpApp::Song* song = AdjacentSongLocked(false);
 +  if (!song) {
@@ -3519,6 +4417,8 @@ index 0000000..c97f683
 +
 +  if (playback_mode_ == XmpApp::PlaybackMode::kShuffle) {
 +    auto rng = std::default_random_engine{};
++    // Local change (pgr4 project, 28/12/2026): a new order each time (xmp_random_shuffle).
++    if (REXCVAR_GET(xmp_random_shuffle)) rng.seed(std::random_device{}());
 +    std::ranges::shuffle(playlist->songs, rng);
 +  }
 +
@@ -6315,6 +7215,369 @@ index 5cfea05..d7e8c1a 100644
  
    // This is a _sorted_ (ascending due_) list of active timers managed by a
    // dedicated thread
+diff --git a/src/filesystem/devices/disc_image_device.cpp b/src/filesystem/devices/disc_image_device.cpp
+index 9d47734..e959234 100644
+--- a/src/filesystem/devices/disc_image_device.cpp
++++ b/src/filesystem/devices/disc_image_device.cpp
+@@ -9,20 +9,14 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <rex/filesystem.h>
+ #include <rex/filesystem/devices/disc_image_device.h>
+ #include <rex/filesystem/devices/disc_image_entry.h>
+-
+-#include <rex/literals.h>
+ #include <rex/logging.h>
+ #include <rex/math.h>
+-#include <rex/memory.h>
+ 
+ namespace rex::filesystem {
+ 
+-using namespace rex::literals;
+-
+-const size_t kXESectorSize = 2_KiB;
+-
+ DiscImageDevice::DiscImageDevice(const std::string_view mount_path,
+                                  const std::filesystem::path& host_path)
+     : Device(mount_path), name_("GDFX"), host_path_(host_path) {}
+@@ -30,167 +24,68 @@ DiscImageDevice::DiscImageDevice(const std::string_view mount_path,
+ DiscImageDevice::~DiscImageDevice() = default;
+ 
+ bool DiscImageDevice::Initialize() {
+-  mmap_ = memory::MappedMemory::Open(host_path_, memory::MappedMemory::Mode::kRead);
+-  if (!mmap_) {
+-    REXFS_ERROR("Disc image could not be mapped");
++  FileInfo info;
++  const auto handle = FileHandle::OpenExisting(host_path_, FileAccess::kGenericRead);
++  if (!handle || !GetInfo(host_path_, &info)) {
++    REXFS_ERROR("Disc image FAULT: '{}' does not open", rex::path_to_utf8(host_path_));
+     return false;
+   }
+-
+-  ParseState state = {};
+-  state.ptr = mmap_->data();
+-  state.size = mmap_->size();
+-  auto result = Verify(&state);
+-  if (result != Error::kSuccess) {
+-    REXFS_ERROR("Failed to verify disc image header: {}", static_cast<int>(result));
+-    return false;
+-  }
+-
+-  result = ReadAllEntries(&state, state.ptr + state.root_offset);
+-  if (result != Error::kSuccess) {
+-    REXFS_ERROR("Failed to read all GDFX entries: {}", static_cast<int>(result));
++  const auto result = ReadDiscImage(
++      info.total_size,
++      [&](uint64_t offset, void* out, size_t size) {
++        size_t read = 0;
++        return handle->Read(size_t(offset), out, size, &read) && read == size;
++      },
++      disc_info_);
++  if (result != DiscImageResult::kOk) {
++    REXFS_ERROR("Disc image FAULT: '{}' ({} bytes) {}", rex::path_to_utf8(host_path_),
++                info.total_size, DiscImageResultText(result));
+     return false;
+   }
+ 
++  auto* root = new DiscImageEntry(this, nullptr, "", host_path_);
++  root->attributes_ = kFileAttributeDirectory;
++  root_entry_ = std::unique_ptr<Entry>(root);
++  AddChildren(root, disc_info_.root);
++  disc_info_.root = {};
++  REXFS_INFO(
++      "Disc image: '{}', {} bytes, game partition at {:#x}, {} files in {} folders, {} bytes, the "
++      "last one ends at {}",
++      rex::path_to_utf8(host_path_), info.total_size, disc_info_.game_offset, disc_info_.files,
++      disc_info_.folders, disc_info_.bytes, disc_info_.data_end);
+   return true;
+ }
+ 
++void DiscImageDevice::AddChildren(DiscImageEntry* parent, const DiscImageNode& folder) {
++  for (const DiscImageNode& node : folder.children) {
++    auto entry = DiscImageEntry::Create(this, parent, node.name, host_path_);
++    entry->create_timestamp_ = disc_info_.timestamp;
++    entry->access_timestamp_ = disc_info_.timestamp;
++    entry->write_timestamp_ = disc_info_.timestamp;
++    // As HostPathEntry::Create on a read-only device.
++    if (node.folder()) {
++      entry->attributes_ = kFileAttributeDirectory;
++      AddChildren(entry.get(), node);
++    } else {
++      entry->attributes_ = kFileAttributeNormal | kFileAttributeReadOnly;
++      entry->size_ = node.size;
++      entry->allocation_size_ = rex::round_up(size_t(node.size), size_t(bytes_per_sector()));
++      entry->data_offset_ = node.offset;
++    }
++    parent->children_.push_back(std::move(entry));
++  }
++}
++
+ void DiscImageDevice::Dump(string::StringBuffer* string_buffer) {
+   auto global_lock = global_critical_region_.Acquire();
+-  string_buffer->AppendFormat(
+-      "{}: {} files, {} bytes (game_offset={:#x}, root_sector={}, root_size={}, host_size={})\n",
+-      mount_path(), file_count_, total_file_size_, disc_info_.game_offset, disc_info_.root_sector,
+-      disc_info_.root_size, disc_info_.host_size);
++  root_entry_->Dump(string_buffer, 0);
+ }
+ 
+ Entry* DiscImageDevice::ResolvePath(const std::string_view path) {
+   // The filesystem will have stripped our prefix off already, so the path will
+   // be in the form:
+   // some\PATH.foo
+-  REXFS_DEBUG("DiscImageDevice::ResolvePath({})", path);
+   return root_entry_->ResolvePath(path);
+ }
+ 
+-DiscImageDevice::Error DiscImageDevice::Verify(ParseState* state) {
+-  // Find sector 32 of the game partition - try at a few points.
+-  static const size_t likely_offsets[] = {
+-      0x00000000, 0x0000FB20, 0x00020600, 0x02080000, 0x0FD90000,
+-  };
+-  bool magic_found = false;
+-  for (size_t n = 0; n < rex::countof(likely_offsets); n++) {
+-    state->game_offset = likely_offsets[n];
+-    if (VerifyMagic(state, state->game_offset + (32 * kXESectorSize))) {
+-      magic_found = true;
+-      break;
+-    }
+-  }
+-  if (!magic_found) {
+-    // File doesn't have the magic values - likely not a real GDFX source.
+-    return Error::kErrorFileMismatch;
+-  }
+-
+-  // Read sector 32 to get FS state.
+-  if (state->size < state->game_offset + (32 * kXESectorSize)) {
+-    return Error::kErrorReadError;
+-  }
+-  uint8_t* fs_ptr = state->ptr + state->game_offset + (32 * kXESectorSize);
+-  state->root_sector = memory::load<uint32_t>(fs_ptr + 20);
+-  state->root_size = memory::load<uint32_t>(fs_ptr + 24);
+-  state->root_offset = state->game_offset + (state->root_sector * kXESectorSize);
+-  if (state->root_size < 13 || state->root_size > 32_MiB) {
+-    return Error::kErrorDamagedFile;
+-  }
+-
+-  disc_info_.game_offset = state->game_offset;
+-  disc_info_.root_sector = state->root_sector;
+-  disc_info_.root_size = state->root_size;
+-  disc_info_.host_size = state->size;
+-
+-  return Error::kSuccess;
+-}
+-
+-bool DiscImageDevice::VerifyMagic(ParseState* state, size_t offset) {
+-  if (offset >= state->size) {
+-    return false;
+-  }
+-
+-  // Simple check to see if the given offset contains the magic value.
+-  return std::memcmp(state->ptr + offset, "MICROSOFT*XBOX*MEDIA", 20) == 0;
+-}
+-
+-DiscImageDevice::Error DiscImageDevice::ReadAllEntries(ParseState* state,
+-                                                       const uint8_t* root_buffer) {
+-  auto root_entry = new DiscImageEntry(this, nullptr, "", mmap_.get());
+-  root_entry->attributes_ = kFileAttributeDirectory;
+-  root_entry_ = std::unique_ptr<Entry>(root_entry);
+-
+-  if (!ReadEntry(state, root_buffer, 0, root_entry)) {
+-    return Error::kErrorOutOfMemory;
+-  }
+-
+-  return Error::kSuccess;
+-}
+-
+-bool DiscImageDevice::ReadEntry(ParseState* state, const uint8_t* buffer, uint16_t entry_ordinal,
+-                                DiscImageEntry* parent) {
+-  const uint8_t* p = buffer + (entry_ordinal * 4);
+-
+-  uint16_t node_l = memory::load<uint16_t>(p + 0);
+-  uint16_t node_r = memory::load<uint16_t>(p + 2);
+-  size_t sector = memory::load<uint32_t>(p + 4);
+-  size_t length = memory::load<uint32_t>(p + 8);
+-  uint8_t attributes = memory::load<uint8_t>(p + 12);
+-  uint8_t name_length = memory::load<uint8_t>(p + 13);
+-  auto name_buffer = reinterpret_cast<const char*>(p + 14);
+-
+-  if (node_l && !ReadEntry(state, buffer, node_l, parent)) {
+-    return false;
+-  }
+-
+-  auto name = std::string(name_buffer, name_length);
+-
+-  auto entry = DiscImageEntry::Create(this, parent, name, mmap_.get());
+-  entry->attributes_ = attributes | kFileAttributeReadOnly;
+-  entry->size_ = length;
+-  entry->allocation_size_ = rex::round_up(length, bytes_per_sector());
+-
+-  // Set to January 1, 1970 (UTC) in 100-nanosecond intervals
+-  entry->create_timestamp_ = 10000 * 11644473600000LL;
+-  entry->access_timestamp_ = 10000 * 11644473600000LL;
+-  entry->write_timestamp_ = 10000 * 11644473600000LL;
+-
+-  if (attributes & kFileAttributeDirectory) {
+-    // Folder.
+-    entry->data_offset_ = 0;
+-    entry->data_size_ = 0;
+-    if (length) {
+-      // Not a leaf - read in children.
+-      if (state->size < state->game_offset + (sector * kXESectorSize)) {
+-        // Out of bounds read.
+-        return false;
+-      }
+-      // Read child list.
+-      uint8_t* folder_ptr = state->ptr + state->game_offset + (sector * kXESectorSize);
+-      if (!ReadEntry(state, folder_ptr, 0, entry.get())) {
+-        return false;
+-      }
+-    }
+-  } else {
+-    // File.
+-    entry->data_offset_ = state->game_offset + (sector * kXESectorSize);
+-    entry->data_size_ = length;
+-    ++file_count_;
+-    total_file_size_ += length;
+-  }
+-
+-  // Add to parent.
+-  parent->children_.emplace_back(std::move(entry));
+-
+-  // Read next file in the list.
+-  if (node_r && !ReadEntry(state, buffer, node_r, parent)) {
+-    return false;
+-  }
+-
+-  return true;
+-}
+-
+ }  // namespace rex::filesystem
+diff --git a/src/filesystem/devices/disc_image_entry.cpp b/src/filesystem/devices/disc_image_entry.cpp
+index 1986c71..8c02a04 100644
+--- a/src/filesystem/devices/disc_image_entry.cpp
++++ b/src/filesystem/devices/disc_image_entry.cpp
+@@ -9,44 +9,41 @@
+  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
+  */
+ 
++#include <rex/filesystem.h>
++#include <rex/filesystem/device.h>
+ #include <rex/filesystem/devices/disc_image_entry.h>
+ #include <rex/filesystem/devices/disc_image_file.h>
+-
+-#include <algorithm>
+-
+-#include <rex/math.h>
++#include <rex/logging.h>
++#include <rex/string.h>
+ 
+ namespace rex::filesystem {
+ 
+ DiscImageEntry::DiscImageEntry(Device* device, Entry* parent, const std::string_view path,
+-                               memory::MappedMemory* mmap)
+-    : Entry(device, parent, path), mmap_(mmap), data_offset_(0), data_size_(0) {}
++                               const std::filesystem::path& image_path)
++    : Entry(device, parent, path), image_path_(image_path) {}
+ 
+ DiscImageEntry::~DiscImageEntry() = default;
+ 
+ std::unique_ptr<DiscImageEntry> DiscImageEntry::Create(Device* device, Entry* parent,
+                                                        const std::string_view name,
+-                                                       memory::MappedMemory* mmap) {
++                                                       const std::filesystem::path& image_path) {
+   auto path = rex::string::utf8_join_guest_paths(parent->path(), name);
+-  auto entry = std::make_unique<DiscImageEntry>(device, parent, path, mmap);
+-  return std::move(entry);
++  return std::make_unique<DiscImageEntry>(device, parent, path, image_path);
+ }
+ 
+ X_STATUS DiscImageEntry::Open(uint32_t desired_access, File** out_file) {
+-  *out_file = new DiscImageFile(desired_access, this);
+-  return X_STATUS_SUCCESS;
+-}
+-
+-std::unique_ptr<memory::MappedMemory> DiscImageEntry::OpenMapped(memory::MappedMemory::Mode mode,
+-                                                                 size_t offset, size_t length) {
+-  if (mode != memory::MappedMemory::Mode::kRead) {
+-    // Only allow reads.
+-    return nullptr;
++  if (desired_access & (FileAccess::kFileWriteData | FileAccess::kFileAppendData)) {
++    REXFS_ERROR("Attempting to open file for write access on read-only device");
++    return X_STATUS_ACCESS_DENIED;
+   }
+-
+-  size_t real_offset = data_offset_ + offset;
+-  size_t real_length = length ? std::min(length, data_size_) : data_size_;
+-  return mmap_->Slice(real_offset, real_length);
++  // A handle of its own, as a folder's file has: two files are read at the same time.
++  auto image = FileHandle::OpenExisting(image_path_, FileAccess::kGenericRead);
++  if (!image) {
++    REXFS_ERROR("Disc image FAULT: the image does not open any more, for {}", path());
++    return X_STATUS_NO_SUCH_FILE;
++  }
++  *out_file = new DiscImageFile(desired_access, this, std::move(image));
++  return X_STATUS_SUCCESS;
+ }
+ 
+ }  // namespace rex::filesystem
+diff --git a/src/filesystem/devices/disc_image_file.cpp b/src/filesystem/devices/disc_image_file.cpp
+index 313c9af..8dd4c0d 100644
+--- a/src/filesystem/devices/disc_image_file.cpp
++++ b/src/filesystem/devices/disc_image_file.cpp
+@@ -11,13 +11,18 @@
+ 
+ #include <rex/filesystem/devices/disc_image_entry.h>
+ #include <rex/filesystem/devices/disc_image_file.h>
++#include <rex/logging.h>
+ 
+ #include <algorithm>
+ 
+ namespace rex::filesystem {
+ 
+-DiscImageFile::DiscImageFile(uint32_t file_access, DiscImageEntry* entry)
+-    : File(file_access, entry), entry_(entry) {}
++DiscImageFile::DiscImageFile(uint32_t file_access, DiscImageEntry* entry,
++                             std::unique_ptr<FileHandle> image)
++    : File(file_access, entry),
++      image_(std::move(image)),
++      offset_(entry->data_offset()),
++      size_(entry->size()) {}
+ 
+ DiscImageFile::~DiscImageFile() = default;
+ 
+@@ -25,15 +30,25 @@ void DiscImageFile::Destroy() {
+   delete this;
+ }
+ 
++// HostPathFile::ReadSync's answers: what is left of the file when it ends before the buffer does,
++// the end of the file past its last byte.
+ X_STATUS DiscImageFile::ReadSync(std::span<uint8_t> buffer, size_t byte_offset,
+                                  size_t* out_bytes_read) {
+-  if (byte_offset >= entry_->size()) {
++  if (!(file_access_ & (FileAccess::kGenericRead | FileAccess::kFileReadData))) {
++    return X_STATUS_ACCESS_DENIED;
++  }
++  *out_bytes_read = 0;
++  if (byte_offset >= size_) {
++    return X_STATUS_END_OF_FILE;
++  }
++  const size_t length = std::min(buffer.size(), size_ - byte_offset);
++  if (!image_->Read(size_t(offset_) + byte_offset, buffer.data(), length, out_bytes_read) ||
++      *out_bytes_read != length) {
++    REXFS_ERROR("Disc image FAULT: {} at {:#x}, {} bytes asked, {} read", entry()->path(),
++                byte_offset, length, *out_bytes_read);
++    *out_bytes_read = 0;
+     return X_STATUS_END_OF_FILE;
+   }
+-  size_t real_offset = entry_->data_offset() + byte_offset;
+-  size_t real_length = std::min(buffer.size(), entry_->data_size() - byte_offset);
+-  std::memcpy(buffer.data(), entry_->mmap()->data() + real_offset, real_length);
+-  *out_bytes_read = real_length;
+   return X_STATUS_SUCCESS;
+ }
+ 
 diff --git a/src/filesystem/vfs_dump.cpp b/src/filesystem/vfs_dump.cpp
 deleted file mode 100644
 index b83fc1c..0000000
@@ -12972,7 +14235,7 @@ index e38cd25..76eddcc 100644
    }
    return result;
 diff --git a/src/kernel/xam/xam_user.cpp b/src/kernel/xam/xam_user.cpp
-index 8778066..3d3d678 100644
+index 8778066..14847cc 100644
 --- a/src/kernel/xam/xam_user.cpp
 +++ b/src/kernel/xam/xam_user.cpp
 @@ -36,6 +36,11 @@ namespace xam {
@@ -12987,7 +14250,7 @@ index 8778066..3d3d678 100644
  i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
    assert_true(type_mask == 1 || type_mask == 2 || type_mask == 3 || type_mask == 4 ||
                type_mask == 7);
-@@ -45,8 +50,7 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
+@@ -45,16 +50,15 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
    uint32_t result = X_E_NO_SUCH_USER;
    uint64_t xuid = 0;
    if (user_index < 4) {
@@ -12997,6 +14260,16 @@ index 8778066..3d3d678 100644
        auto type = user_profile->type() & type_mask;
        if (type & (2 | 4)) {
          // maybe online profile?
+-        xuid = user_profile->xuid();
++        xuid = REX_KERNEL_STATE()->user_identity(user_index).xuid;
+         result = X_E_SUCCESS;
+       } else if (type & 1) {
+         // maybe offline profile?
+-        xuid = user_profile->xuid();
++        xuid = REX_KERNEL_STATE()->user_identity(user_index).xuid;
+         result = X_E_SUCCESS;
+       }
+     }
 @@ -68,8 +72,7 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
  u32 XamUserGetSigninState_entry(u32 user_index) {
    uint32_t signin_state = 0;
@@ -13007,7 +14280,18 @@ index 8778066..3d3d678 100644
        signin_state = user_profile->signin_state();
      }
    }
-@@ -92,11 +95,11 @@ i32 XamUserGetSigninInfo_entry(u32 user_index, u32 flags, ppc_ptr_t<X_USER_SIGNI
+@@ -80,8 +83,8 @@ typedef struct {
+   rex::be<uint64_t> xuid;
+   rex::be<uint32_t> unk08;  // maybe zero?
+   rex::be<uint32_t> signin_state;
+-  rex::be<uint32_t> unk10;  // ?
+-  rex::be<uint32_t> unk14;  // ?
++  rex::be<uint32_t> guest_number;  // pgr4 project: not 0 for a guest (KernelState::user_identity)
++  rex::be<uint32_t> unk14;         // the guest's sponsor? always user 0 here
+   char name[16];
+ } X_USER_SIGNIN_INFO;
+ static_assert_size(X_USER_SIGNIN_INFO, 40);
+@@ -92,14 +95,16 @@ i32 XamUserGetSigninInfo_entry(u32 user_index, u32 flags, ppc_ptr_t<X_USER_SIGNI
    }
  
    std::memset(info, 0, sizeof(X_USER_SIGNIN_INFO));
@@ -13018,10 +14302,17 @@ index 8778066..3d3d678 100644
    }
  
 -  const auto& user_profile = REX_KERNEL_STATE()->user_profile();
-   info->xuid = user_profile->xuid();
+-  info->xuid = user_profile->xuid();
++  const auto who = REX_KERNEL_STATE()->user_identity(user_index);
++  info->xuid = who.xuid;
    info->signin_state = user_profile->signin_state();
-   rex::string::copy_truncating(info->name, user_profile->name(), rex::countof(info->name));
-@@ -108,11 +111,10 @@ u32 XamUserGetName_entry(u32 user_index, mapped_string buffer, u32 buffer_len) {
+-  rex::string::copy_truncating(info->name, user_profile->name(), rex::countof(info->name));
++  info->guest_number = who.guest_number;
++  rex::string::copy_truncating(info->name, who.name, rex::countof(info->name));
+   return X_E_SUCCESS;
+ }
+ 
+@@ -108,12 +113,11 @@ u32 XamUserGetName_entry(u32 user_index, mapped_string buffer, u32 buffer_len) {
      return X_E_INVALIDARG;
    }
  
@@ -13032,10 +14323,12 @@ index 8778066..3d3d678 100644
    }
 -
 -  const auto& user_profile = REX_KERNEL_STATE()->user_profile();
-   const auto& user_name = user_profile->name();
+-  const auto& user_name = user_profile->name();
++  const auto user_name = REX_KERNEL_STATE()->user_identity(user_index).name;
    rex::string::copy_truncating(buffer, user_name, std::min(buffer_len, uint32_t(16)));
    return X_E_SUCCESS;
-@@ -123,7 +125,8 @@ u32 XamUserGetGamerTag_entry(u32 user_index, mapped_wstring buffer, u32 buffer_l
+ }
+@@ -123,7 +127,8 @@ u32 XamUserGetGamerTag_entry(u32 user_index, mapped_wstring buffer, u32 buffer_l
      return X_E_INVALIDARG;
    }
  
@@ -13045,15 +14338,17 @@ index 8778066..3d3d678 100644
      return X_E_NO_SUCH_USER;
    }
  
-@@ -131,7 +134,6 @@ u32 XamUserGetGamerTag_entry(u32 user_index, mapped_wstring buffer, u32 buffer_l
+@@ -131,8 +136,7 @@ u32 XamUserGetGamerTag_entry(u32 user_index, mapped_wstring buffer, u32 buffer_l
      return X_E_INVALIDARG;
    }
  
 -  const auto& user_profile = REX_KERNEL_STATE()->user_profile();
-   auto user_name = rex::string::to_utf16(user_profile->name());
+-  auto user_name = rex::string::to_utf16(user_profile->name());
++  auto user_name = rex::string::to_utf16(REX_KERNEL_STATE()->user_identity(user_index).name);
    rex::string::copy_and_swap_truncating(buffer, user_name, std::min(buffer_len, uint32_t(16)));
    return X_E_SUCCESS;
-@@ -155,8 +157,6 @@ uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, ui
+ }
+@@ -155,8 +159,6 @@ uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, ui
      assert_true(xuid_count == 1);
      assert_not_null(xuids);
      // TODO(gibbed): allow proper lookup of arbitrary XUIDs
@@ -13062,7 +14357,7 @@ index 8778066..3d3d678 100644
      // TODO(gibbed): we assert here, but in case a title passes xuid_count > 1
      // until it's implemented for release builds...
      xuid_count = 1;
-@@ -211,8 +211,15 @@ uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, ui
+@@ -211,8 +213,21 @@ uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, ui
    // Title ID = 0 means us.
    // 0xfffe07d1 = profile?
  
@@ -13070,17 +14365,23 @@ index 8778066..3d3d678 100644
 -    // Only support user 0.
 +  // pgr4 project: the profile at the index, or the one with the xuid asked for.
 +  UserProfile* user_profile = xuids ? nullptr : ProfileAt(user_index);
++  uint64_t answered_xuid = 0;
 +  if (xuids) {
 +    for (uint32_t i = 0; i < 4 && !user_profile; ++i)
-+      if (auto* p = ProfileAt(i); p && p->xuid() == static_cast<uint64_t>(xuids[0]))
++      if (auto* p = ProfileAt(i);
++          p && (p->xuid() == static_cast<uint64_t>(xuids[0]) ||
++                REX_KERNEL_STATE()->user_identity(i).xuid == static_cast<uint64_t>(xuids[0]))) {
 +        user_profile = p;
++        answered_xuid = xuids[0];  // the one asked for, local or online
++      }
 +    if (!user_profile) user_profile = ProfileAt(0);
++    if (!answered_xuid && user_profile) answered_xuid = user_profile->xuid();
 +  }
 +  if (!user_profile) {
      if (overlapped) {
        REX_KERNEL_STATE()->CompleteOverlappedImmediate(
            REX_KERNEL_MEMORY()->HostToGuestVirtual(overlapped), X_ERROR_NO_SUCH_USER);
-@@ -221,8 +228,6 @@ uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, ui
+@@ -221,8 +236,6 @@ uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, ui
      return X_ERROR_NO_SUCH_USER;
    }
  
@@ -13089,7 +14390,16 @@ index 8778066..3d3d678 100644
    // First call asks for size (fill buffer_size_ptr).
    // Second call asks for buffer contents with that size.
  
-@@ -308,7 +313,8 @@ u32 XamUserWriteProfileSettings_entry(u32 title_id, u32 user_index, u32 setting_
+@@ -264,7 +277,7 @@ uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, ui
+     std::memset(out_setting, 0, sizeof(X_USER_PROFILE_SETTING));
+     out_setting->from = !setting || !setting->is_set ? 0 : setting->is_title_specific() ? 2 : 1;
+     if (xuids) {
+-      out_setting->xuid = user_profile->xuid();
++      out_setting->xuid = answered_xuid;
+     } else {
+       out_setting->user_index = static_cast<uint32_t>(user_index);
+     }
+@@ -308,7 +321,8 @@ u32 XamUserWriteProfileSettings_entry(u32 title_id, u32 user_index, u32 setting_
      return X_ERROR_INVALID_PARAMETER;
    }
  
@@ -13099,7 +14409,7 @@ index 8778066..3d3d678 100644
      // Only support user 0.
      if (overlapped) {
        REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped.guest_address(),
-@@ -319,7 +325,6 @@ u32 XamUserWriteProfileSettings_entry(u32 title_id, u32 user_index, u32 setting_
+@@ -319,7 +333,6 @@ u32 XamUserWriteProfileSettings_entry(u32 title_id, u32 user_index, u32 setting_
    }
  
    // Update and save settings.
@@ -13107,7 +14417,7 @@ index 8778066..3d3d678 100644
  
    for (uint32_t n = 0; n < setting_count; ++n) {
      const X_USER_PROFILE_SETTING& setting = settings[n];
-@@ -377,7 +382,7 @@ u32 XamUserCheckPrivilege_entry(u32 user_index, u32 mask, mapped_u32 out_value)
+@@ -377,18 +390,20 @@ u32 XamUserCheckPrivilege_entry(u32 user_index, u32 mask, mapped_u32 out_value)
        return X_ERROR_INVALID_PARAMETER;
      }
  
@@ -13116,7 +14426,13 @@ index 8778066..3d3d678 100644
        return X_ERROR_NO_SUCH_USER;
      }
    }
-@@ -388,7 +393,7 @@ u32 XamUserCheckPrivilege_entry(u32 user_index, u32 mask, mapped_u32 out_value)
+ 
+   // If we deny everything, games should hopefully not try to do stuff.
+-  *out_value = 0;
++  // pgr4 project (27/12/2026): online, multiplayer sessions (254) alone. No voice (252, 251), profiles
++  // to look at (249, 248), players' content (247, 246) or purchases (245): nobody serves them.
++  *out_value = mask == 254 && REX_KERNEL_STATE()->online_account() ? 1 : 0;
+   return X_ERROR_SUCCESS;
  }
  
  u32 XamUserContentRestrictionGetFlags_entry(u32 user_index, mapped_u32 out_flags) {
@@ -13125,7 +14441,7 @@ index 8778066..3d3d678 100644
      return X_ERROR_NO_SUCH_USER;
    }
  
-@@ -399,7 +404,7 @@ u32 XamUserContentRestrictionGetFlags_entry(u32 user_index, mapped_u32 out_flags
+@@ -399,7 +414,7 @@ u32 XamUserContentRestrictionGetFlags_entry(u32 user_index, mapped_u32 out_flags
  
  u32 XamUserContentRestrictionGetRating_entry(u32 user_index, u32 unk1, mapped_u32 out_unk2,
                                               mapped_u32 out_unk3) {
@@ -13134,7 +14450,7 @@ index 8778066..3d3d678 100644
      return X_ERROR_NO_SUCH_USER;
    }
  
-@@ -430,7 +435,7 @@ u32 XamUserGetMembershipTier_entry(u32 user_index) {
+@@ -430,7 +445,7 @@ u32 XamUserGetMembershipTier_entry(u32 user_index) {
    if (user_index >= 4) {
      return X_ERROR_INVALID_PARAMETER;
    }
@@ -13143,7 +14459,7 @@ index 8778066..3d3d678 100644
      return X_ERROR_NO_SUCH_USER;
    }
    return 6 /* 6 appears to be Gold */;
-@@ -444,8 +449,7 @@ u32 XamUserAreUsersFriends_entry(u32 user_index, u32 unk1, u32 unk2, mapped_u32
+@@ -444,8 +459,7 @@ u32 XamUserAreUsersFriends_entry(u32 user_index, u32 unk1, u32 unk2, mapped_u32
    if (user_index >= 4) {
      result = X_ERROR_INVALID_PARAMETER;
    } else {
@@ -13153,7 +14469,7 @@ index 8778066..3d3d678 100644
        if (user_profile->signin_state() == 0) {
          result = X_ERROR_NOT_LOGGED_ON;
        } else {
-@@ -478,10 +482,19 @@ u32 XamUserAreUsersFriends_entry(u32 user_index, u32 unk1, u32 unk2, mapped_u32
+@@ -478,10 +492,19 @@ u32 XamUserAreUsersFriends_entry(u32 user_index, u32 unk1, u32 unk2, mapped_u32
  u32 XamShowSigninUI_entry(u32 unk, u32 unk_mask) {
    // Mask values vary. Probably matching user types? Local/remote?
  
@@ -13648,7 +14964,7 @@ index 754fa13..48b1296 100644
  }
  
 diff --git a/src/system/kernel_state.cpp b/src/system/kernel_state.cpp
-index 697399c..3db5bca 100644
+index 697399c..a24c4a7 100644
 --- a/src/system/kernel_state.cpp
 +++ b/src/system/kernel_state.cpp
 @@ -65,8 +65,8 @@ KernelState::KernelState(Runtime* emulator)
@@ -13683,7 +14999,7 @@ index 697399c..3db5bca 100644
      // XN_SYS_INPUTDEVICESCHANGED x2
      listener->EnqueueNotification(0x00000012, 0);
      listener->EnqueueNotification(0x00000012, 0);
-@@ -1399,4 +1402,42 @@ const char* KernelState::GetOrCreateFiberName(uint32_t guest_addr, const char* t
+@@ -1399,4 +1402,70 @@ const char* KernelState::GetOrCreateFiberName(uint32_t guest_addr, const char* t
    return ptr;
  }
  
@@ -13716,6 +15032,34 @@ index 697399c..3db5bca 100644
 +  BroadcastNotification(0x0000000A, signed_in_mask());
 +  // XN_SYS_UI (off)
 +  BroadcastNotification(0x00000009, 0);
++}
++
++// pgr4 project (27/12/2026): player 1's online account.
++void KernelState::SetOnlineAccount(uint64_t xuid, const std::string& name) {
++  std::lock_guard lock(online_account_mutex_);
++  online_account_ = xuid;
++  online_account_name_ = xuid ? name : std::string();
++}
++
++uint64_t KernelState::online_account() const {
++  std::lock_guard lock(online_account_mutex_);
++  return online_account_;
++}
++
++KernelState::UserIdentity KernelState::user_identity(uint32_t index) const {
++  UserIdentity who;
++  const xam::UserProfile* profile = user_profile(index);
++  if (!profile) return who;
++  who.xuid = profile->xuid();
++  who.name = profile->name();
++  who.signin_state = profile->signin_state();
++  std::lock_guard lock(online_account_mutex_);
++  if (!online_account_) return who;
++  who.signin_state = 2;
++  who.guest_number = index;
++  who.xuid = online_account_ | uint64_t(index) << 54;
++  if (index == 0) who.name = online_account_name_;
++  return who;
 +}
 +
 +uint32_t KernelState::signed_in_mask() const {
@@ -13762,18 +15106,21 @@ index 2b93005..b6d7859 100644
      return false;
    }
 diff --git a/src/system/runtime.cpp b/src/system/runtime.cpp
-index c10694c..c867151 100644
+index c10694c..501a128 100644
 --- a/src/system/runtime.cpp
 +++ b/src/system/runtime.cpp
-@@ -9,6 +9,7 @@
+@@ -9,8 +9,10 @@
   *              See LICENSE file in the project root for full license text.
   */
  
 +#include <rex/filesystem.h>
  #include <rex/chrono/clock.h>
  #include <rex/cvar.h>
++#include <rex/filesystem/devices/disc_image_device.h>
  #include <rex/filesystem/devices/host_path_device.h>
-@@ -299,7 +300,7 @@ bool Runtime::SetupVfs() {
+ #include <rex/filesystem/devices/null_device.h>
+ #include <rex/filesystem/vfs.h>
+@@ -299,14 +301,20 @@ bool Runtime::SetupVfs() {
  
    auto abs_game_root = std::filesystem::absolute(game_data_root_);
    if (!std::filesystem::exists(abs_game_root)) {
@@ -13782,7 +15129,22 @@ index c10694c..c867151 100644
      return false;
    }
  
-@@ -315,7 +316,7 @@ bool Runtime::SetupVfs() {
+   // Mount game_data_root as \Device\Harddisk0\Partition1
+   auto mount_path = "\\Device\\Harddisk0\\Partition1";
+-  auto device = std::make_unique<rex::filesystem::HostPathDevice>(
+-      mount_path, abs_game_root, !REXCVAR_GET(allow_game_relative_writes));
++  // Local change (pgr4 project, 28/12/2026): or the game's disc image, when it is a file.
++  std::unique_ptr<rex::filesystem::Device> device;
++  if (std::error_code ec; std::filesystem::is_regular_file(abs_game_root, ec)) {
++    device = std::make_unique<rex::filesystem::DiscImageDevice>(mount_path, abs_game_root);
++  } else {
++    device = std::make_unique<rex::filesystem::HostPathDevice>(
++        mount_path, abs_game_root, !REXCVAR_GET(allow_game_relative_writes));
++  }
+   if (!device->Initialize()) {
+     REXSYS_ERROR("Runtime::SetupVfs: Failed to initialize host path device");
+     return false;
+@@ -315,7 +323,7 @@ bool Runtime::SetupVfs() {
      REXSYS_ERROR("Runtime::SetupVfs: Failed to register host path device");
      return false;
    }
@@ -13791,7 +15153,7 @@ index c10694c..c867151 100644
  
    // Register symbolic links for game: and D:
    file_system_->RegisterSymbolicLink("game:", mount_path);
-@@ -331,7 +332,7 @@ bool Runtime::SetupVfs() {
+@@ -331,7 +339,7 @@ bool Runtime::SetupVfs() {
            std::make_unique<rex::filesystem::HostPathDevice>(update_mount, abs_update_root, true);
        if (update_device->Initialize() && file_system_->RegisterDevice(std::move(update_device))) {
          file_system_->RegisterSymbolicLink("update:", update_mount);
@@ -15054,7 +16416,7 @@ index 7360ed9..5d2ecef 100644
      dxgi_ui_tick_lock.lock();
      if (wait_succeeded) {
 diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
-index 9ff54e8..83c5a4f 100644
+index 9ff54e8..6192611 100644
 --- a/src/ui/rex_app.cpp
 +++ b/src/ui/rex_app.cpp
 @@ -28,14 +28,20 @@
@@ -15078,7 +16440,7 @@ index 9ff54e8..83c5a4f 100644
  #include <rex/system/xthread.h>
  #include <rex/ui/graphics_provider.h>
  #include <rex/ui/keybinds.h>
-@@ -53,8 +59,111 @@ REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
+@@ -53,8 +59,112 @@ REXCVAR_DEFINE_STRING(gpu_plugin, "", "GPU",
                        "GPU emulation")
      .lifecycle(rex::cvar::Lifecycle::kInitOnly);
  
@@ -15168,7 +16530,8 @@ index 9ff54e8..83c5a4f 100644
 +  auto dir = [&](const char* name, const std::filesystem::path& p) {
 +    if (p.empty()) return std::string(name) + " (none)";
 +    std::error_code ec;
-+    const bool found = std::filesystem::is_directory(p, ec);
++    const bool found = std::filesystem::is_directory(p, ec) ||
++                       (&p == &game && std::filesystem::is_regular_file(p, ec));  // a disc image
 +    if (!found) faults.push_back(std::string(name) + " not found");
 +    return fmt::format("{} '{}'{}", name, text(p), found ? "" : " NOT FOUND");
 +  };
@@ -15190,7 +16553,7 @@ index 9ff54e8..83c5a4f 100644
  // --- ReXApp ---
  
  ReXApp::~ReXApp() = default;
-@@ -107,33 +216,44 @@ bool ReXApp::OnInitialize() {
+@@ -107,33 +217,44 @@ bool ReXApp::OnInitialize() {
  bool ReXApp::SetupEnvironment() {
    auto exe_dir = rex::filesystem::GetExecutableFolder();
  
@@ -15241,7 +16604,7 @@ index 9ff54e8..83c5a4f 100644
    } else {
      cache_dir = user_dir / "cache";
    }
-@@ -141,7 +261,7 @@ bool ReXApp::SetupEnvironment() {
+@@ -141,7 +262,7 @@ bool ReXApp::SetupEnvironment() {
    std::filesystem::path metadata_dir;
    std::string metadata_root_cvar = REXCVAR_GET(metadata_root);
    if (!metadata_root_cvar.empty()) {
@@ -15250,7 +16613,7 @@ index 9ff54e8..83c5a4f 100644
    }
  
    PathConfig path_config{game_dir,  user_dir,     update_dir,
-@@ -156,8 +276,26 @@ bool ReXApp::SetupEnvironment() {
+@@ -156,8 +277,36 @@ bool ReXApp::SetupEnvironment() {
    resolved_defaults_ = std::move(path_config);
  
    // Load config FIRST so log cvars have final values
@@ -15276,10 +16639,20 @@ index 9ff54e8..83c5a4f 100644
 +    if (REXCVAR_GET(cache_root).empty())
 +      cache_root_ = resolved_defaults_.cache_root = user_data_root_ / "cache";
 +  }
++  // Local change (pgr4 project, 29/12/2026): the cache folder the config names, read after the paths were set too
++  // (only the command line's applied). A relative one is beside the executable, whatever folder it is started from;
++  // one that cannot be made (a drive not there) leaves the usual one. The launcher follows the same (CacheDir).
++  if (const std::string cache = REXCVAR_GET(cache_root); !cache.empty()) {
++    const std::filesystem::path dir = exe_dir / rex::text_path(cache);
++    std::error_code ec;
++    std::filesystem::create_directories(dir, ec);
++    cache_root_ = resolved_defaults_.cache_root =
++        std::filesystem::is_directory(dir, ec) ? dir : user_data_root_ / "cache";
++  }
  
    std::string log_level_str = REXCVAR_GET(log_level);
    if (REXCVAR_GET(log_verbose) && log_level_str == "info")
-@@ -178,35 +316,40 @@ bool ReXApp::SetupEnvironment() {
+@@ -178,35 +327,42 @@ bool ReXApp::SetupEnvironment() {
    OnPostInitLogging();
  
    if (std::filesystem::exists(config_path_))
@@ -15321,18 +16694,26 @@ index 9ff54e8..83c5a4f 100644
      rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
      return false;
    }
-   if (!std::filesystem::is_directory(paths.game_data_root)) {
+-  if (!std::filesystem::is_directory(paths.game_data_root)) {
 -    auto msg = fmt::format("--game_data_root does not exist: {}", paths.game_data_root.string());
++  // Local change (pgr4 project, 28/12/2026): or its disc image, a file (Runtime::SetupVfs).
++  if (!std::filesystem::is_directory(paths.game_data_root) &&
++      !std::filesystem::is_regular_file(paths.game_data_root)) {
 +    auto msg =
 +        fmt::format("--game_data_root does not exist: {}", rex::path_text(paths.game_data_root));
      REXLOG_ERROR("{}", msg);
      rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
      return false;
-@@ -274,13 +417,15 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+@@ -273,14 +429,19 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+     std::string host_tail{tail};
      std::replace(host_tail.begin(), host_tail.end(), '\\', '/');
      auto xex_host = paths.game_data_root / host_tail;
-     if (!std::filesystem::is_regular_file(xex_host)) {
+-    if (!std::filesystem::is_regular_file(xex_host)) {
 -      auto msg = fmt::format("Entrypoint XEX not found: {}", xex_host.string());
++    // Local change (pgr4 project, 28/12/2026): in a disc image, the one mounted as game:.
++    const bool in_image = std::filesystem::is_regular_file(paths.game_data_root);
++    if (in_image ? !runtime_->file_system()->ResolvePath(xex_image)
++                 : !std::filesystem::is_regular_file(xex_host)) {
 +      auto msg = fmt::format("Entrypoint XEX not found: {}", rex::path_text(xex_host));
        REXLOG_ERROR("{}", msg);
        rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, msg);
@@ -15345,7 +16726,7 @@ index 9ff54e8..83c5a4f 100644
    status = runtime_->LoadXexImage(xex_image);
    if (XFAILED(status)) {
      auto msg = fmt::format("Failed to load XEX ({}): {:08X}", xex_image, status);
-@@ -289,6 +434,22 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
+@@ -289,6 +450,22 @@ bool ReXApp::ConstructRuntime(const PathConfig& paths) {
      return false;
    }
  
@@ -15368,7 +16749,7 @@ index 9ff54e8..83c5a4f 100644
    OnPostLoadXexImage();
  
    if (ppc_info_.rexcrt_heap) {
-@@ -366,6 +527,8 @@ bool ReXApp::SetupPresentation() {
+@@ -366,6 +543,8 @@ bool ReXApp::SetupPresentation() {
    });
    on_window_cvar("fullscreen_exclusive",
                   [this](std::string_view) { window_->RefreshFullscreen(); });
@@ -15377,7 +16758,7 @@ index 9ff54e8..83c5a4f 100644
    on_window_cvar("monitor", [this](std::string_view value) {
      window_->SetMonitor(rex::string::from_string<int32_t>(value, 0));
    });
-@@ -562,11 +725,13 @@ void ReXApp::OnDpiChanged(ui::UISetupEvent& e) {
+@@ -562,11 +741,13 @@ void ReXApp::OnDpiChanged(ui::UISetupEvent& e) {
  
  void ReXApp::OnGotFocus(ui::UISetupEvent& e) {
    (void)e;
@@ -15499,7 +16880,7 @@ index b16b299..3ab494f 100644
 +  blr
 +  #_ REGISTER_OUT v3 [7FC00000, 40400000, 40400000, 3F800000]
 diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
-index f102b56..7c98e53 100644
+index f102b56..c02acbb 100644
 --- a/thirdparty/CMakeLists.txt
 +++ b/thirdparty/CMakeLists.txt
 @@ -405,7 +405,8 @@ endif()
@@ -15512,24 +16893,691 @@ index f102b56..7c98e53 100644
  #=============================================================================
  
  set(FFMPEG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/FFmpeg")
-@@ -611,7 +612,7 @@ add_library(libavcodec STATIC
-     ${FFMPEG_DIR}/libavcodec/mdct_fixed_32.c
-     ${FFMPEG_DIR}/libavcodec/sinewin.c
-     ${FFMPEG_DIR}/libavcodec/wma_freqs.c
+@@ -413,6 +414,8 @@ set(FFMPEG_DIR "${CMAKE_CURRENT_SOURCE_DIR}/FFmpeg")
+ # Overlay generated FFmpeg list files
+ set(FFMPEG_OVERLAY_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ffmpeg-overlay")
+ set(FFMPEG_OVERLAY_BUILD_DIR "${CMAKE_CURRENT_BINARY_DIR}/ffmpeg-overlay")
++# Local change (pgr4 project, 28/12/2026): the source lists apart, the music formats and libswresample added.
++include("${FFMPEG_OVERLAY_SRC_DIR}/sources.cmake")
+ file(MAKE_DIRECTORY "${FFMPEG_OVERLAY_BUILD_DIR}/libavcodec")
+ configure_file(
+   "${FFMPEG_OVERLAY_SRC_DIR}/codec_list.c" "${FFMPEG_OVERLAY_BUILD_DIR}/libavcodec/codec_list.c"
+@@ -426,6 +429,11 @@ configure_file(
+   "${FFMPEG_OVERLAY_SRC_DIR}/bsf_list.c" "${FFMPEG_OVERLAY_BUILD_DIR}/libavcodec/bsf_list.c"
+   COPYONLY
+ )
++configure_file(
++  "${FFMPEG_OVERLAY_SRC_DIR}/demuxer_list.c" "${FFMPEG_OVERLAY_BUILD_DIR}/libavformat/demuxer_list.c"
++  COPYONLY
++)
++configure_file("${FFMPEG_OVERLAY_SRC_DIR}/config.h.in" "${FFMPEG_OVERLAY_BUILD_DIR}/config.h" @ONLY)
+ 
+ # Common defines for both libraries
+ set(FFMPEG_COMMON_DEFINES
+@@ -449,84 +457,7 @@ if(IS_ARM64)
+ endif()
+ 
+ # libavutil - FFmpeg utility library (must build first)
+-add_library(libavutil STATIC
+-    ${FFMPEG_DIR}/libavutil/adler32.c
+-    ${FFMPEG_DIR}/libavutil/aes.c
+-    ${FFMPEG_DIR}/libavutil/aes_ctr.c
+-    ${FFMPEG_DIR}/libavutil/audio_fifo.c
+-    ${FFMPEG_DIR}/libavutil/avstring.c
+-    ${FFMPEG_DIR}/libavutil/avsscanf.c
+-    ${FFMPEG_DIR}/libavutil/base64.c
+-    ${FFMPEG_DIR}/libavutil/blowfish.c
+-    ${FFMPEG_DIR}/libavutil/bprint.c
+-    ${FFMPEG_DIR}/libavutil/buffer.c
+-    ${FFMPEG_DIR}/libavutil/cast5.c
+-    ${FFMPEG_DIR}/libavutil/camellia.c
+-    ${FFMPEG_DIR}/libavutil/channel_layout.c
+-    ${FFMPEG_DIR}/libavutil/color_utils.c
+-    ${FFMPEG_DIR}/libavutil/cpu.c
+-    ${FFMPEG_DIR}/libavutil/crc.c
+-    ${FFMPEG_DIR}/libavutil/des.c
+-    ${FFMPEG_DIR}/libavutil/dict.c
+-    ${FFMPEG_DIR}/libavutil/display.c
+-    ${FFMPEG_DIR}/libavutil/dovi_meta.c
+-    ${FFMPEG_DIR}/libavutil/downmix_info.c
+-    ${FFMPEG_DIR}/libavutil/encryption_info.c
+-    ${FFMPEG_DIR}/libavutil/error.c
+-    ${FFMPEG_DIR}/libavutil/eval.c
+-    ${FFMPEG_DIR}/libavutil/fifo.c
+-    ${FFMPEG_DIR}/libavutil/file.c
+-    ${FFMPEG_DIR}/libavutil/file_open.c
+-    ${FFMPEG_DIR}/libavutil/float_dsp.c
+-    ${FFMPEG_DIR}/libavutil/fixed_dsp.c
+-    ${FFMPEG_DIR}/libavutil/frame.c
+-    ${FFMPEG_DIR}/libavutil/hash.c
+-    ${FFMPEG_DIR}/libavutil/hdr_dynamic_metadata.c
+-    ${FFMPEG_DIR}/libavutil/hmac.c
+-    ${FFMPEG_DIR}/libavutil/hwcontext.c
+-    ${FFMPEG_DIR}/libavutil/imgutils.c
+-    ${FFMPEG_DIR}/libavutil/integer.c
+-    ${FFMPEG_DIR}/libavutil/intmath.c
+-    ${FFMPEG_DIR}/libavutil/lfg.c
+-    ${FFMPEG_DIR}/libavutil/lls.c
+-    ${FFMPEG_DIR}/libavutil/log.c
+-    ${FFMPEG_DIR}/libavutil/log2_tab.c
+-    ${FFMPEG_DIR}/libavutil/mathematics.c
+-    ${FFMPEG_DIR}/libavutil/mastering_display_metadata.c
+-    ${FFMPEG_DIR}/libavutil/md5.c
+-    ${FFMPEG_DIR}/libavutil/mem.c
+-    ${FFMPEG_DIR}/libavutil/murmur3.c
+-    ${FFMPEG_DIR}/libavutil/opt.c
+-    ${FFMPEG_DIR}/libavutil/parseutils.c
+-    ${FFMPEG_DIR}/libavutil/pixdesc.c
+-    ${FFMPEG_DIR}/libavutil/pixelutils.c
+-    ${FFMPEG_DIR}/libavutil/random_seed.c
+-    ${FFMPEG_DIR}/libavutil/rational.c
+-    ${FFMPEG_DIR}/libavutil/reverse.c
+-    ${FFMPEG_DIR}/libavutil/rc4.c
+-    ${FFMPEG_DIR}/libavutil/ripemd.c
+-    ${FFMPEG_DIR}/libavutil/samplefmt.c
+-    ${FFMPEG_DIR}/libavutil/sha.c
+-    ${FFMPEG_DIR}/libavutil/sha512.c
+-    ${FFMPEG_DIR}/libavutil/slicethread.c
+-    ${FFMPEG_DIR}/libavutil/spherical.c
+-    ${FFMPEG_DIR}/libavutil/stereo3d.c
+-    ${FFMPEG_DIR}/libavutil/threadmessage.c
+-    ${FFMPEG_DIR}/libavutil/time.c
+-    ${FFMPEG_DIR}/libavutil/timecode.c
+-    ${FFMPEG_DIR}/libavutil/tree.c
+-    ${FFMPEG_DIR}/libavutil/twofish.c
+-    ${FFMPEG_DIR}/libavutil/utils.c
+-    ${FFMPEG_DIR}/libavutil/xga_font_data.c
+-    ${FFMPEG_DIR}/libavutil/xtea.c
+-    ${FFMPEG_DIR}/libavutil/tea.c
+-    ${FFMPEG_DIR}/libavutil/tx.c
+-    ${FFMPEG_DIR}/libavutil/tx_float.c
+-    ${FFMPEG_DIR}/libavutil/tx_double.c
+-    ${FFMPEG_DIR}/libavutil/tx_int32.c
+-    ${FFMPEG_DIR}/libavutil/video_enc_params.c
+-    ${FFMPEG_DIR}/libavutil/film_grain_params.c
+-)
++add_library(libavutil STATIC ${FFMPEG_AVUTIL_SOURCES})
+ 
+ # Add x86 optimizations
+ if(IS_X86_64)
+@@ -553,6 +484,7 @@ if(IS_ARM64)
+     )
+ endif()
+ 
++target_include_directories(libavutil BEFORE PRIVATE "${FFMPEG_OVERLAY_BUILD_DIR}")
+ target_include_directories(libavutil
+     PUBLIC
+         $<BUILD_INTERFACE:${FFMPEG_DIR}>
+@@ -566,80 +498,7 @@ if(WIN32)
+ endif()
+ 
+ # libavcodec - FFmpeg codec library (depends on libavutil)
+-add_library(libavcodec STATIC
+-    ${FFMPEG_DIR}/libavcodec/ac3_parser.c
+-    ${FFMPEG_DIR}/libavcodec/adts_parser.c
+-    ${FFMPEG_DIR}/libavcodec/allcodecs.c
+-    ${FFMPEG_DIR}/libavcodec/avcodec.c
+-    ${FFMPEG_DIR}/libavcodec/avdct.c
+-    ${FFMPEG_DIR}/libavcodec/avpacket.c
+-    ${FFMPEG_DIR}/libavcodec/avpicture.c
+-    ${FFMPEG_DIR}/libavcodec/bitstream.c
+-    ${FFMPEG_DIR}/libavcodec/bitstream_filter.c
+-    ${FFMPEG_DIR}/libavcodec/bitstream_filters.c
+-    ${FFMPEG_DIR}/libavcodec/bsf.c
+-    ${FFMPEG_DIR}/libavcodec/codec_desc.c
+-    ${FFMPEG_DIR}/libavcodec/codec_par.c
+-    ${FFMPEG_DIR}/libavcodec/d3d11va.c
+-    ${FFMPEG_DIR}/libavcodec/decode.c
+-    ${FFMPEG_DIR}/libavcodec/dirac.c
+-    ${FFMPEG_DIR}/libavcodec/dv_profile.c
+-    ${FFMPEG_DIR}/libavcodec/encode.c
+-    ${FFMPEG_DIR}/libavcodec/imgconvert.c
+-    ${FFMPEG_DIR}/libavcodec/jni.c
+-    ${FFMPEG_DIR}/libavcodec/mathtables.c
+-    ${FFMPEG_DIR}/libavcodec/mediacodec.c
+-    ${FFMPEG_DIR}/libavcodec/mpeg12framerate.c
+-    ${FFMPEG_DIR}/libavcodec/options.c
+-    ${FFMPEG_DIR}/libavcodec/parser.c
+-    ${FFMPEG_DIR}/libavcodec/parsers.c
+-    ${FFMPEG_DIR}/libavcodec/profiles.c
+-    ${FFMPEG_DIR}/libavcodec/qsv_api.c
+-    ${FFMPEG_DIR}/libavcodec/raw.c
+-    ${FFMPEG_DIR}/libavcodec/utils.c
+-    ${FFMPEG_DIR}/libavcodec/vorbis_parser.c
+-    ${FFMPEG_DIR}/libavcodec/xiph.c
+-    ${FFMPEG_DIR}/libavcodec/faandct.c
+-    ${FFMPEG_DIR}/libavcodec/faanidct.c
+-    ${FFMPEG_DIR}/libavcodec/fdctdsp.c
+-    ${FFMPEG_DIR}/libavcodec/jfdctfst.c
+-    ${FFMPEG_DIR}/libavcodec/jfdctint.c
+-    ${FFMPEG_DIR}/libavcodec/idctdsp.c
+-    ${FFMPEG_DIR}/libavcodec/simple_idct.c
+-    ${FFMPEG_DIR}/libavcodec/jrevdct.c
+-    ${FFMPEG_DIR}/libavcodec/mdct_float.c
+-    ${FFMPEG_DIR}/libavcodec/mdct_fixed_32.c
+-    ${FFMPEG_DIR}/libavcodec/sinewin.c
+-    ${FFMPEG_DIR}/libavcodec/wma_freqs.c
 -    ${FFMPEG_DIR}/libavcodec/wmaprodec.c
-+    ${FFMPEG_OVERLAY_SRC_DIR}/wmaprodec_xmaframes.c
-     ${FFMPEG_DIR}/libavcodec/wmadec.c
-     ${FFMPEG_DIR}/libavcodec/wma.c
-     ${FFMPEG_DIR}/libavcodec/wma_common.c
-@@ -695,10 +696,56 @@ if(WIN32)
+-    ${FFMPEG_DIR}/libavcodec/wmadec.c
+-    ${FFMPEG_DIR}/libavcodec/wma.c
+-    ${FFMPEG_DIR}/libavcodec/wma_common.c
+-    ${FFMPEG_DIR}/libavcodec/mpegaudio.c
+-    ${FFMPEG_DIR}/libavcodec/mpegaudiodata.c
+-    ${FFMPEG_DIR}/libavcodec/mpegaudiodecheader.c
+-    ${FFMPEG_DIR}/libavcodec/mpegaudiodec_common.c
+-    ${FFMPEG_DIR}/libavcodec/mpegaudiodec_float.c
+-    ${FFMPEG_DIR}/libavcodec/mpegaudiodec_fixed.c
+-    ${FFMPEG_DIR}/libavcodec/mpegaudiodsp.c
+-    ${FFMPEG_DIR}/libavcodec/mpegaudiodsp_data.c
+-    ${FFMPEG_DIR}/libavcodec/mpegaudiodsp_float.c
+-    ${FFMPEG_DIR}/libavcodec/mpegaudiodsp_fixed.c
+-    ${FFMPEG_DIR}/libavcodec/mpegaudio_parser.c
+-    ${FFMPEG_DIR}/libavcodec/dct.c
+-    ${FFMPEG_DIR}/libavcodec/dct32_float.c
+-    ${FFMPEG_DIR}/libavcodec/dct32_fixed.c
+-    ${FFMPEG_DIR}/libavcodec/rdft.c
+-    ${FFMPEG_DIR}/libavcodec/aactab.c
+-    ${FFMPEG_DIR}/libavcodec/null_bsf.c
+-    ${FFMPEG_DIR}/libavcodec/pthread.c
+-    ${FFMPEG_DIR}/libavcodec/pthread_slice.c
+-    ${FFMPEG_DIR}/libavcodec/pthread_frame.c
+-    ${FFMPEG_DIR}/libavcodec/avfft.c
+-    ${FFMPEG_DIR}/libavcodec/fft_float.c
+-    ${FFMPEG_DIR}/libavcodec/fft_fixed_32.c
+-    ${FFMPEG_DIR}/libavcodec/fft_init_table.c
+-)
++add_library(libavcodec STATIC ${FFMPEG_AVCODEC_SOURCES})
+ 
+ # Windows-specific source
+ if(WIN32)
+@@ -658,6 +517,7 @@ if(IS_X86_64)
+         ${FFMPEG_DIR}/libavcodec/x86/fdct.c
+         ${FFMPEG_DIR}/libavcodec/x86/mpegaudiodsp.c
+         ${FFMPEG_DIR}/libavcodec/x86/dct_init.c
++        ${FFMPEG_MUSIC_AVCODEC_X86_SOURCES}
+     )
+ endif()
+ 
+@@ -695,10 +555,54 @@ if(WIN32)
      target_link_libraries(libavcodec PRIVATE bcrypt)
  endif()
  
++# libswresample - the Opus decoder's resampler, and the music player's conversions
++add_library(libswresample STATIC ${FFMPEG_SWRESAMPLE_SOURCES})
++if(IS_X86_64)
++    target_sources(libswresample PRIVATE ${FFMPEG_SWRESAMPLE_X86_SOURCES})
++endif()
++target_include_directories(libswresample BEFORE PRIVATE "${FFMPEG_OVERLAY_BUILD_DIR}")
++target_include_directories(libswresample
++    PUBLIC
++        $<BUILD_INTERFACE:${FFMPEG_DIR}>
++        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
++    PRIVATE ${FFMPEG_ATOMICS_INCLUDE}
++)
++target_compile_definitions(libswresample PRIVATE ${FFMPEG_COMMON_DEFINES})
++target_compile_options(libswresample PRIVATE -w)  # Suppress warnings in third-party code
++target_link_libraries(libswresample PUBLIC libavutil)
++target_link_libraries(libavcodec PUBLIC libswresample)
++
 +# libavformat - FFmpeg demuxer library (depends on libavcodec)
-+# Only the ASF and MP3 demuxers and the file protocol, for the Xbox Music
-+# Player's title playlists. The demuxer, muxer and protocol lists are the
-+# fork's own libavformat/*_list.c, which select exactly these.
-+add_library(libavformat STATIC
++# For the Xbox Music Player's title playlists: the ASF and MP3 demuxers, and the player's own music's
++# (ffmpeg-overlay/demuxer_list.c). The muxer and protocol lists are the fork's own.
++add_library(libavformat STATIC ${FFMPEG_AVFORMAT_SOURCES})
++
++if(WIN32)
++    target_sources(libavformat PRIVATE
++        ${FFMPEG_DIR}/libavformat/file_open.c
++    )
++endif()
++
++target_include_directories(libavformat BEFORE PRIVATE "${FFMPEG_OVERLAY_BUILD_DIR}")
++target_include_directories(libavformat
++    PUBLIC
++        $<BUILD_INTERFACE:${FFMPEG_DIR}>
++        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
++    PRIVATE ${FFMPEG_ATOMICS_INCLUDE}
++)
++target_compile_definitions(libavformat PRIVATE ${FFMPEG_COMMON_DEFINES})
++target_compile_options(libavformat PRIVATE -w)  # Suppress warnings in third-party code
++target_link_libraries(libavformat PUBLIC libavcodec libavutil)
+ # Hidden visibility is required on aarch64. The NEON .S files use ADRP/ADD
+ # PC-relative addressing (movrel) for symbols like ff_cos_*, which the linker
+ # only accepts against locally bound symbols when emitting a shared object.
+-set_target_properties(libavutil libavcodec PROPERTIES
++set_target_properties(libavutil libavcodec libavformat libswresample PROPERTIES
+     C_VISIBILITY_PRESET hidden
+     VISIBILITY_INLINES_HIDDEN ON
+     FOLDER "FFmpeg")
++# Local change (pgr4 project, 29/12/2026): this config.h is new, in front of the fork's. Objects made before it do not
++# know of it, and a build folder already there kept them, without the formats above: said here, they are made again.
++foreach(lib libavutil libavcodec libavformat libswresample)
++    get_target_property(sources ${lib} SOURCES)
++    set_source_files_properties(${sources} PROPERTIES OBJECT_DEPENDS "${FFMPEG_OVERLAY_BUILD_DIR}/config.h")
++endforeach()
+diff --git a/thirdparty/ffmpeg-overlay/codec_list.c b/thirdparty/ffmpeg-overlay/codec_list.c
+index 8f32113..95c4770 100644
+--- a/thirdparty/ffmpeg-overlay/codec_list.c
++++ b/thirdparty/ffmpeg-overlay/codec_list.c
+@@ -13,5 +13,68 @@ static const AVCodec* const codec_list[] = {
+ #endif
+ #if CONFIG_XMAFRAMES_DECODER
+     &ff_xmaframes_decoder,
++#endif
++#if CONFIG_AAC_DECODER
++    &ff_aac_decoder,
++#endif
++#if CONFIG_ALAC_DECODER
++    &ff_alac_decoder,
++#endif
++#if CONFIG_FLAC_DECODER
++    &ff_flac_decoder,
++#endif
++#if CONFIG_OPUS_DECODER
++    &ff_opus_decoder,
++#endif
++#if CONFIG_VORBIS_DECODER
++    &ff_vorbis_decoder,
++#endif
++#if CONFIG_WMALOSSLESS_DECODER
++    &ff_wmalossless_decoder,
++#endif
++#if CONFIG_WMAV1_DECODER
++    &ff_wmav1_decoder,
++#endif
++#if CONFIG_PCM_ALAW_DECODER
++    &ff_pcm_alaw_decoder,
++#endif
++#if CONFIG_PCM_MULAW_DECODER
++    &ff_pcm_mulaw_decoder,
++#endif
++#if CONFIG_PCM_F32BE_DECODER
++    &ff_pcm_f32be_decoder,
++#endif
++#if CONFIG_PCM_F32LE_DECODER
++    &ff_pcm_f32le_decoder,
++#endif
++#if CONFIG_PCM_F64BE_DECODER
++    &ff_pcm_f64be_decoder,
++#endif
++#if CONFIG_PCM_F64LE_DECODER
++    &ff_pcm_f64le_decoder,
++#endif
++#if CONFIG_PCM_S8_DECODER
++    &ff_pcm_s8_decoder,
++#endif
++#if CONFIG_PCM_S16BE_DECODER
++    &ff_pcm_s16be_decoder,
++#endif
++#if CONFIG_PCM_S16LE_DECODER
++    &ff_pcm_s16le_decoder,
++#endif
++#if CONFIG_PCM_S24BE_DECODER
++    &ff_pcm_s24be_decoder,
++#endif
++#if CONFIG_PCM_S24LE_DECODER
++    &ff_pcm_s24le_decoder,
++#endif
++#if CONFIG_PCM_S32BE_DECODER
++    &ff_pcm_s32be_decoder,
++#endif
++#if CONFIG_PCM_S32LE_DECODER
++    &ff_pcm_s32le_decoder,
++#endif
++#if CONFIG_PCM_U8_DECODER
++    &ff_pcm_u8_decoder,
+ #endif
+     NULL};
+diff --git a/thirdparty/ffmpeg-overlay/config.h.in b/thirdparty/ffmpeg-overlay/config.h.in
+new file mode 100644
+index 0000000..38e26b3
+--- /dev/null
++++ b/thirdparty/ffmpeg-overlay/config.h.in
+@@ -0,0 +1,84 @@
++// The fork's config.h with the music formats of the player's own stations on (local change, pgr4 project,
++// 28/12/2026), each with what FFmpeg's configure selects for it. All LGPL: CONFIG_GPL and CONFIG_NONFREE stay 0.
++#ifndef PGR4_FFMPEG_CONFIG_H
++#define PGR4_FFMPEG_CONFIG_H
++#include "@FFMPEG_DIR@/config.h"
++#undef CONFIG_AAC_DECODER
++#define CONFIG_AAC_DECODER 1
++#undef CONFIG_ALAC_DECODER
++#define CONFIG_ALAC_DECODER 1
++#undef CONFIG_FLAC_DECODER
++#define CONFIG_FLAC_DECODER 1
++#undef CONFIG_OPUS_DECODER
++#define CONFIG_OPUS_DECODER 1
++#undef CONFIG_VORBIS_DECODER
++#define CONFIG_VORBIS_DECODER 1
++#undef CONFIG_WMALOSSLESS_DECODER
++#define CONFIG_WMALOSSLESS_DECODER 1
++#undef CONFIG_WMAV1_DECODER
++#define CONFIG_WMAV1_DECODER 1
++#undef CONFIG_PCM_ALAW_DECODER
++#define CONFIG_PCM_ALAW_DECODER 1
++#undef CONFIG_PCM_MULAW_DECODER
++#define CONFIG_PCM_MULAW_DECODER 1
++#undef CONFIG_PCM_F32BE_DECODER
++#define CONFIG_PCM_F32BE_DECODER 1
++#undef CONFIG_PCM_F32LE_DECODER
++#define CONFIG_PCM_F32LE_DECODER 1
++#undef CONFIG_PCM_F64BE_DECODER
++#define CONFIG_PCM_F64BE_DECODER 1
++#undef CONFIG_PCM_F64LE_DECODER
++#define CONFIG_PCM_F64LE_DECODER 1
++#undef CONFIG_PCM_S8_DECODER
++#define CONFIG_PCM_S8_DECODER 1
++#undef CONFIG_PCM_S16BE_DECODER
++#define CONFIG_PCM_S16BE_DECODER 1
++#undef CONFIG_PCM_S16LE_DECODER
++#define CONFIG_PCM_S16LE_DECODER 1
++#undef CONFIG_PCM_S24BE_DECODER
++#define CONFIG_PCM_S24BE_DECODER 1
++#undef CONFIG_PCM_S24LE_DECODER
++#define CONFIG_PCM_S24LE_DECODER 1
++#undef CONFIG_PCM_S32BE_DECODER
++#define CONFIG_PCM_S32BE_DECODER 1
++#undef CONFIG_PCM_S32LE_DECODER
++#define CONFIG_PCM_S32LE_DECODER 1
++#undef CONFIG_PCM_U8_DECODER
++#define CONFIG_PCM_U8_DECODER 1
++#undef CONFIG_AAC_DEMUXER
++#define CONFIG_AAC_DEMUXER 1
++#undef CONFIG_AIFF_DEMUXER
++#define CONFIG_AIFF_DEMUXER 1
++#undef CONFIG_FLAC_DEMUXER
++#define CONFIG_FLAC_DEMUXER 1
++#undef CONFIG_MOV_DEMUXER
++#define CONFIG_MOV_DEMUXER 1
++#undef CONFIG_OGG_DEMUXER
++#define CONFIG_OGG_DEMUXER 1
++#undef CONFIG_W64_DEMUXER
++#define CONFIG_W64_DEMUXER 1
++#undef CONFIG_WAV_DEMUXER
++#define CONFIG_WAV_DEMUXER 1
++#undef CONFIG_AAC_PARSER
++#define CONFIG_AAC_PARSER 1
++#undef CONFIG_FLAC_PARSER
++#define CONFIG_FLAC_PARSER 1
++#undef CONFIG_OPUS_PARSER
++#define CONFIG_OPUS_PARSER 1
++#undef CONFIG_VORBIS_PARSER
++#define CONFIG_VORBIS_PARSER 1
++#undef CONFIG_SWRESAMPLE
++#define CONFIG_SWRESAMPLE 1
++#undef CONFIG_ADTS_HEADER
++#define CONFIG_ADTS_HEADER 1
++#undef CONFIG_MDCT15
++#define CONFIG_MDCT15 1
++#undef CONFIG_FLACDSP
++#define CONFIG_FLACDSP 1
++#undef CONFIG_LLAUDDSP
++#define CONFIG_LLAUDDSP 1
++#undef CONFIG_ISO_MEDIA
++#define CONFIG_ISO_MEDIA 1
++#undef CONFIG_DIRAC_PARSE
++#define CONFIG_DIRAC_PARSE 1
++#endif
+diff --git a/thirdparty/ffmpeg-overlay/demuxer_list.c b/thirdparty/ffmpeg-overlay/demuxer_list.c
+new file mode 100644
+index 0000000..fe61aee
+--- /dev/null
++++ b/thirdparty/ffmpeg-overlay/demuxer_list.c
+@@ -0,0 +1,27 @@
++#include "config.h"
++
++static const AVInputFormat * const demuxer_list[] = {
++    &ff_asf_demuxer,
++    &ff_mp3_demuxer,
++#if CONFIG_WAV_DEMUXER
++    &ff_wav_demuxer,
++#endif
++#if CONFIG_AAC_DEMUXER
++    &ff_aac_demuxer,
++#endif
++#if CONFIG_AIFF_DEMUXER
++    &ff_aiff_demuxer,
++#endif
++#if CONFIG_FLAC_DEMUXER
++    &ff_flac_demuxer,
++#endif
++#if CONFIG_MOV_DEMUXER
++    &ff_mov_demuxer,
++#endif
++#if CONFIG_OGG_DEMUXER
++    &ff_ogg_demuxer,
++#endif
++#if CONFIG_W64_DEMUXER
++    &ff_w64_demuxer,
++#endif
++    NULL };
+diff --git a/thirdparty/ffmpeg-overlay/parser_list.c b/thirdparty/ffmpeg-overlay/parser_list.c
+index 3eb1220..9385316 100644
+--- a/thirdparty/ffmpeg-overlay/parser_list.c
++++ b/thirdparty/ffmpeg-overlay/parser_list.c
+@@ -1,5 +1,17 @@
+ static const AVCodecParser* const parser_list[] = {
+ #if CONFIG_MPEGAUDIO_PARSER
+     &ff_mpegaudio_parser,
++#endif
++#if CONFIG_AAC_PARSER
++    &ff_aac_parser,
++#endif
++#if CONFIG_FLAC_PARSER
++    &ff_flac_parser,
++#endif
++#if CONFIG_OPUS_PARSER
++    &ff_opus_parser,
++#endif
++#if CONFIG_VORBIS_PARSER
++    &ff_vorbis_parser,
+ #endif
+     NULL};
+diff --git a/thirdparty/ffmpeg-overlay/sources.cmake b/thirdparty/ffmpeg-overlay/sources.cmake
+new file mode 100644
+index 0000000..bd2ab48
+--- /dev/null
++++ b/thirdparty/ffmpeg-overlay/sources.cmake
+@@ -0,0 +1,284 @@
++# FFmpeg's source files, shared by the SDK's libraries (thirdparty/CMakeLists.txt) and the pgr4 launcher's own
++# build of them (local change, pgr4 project, 28/12/2026). FFMPEG_DIR and FFMPEG_OVERLAY_SRC_DIR set by the includer.
++# The music formats (AAC, ALAC, FLAC, Vorbis, Opus, PCM, WMA 1 and lossless; MOV/M4A, OGG, FLAC, AAC, AIFF, WAV):
++# the files libavcodec/Makefile and libavformat/Makefile give for each, on in ffmpeg-overlay/config.h.
++
++set(FFMPEG_AVUTIL_SOURCES
++    ${FFMPEG_DIR}/libavutil/adler32.c
++    ${FFMPEG_DIR}/libavutil/aes.c
++    ${FFMPEG_DIR}/libavutil/aes_ctr.c
++    ${FFMPEG_DIR}/libavutil/audio_fifo.c
++    ${FFMPEG_DIR}/libavutil/avstring.c
++    ${FFMPEG_DIR}/libavutil/avsscanf.c
++    ${FFMPEG_DIR}/libavutil/base64.c
++    ${FFMPEG_DIR}/libavutil/blowfish.c
++    ${FFMPEG_DIR}/libavutil/bprint.c
++    ${FFMPEG_DIR}/libavutil/buffer.c
++    ${FFMPEG_DIR}/libavutil/cast5.c
++    ${FFMPEG_DIR}/libavutil/camellia.c
++    ${FFMPEG_DIR}/libavutil/channel_layout.c
++    ${FFMPEG_DIR}/libavutil/color_utils.c
++    ${FFMPEG_DIR}/libavutil/cpu.c
++    ${FFMPEG_DIR}/libavutil/crc.c
++    ${FFMPEG_DIR}/libavutil/des.c
++    ${FFMPEG_DIR}/libavutil/dict.c
++    ${FFMPEG_DIR}/libavutil/display.c
++    ${FFMPEG_DIR}/libavutil/dovi_meta.c
++    ${FFMPEG_DIR}/libavutil/downmix_info.c
++    ${FFMPEG_DIR}/libavutil/encryption_info.c
++    ${FFMPEG_DIR}/libavutil/error.c
++    ${FFMPEG_DIR}/libavutil/eval.c
++    ${FFMPEG_DIR}/libavutil/fifo.c
++    ${FFMPEG_DIR}/libavutil/file.c
++    ${FFMPEG_DIR}/libavutil/file_open.c
++    ${FFMPEG_DIR}/libavutil/float_dsp.c
++    ${FFMPEG_DIR}/libavutil/fixed_dsp.c
++    ${FFMPEG_DIR}/libavutil/frame.c
++    ${FFMPEG_DIR}/libavutil/hash.c
++    ${FFMPEG_DIR}/libavutil/hdr_dynamic_metadata.c
++    ${FFMPEG_DIR}/libavutil/hmac.c
++    ${FFMPEG_DIR}/libavutil/hwcontext.c
++    ${FFMPEG_DIR}/libavutil/imgutils.c
++    ${FFMPEG_DIR}/libavutil/integer.c
++    ${FFMPEG_DIR}/libavutil/intmath.c
++    ${FFMPEG_DIR}/libavutil/lfg.c
++    ${FFMPEG_DIR}/libavutil/lls.c
++    ${FFMPEG_DIR}/libavutil/log.c
++    ${FFMPEG_DIR}/libavutil/log2_tab.c
++    ${FFMPEG_DIR}/libavutil/mathematics.c
++    ${FFMPEG_DIR}/libavutil/mastering_display_metadata.c
++    ${FFMPEG_DIR}/libavutil/md5.c
++    ${FFMPEG_DIR}/libavutil/mem.c
++    ${FFMPEG_DIR}/libavutil/murmur3.c
++    ${FFMPEG_DIR}/libavutil/opt.c
++    ${FFMPEG_DIR}/libavutil/parseutils.c
++    ${FFMPEG_DIR}/libavutil/pixdesc.c
++    ${FFMPEG_DIR}/libavutil/pixelutils.c
++    ${FFMPEG_DIR}/libavutil/random_seed.c
++    ${FFMPEG_DIR}/libavutil/rational.c
++    ${FFMPEG_DIR}/libavutil/reverse.c
++    ${FFMPEG_DIR}/libavutil/rc4.c
++    ${FFMPEG_DIR}/libavutil/ripemd.c
++    ${FFMPEG_DIR}/libavutil/samplefmt.c
++    ${FFMPEG_DIR}/libavutil/sha.c
++    ${FFMPEG_DIR}/libavutil/sha512.c
++    ${FFMPEG_DIR}/libavutil/slicethread.c
++    ${FFMPEG_DIR}/libavutil/spherical.c
++    ${FFMPEG_DIR}/libavutil/stereo3d.c
++    ${FFMPEG_DIR}/libavutil/threadmessage.c
++    ${FFMPEG_DIR}/libavutil/time.c
++    ${FFMPEG_DIR}/libavutil/timecode.c
++    ${FFMPEG_DIR}/libavutil/tree.c
++    ${FFMPEG_DIR}/libavutil/twofish.c
++    ${FFMPEG_DIR}/libavutil/utils.c
++    ${FFMPEG_DIR}/libavutil/xga_font_data.c
++    ${FFMPEG_DIR}/libavutil/xtea.c
++    ${FFMPEG_DIR}/libavutil/tea.c
++    ${FFMPEG_DIR}/libavutil/tx.c
++    ${FFMPEG_DIR}/libavutil/tx_float.c
++    ${FFMPEG_DIR}/libavutil/tx_double.c
++    ${FFMPEG_DIR}/libavutil/tx_int32.c
++    ${FFMPEG_DIR}/libavutil/video_enc_params.c
++    ${FFMPEG_DIR}/libavutil/film_grain_params.c
++)
++
++set(FFMPEG_AVCODEC_SOURCES
++    ${FFMPEG_DIR}/libavcodec/ac3_parser.c
++    ${FFMPEG_DIR}/libavcodec/adts_parser.c
++    ${FFMPEG_DIR}/libavcodec/allcodecs.c
++    ${FFMPEG_DIR}/libavcodec/avcodec.c
++    ${FFMPEG_DIR}/libavcodec/avdct.c
++    ${FFMPEG_DIR}/libavcodec/avpacket.c
++    ${FFMPEG_DIR}/libavcodec/avpicture.c
++    ${FFMPEG_DIR}/libavcodec/bitstream.c
++    ${FFMPEG_DIR}/libavcodec/bitstream_filter.c
++    ${FFMPEG_DIR}/libavcodec/bitstream_filters.c
++    ${FFMPEG_DIR}/libavcodec/bsf.c
++    ${FFMPEG_DIR}/libavcodec/codec_desc.c
++    ${FFMPEG_DIR}/libavcodec/codec_par.c
++    ${FFMPEG_DIR}/libavcodec/d3d11va.c
++    ${FFMPEG_DIR}/libavcodec/decode.c
++    ${FFMPEG_DIR}/libavcodec/dirac.c
++    ${FFMPEG_DIR}/libavcodec/dv_profile.c
++    ${FFMPEG_DIR}/libavcodec/encode.c
++    ${FFMPEG_DIR}/libavcodec/imgconvert.c
++    ${FFMPEG_DIR}/libavcodec/jni.c
++    ${FFMPEG_DIR}/libavcodec/mathtables.c
++    ${FFMPEG_DIR}/libavcodec/mediacodec.c
++    ${FFMPEG_DIR}/libavcodec/mpeg12framerate.c
++    ${FFMPEG_DIR}/libavcodec/options.c
++    ${FFMPEG_DIR}/libavcodec/parser.c
++    ${FFMPEG_DIR}/libavcodec/parsers.c
++    ${FFMPEG_DIR}/libavcodec/profiles.c
++    ${FFMPEG_DIR}/libavcodec/qsv_api.c
++    ${FFMPEG_DIR}/libavcodec/raw.c
++    ${FFMPEG_DIR}/libavcodec/utils.c
++    ${FFMPEG_DIR}/libavcodec/vorbis_parser.c
++    ${FFMPEG_DIR}/libavcodec/xiph.c
++    ${FFMPEG_DIR}/libavcodec/faandct.c
++    ${FFMPEG_DIR}/libavcodec/faanidct.c
++    ${FFMPEG_DIR}/libavcodec/fdctdsp.c
++    ${FFMPEG_DIR}/libavcodec/jfdctfst.c
++    ${FFMPEG_DIR}/libavcodec/jfdctint.c
++    ${FFMPEG_DIR}/libavcodec/idctdsp.c
++    ${FFMPEG_DIR}/libavcodec/simple_idct.c
++    ${FFMPEG_DIR}/libavcodec/jrevdct.c
++    ${FFMPEG_DIR}/libavcodec/mdct_float.c
++    ${FFMPEG_DIR}/libavcodec/mdct_fixed_32.c
++    ${FFMPEG_DIR}/libavcodec/sinewin.c
++    ${FFMPEG_DIR}/libavcodec/wma_freqs.c
++    ${FFMPEG_OVERLAY_SRC_DIR}/wmaprodec_xmaframes.c
++    ${FFMPEG_DIR}/libavcodec/wmadec.c
++    ${FFMPEG_DIR}/libavcodec/wma.c
++    ${FFMPEG_DIR}/libavcodec/wma_common.c
++    ${FFMPEG_DIR}/libavcodec/mpegaudio.c
++    ${FFMPEG_DIR}/libavcodec/mpegaudiodata.c
++    ${FFMPEG_DIR}/libavcodec/mpegaudiodecheader.c
++    ${FFMPEG_DIR}/libavcodec/mpegaudiodec_common.c
++    ${FFMPEG_DIR}/libavcodec/mpegaudiodec_float.c
++    ${FFMPEG_DIR}/libavcodec/mpegaudiodec_fixed.c
++    ${FFMPEG_DIR}/libavcodec/mpegaudiodsp.c
++    ${FFMPEG_DIR}/libavcodec/mpegaudiodsp_data.c
++    ${FFMPEG_DIR}/libavcodec/mpegaudiodsp_float.c
++    ${FFMPEG_DIR}/libavcodec/mpegaudiodsp_fixed.c
++    ${FFMPEG_DIR}/libavcodec/mpegaudio_parser.c
++    ${FFMPEG_DIR}/libavcodec/dct.c
++    ${FFMPEG_DIR}/libavcodec/dct32_float.c
++    ${FFMPEG_DIR}/libavcodec/dct32_fixed.c
++    ${FFMPEG_DIR}/libavcodec/rdft.c
++    ${FFMPEG_DIR}/libavcodec/aactab.c
++    ${FFMPEG_DIR}/libavcodec/null_bsf.c
++    ${FFMPEG_DIR}/libavcodec/pthread.c
++    ${FFMPEG_DIR}/libavcodec/pthread_slice.c
++    ${FFMPEG_DIR}/libavcodec/pthread_frame.c
++    ${FFMPEG_DIR}/libavcodec/avfft.c
++    ${FFMPEG_DIR}/libavcodec/fft_float.c
++    ${FFMPEG_DIR}/libavcodec/fft_fixed_32.c
++    ${FFMPEG_DIR}/libavcodec/fft_init_table.c
++    # the music formats
++    ${FFMPEG_DIR}/libavcodec/aac_ac3_parser.c
++    ${FFMPEG_DIR}/libavcodec/aac_parser.c
++    ${FFMPEG_DIR}/libavcodec/aacdec.c
++    ${FFMPEG_DIR}/libavcodec/aacps_common.c
++    ${FFMPEG_DIR}/libavcodec/aacps_float.c
++    ${FFMPEG_DIR}/libavcodec/aacpsdsp_float.c
++    ${FFMPEG_DIR}/libavcodec/aacsbr.c
++    ${FFMPEG_DIR}/libavcodec/ac3tab.c
++    ${FFMPEG_DIR}/libavcodec/adts_header.c
++    ${FFMPEG_DIR}/libavcodec/alac.c
++    ${FFMPEG_DIR}/libavcodec/alac_data.c
++    ${FFMPEG_DIR}/libavcodec/alacdsp.c
++    ${FFMPEG_DIR}/libavcodec/cbrt_data.c
++    ${FFMPEG_DIR}/libavcodec/flac.c
++    ${FFMPEG_DIR}/libavcodec/flac_parser.c
++    ${FFMPEG_DIR}/libavcodec/flacdata.c
++    ${FFMPEG_DIR}/libavcodec/flacdec.c
++    ${FFMPEG_DIR}/libavcodec/flacdsp.c
++    ${FFMPEG_DIR}/libavcodec/golomb.c
++    ${FFMPEG_DIR}/libavcodec/kbdwin.c
++    ${FFMPEG_DIR}/libavcodec/lossless_audiodsp.c
++    ${FFMPEG_DIR}/libavcodec/mdct15.c
++    ${FFMPEG_DIR}/libavcodec/mpeg4audio.c
++    ${FFMPEG_DIR}/libavcodec/opus.c
++    ${FFMPEG_DIR}/libavcodec/opus_celt.c
++    ${FFMPEG_DIR}/libavcodec/opus_parser.c
++    ${FFMPEG_DIR}/libavcodec/opus_pvq.c
++    ${FFMPEG_DIR}/libavcodec/opus_rc.c
++    ${FFMPEG_DIR}/libavcodec/opus_silk.c
++    ${FFMPEG_DIR}/libavcodec/opusdec.c
++    ${FFMPEG_DIR}/libavcodec/opusdsp.c
++    ${FFMPEG_DIR}/libavcodec/opustab.c
++    ${FFMPEG_DIR}/libavcodec/pcm.c
++    ${FFMPEG_DIR}/libavcodec/sbrdsp.c
++    ${FFMPEG_DIR}/libavcodec/vorbis.c
++    ${FFMPEG_DIR}/libavcodec/vorbis_data.c
++    ${FFMPEG_DIR}/libavcodec/vorbisdec.c
++    ${FFMPEG_DIR}/libavcodec/vorbisdsp.c
++    ${FFMPEG_DIR}/libavcodec/wmalosslessdec.c
++)
++
++set(FFMPEG_AVFORMAT_SOURCES
 +    ${FFMPEG_DIR}/libavformat/allformats.c
 +    ${FFMPEG_DIR}/libavformat/avio.c
 +    ${FFMPEG_DIR}/libavformat/aviobuf.c
@@ -15554,31 +17602,66 @@ index f102b56..7c98e53 100644
 +    ${FFMPEG_DIR}/libavformat/mp3dec.c
 +    ${FFMPEG_DIR}/libavformat/replaygain.c
 +    ${FFMPEG_DIR}/libavformat/file.c
++    # the music formats
++    ${FFMPEG_DIR}/libavformat/aacdec.c
++    ${FFMPEG_DIR}/libavformat/aiff.c
++    ${FFMPEG_DIR}/libavformat/aiffdec.c
++    ${FFMPEG_DIR}/libavformat/apetag.c
++    ${FFMPEG_DIR}/libavformat/flac_picture.c
++    ${FFMPEG_DIR}/libavformat/flacdec.c
++    ${FFMPEG_DIR}/libavformat/img2.c
++    ${FFMPEG_DIR}/libavformat/isom.c
++    ${FFMPEG_DIR}/libavformat/isom_tags.c
++    ${FFMPEG_DIR}/libavformat/mov.c
++    ${FFMPEG_DIR}/libavformat/mov_chan.c
++    ${FFMPEG_DIR}/libavformat/mov_esds.c
++    ${FFMPEG_DIR}/libavformat/oggdec.c
++    ${FFMPEG_DIR}/libavformat/oggparsecelt.c
++    ${FFMPEG_DIR}/libavformat/oggparsedirac.c
++    ${FFMPEG_DIR}/libavformat/oggparseflac.c
++    ${FFMPEG_DIR}/libavformat/oggparseogm.c
++    ${FFMPEG_DIR}/libavformat/oggparseopus.c
++    ${FFMPEG_DIR}/libavformat/oggparseskeleton.c
++    ${FFMPEG_DIR}/libavformat/oggparsespeex.c
++    ${FFMPEG_DIR}/libavformat/oggparsetheora.c
++    ${FFMPEG_DIR}/libavformat/oggparsevorbis.c
++    ${FFMPEG_DIR}/libavformat/oggparsevp8.c
++    ${FFMPEG_DIR}/libavformat/pcm.c
++    ${FFMPEG_DIR}/libavformat/qtpalette.c
++    ${FFMPEG_DIR}/libavformat/rawdec.c
++    ${FFMPEG_DIR}/libavformat/vorbiscomment.c
++    ${FFMPEG_DIR}/libavformat/w64.c
++    ${FFMPEG_DIR}/libavformat/wavdec.c
 +)
 +
-+if(WIN32)
-+    target_sources(libavformat PRIVATE
-+        ${FFMPEG_DIR}/libavformat/file_open.c
-+    )
-+endif()
-+
-+target_include_directories(libavformat
-+    PUBLIC
-+        $<BUILD_INTERFACE:${FFMPEG_DIR}>
-+        $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
-+    PRIVATE ${FFMPEG_ATOMICS_INCLUDE}
++set(FFMPEG_SWRESAMPLE_SOURCES
++    ${FFMPEG_DIR}/libswresample/audioconvert.c
++    ${FFMPEG_DIR}/libswresample/dither.c
++    ${FFMPEG_DIR}/libswresample/options.c
++    ${FFMPEG_DIR}/libswresample/rematrix.c
++    ${FFMPEG_DIR}/libswresample/resample.c
++    ${FFMPEG_DIR}/libswresample/resample_dsp.c
++    ${FFMPEG_DIR}/libswresample/swresample.c
++    ${FFMPEG_DIR}/libswresample/swresample_frame.c
 +)
-+target_compile_definitions(libavformat PRIVATE ${FFMPEG_COMMON_DEFINES})
-+target_compile_options(libavformat PRIVATE -w)  # Suppress warnings in third-party code
-+target_link_libraries(libavformat PUBLIC libavcodec libavutil)
- # Hidden visibility is required on aarch64. The NEON .S files use ADRP/ADD
- # PC-relative addressing (movrel) for symbols like ff_cos_*, which the linker
- # only accepts against locally bound symbols when emitting a shared object.
--set_target_properties(libavutil libavcodec PROPERTIES
-+set_target_properties(libavutil libavcodec libavformat PROPERTIES
-     C_VISIBILITY_PRESET hidden
-     VISIBILITY_INLINES_HIDDEN ON
-     FOLDER "FFmpeg")
++
++# The x86-64 ones (those of other processors are not listed: this project is built for x86-64).
++set(FFMPEG_MUSIC_AVCODEC_X86_SOURCES
++    ${FFMPEG_DIR}/libavcodec/x86/aacpsdsp_init.c
++    ${FFMPEG_DIR}/libavcodec/x86/alacdsp_init.c
++    ${FFMPEG_DIR}/libavcodec/x86/flacdsp_init.c
++    ${FFMPEG_DIR}/libavcodec/x86/lossless_audiodsp_init.c
++    ${FFMPEG_DIR}/libavcodec/x86/mdct15_init.c
++    ${FFMPEG_DIR}/libavcodec/x86/opusdsp_init.c
++    ${FFMPEG_DIR}/libavcodec/x86/sbrdsp_init.c
++    ${FFMPEG_DIR}/libavcodec/x86/vorbisdsp_init.c
++)
++
++set(FFMPEG_SWRESAMPLE_X86_SOURCES
++    ${FFMPEG_DIR}/libswresample/x86/audio_convert_init.c
++    ${FFMPEG_DIR}/libswresample/x86/rematrix_init.c
++    ${FFMPEG_DIR}/libswresample/x86/resample_init.c
++)
 diff --git a/thirdparty/ffmpeg-overlay/wmaprodec_xmaframes.c b/thirdparty/ffmpeg-overlay/wmaprodec_xmaframes.c
 new file mode 100644
 index 0000000..9248afb

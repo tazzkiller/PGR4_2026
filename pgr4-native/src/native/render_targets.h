@@ -259,6 +259,8 @@ class RenderTargets {
   // Their content keeps its old scale; the scene clears them every frame before it draws.
   void SetSceneScale(const RenderScale& scale);
   void DropOverridden();
+  // Local change (29/12/2026): the memory the scene's targets would take with that many samples (the PC's test).
+  uint64_t SceneBytes(uint32_t samples) const;
 
   // Forgets every recorded EDRAM fill, for clears that are not guest content (the resolve self
   // test), so no game surface over the same tiles takes them over.

@@ -327,6 +327,7 @@ class NativeRenderer {
   // Local change: the pipeline (render targets to Presenter), and the overlay's live changes.
   bool CreatePipeline();
   bool RebuildPipeline();
+  bool MakePipelineAgain();  // its work
   void ApplyMsaa();
   void ApplyAnisotropy();
   void ApplyFsrFrameGeneration();

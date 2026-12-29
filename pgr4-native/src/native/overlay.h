@@ -51,6 +51,7 @@ class Overlay {
     bool rebuild_pipeline = false;   // resolution scale changed
     bool apply_anisotropy = false;   // anisotropy changed (local change, 08/12/2026)
     bool apply_msaa = false;         // the scene's MSAA changed
+    bool simulate_achievement = false;  // local change (29/12/2026): the notice of one, at random
   };
 
   explicit Overlay(D3D12Device& device) : device_(device) {}

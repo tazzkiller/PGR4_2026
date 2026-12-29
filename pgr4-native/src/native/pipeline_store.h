@@ -60,6 +60,8 @@ class PipelineStore {
   // demand if they come up.
   const std::vector<Pipeline>& loaded_pipelines() const { return loaded_pipelines_; }
   size_t hot_count() const { return hot_count_; }
+  // Local change (29/12/2026, pgr4_native_prewarm): nothing made ahead this run.
+  void NoPrewarm() { hot_count_ = 0; }
   const Shader* loaded_shader(uint64_t hash) const {
     auto it = loaded_shaders_.find(hash);
     return it == loaded_shaders_.end() ? nullptr : &it->second;

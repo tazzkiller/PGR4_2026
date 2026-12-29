@@ -31,6 +31,9 @@
 #include <thread>
 #include <vector>
 
+#include "pgr4_online_friends.h"
+#include "pgr4_online_sessions.h"
+
 REXCVAR_DEFINE_STRING(pgr4_profile_name, "", "PGR4",
                       "The player's gamertag (1 to 15 letters, digits or spaces, starting with a "
                       "letter); empty: PGR4 PLAYER at the first launch without a save, else "
@@ -295,6 +298,9 @@ bool Pgr4SignOutAsked() {
   return asked;
 }
 bool Pgr4InGameScreen();  // pgr4_menu.cpp: the last screen was a race's
+// Local change (27/12/2026): the sign-out goes back to the title screen, so out of the party or the race.
+REXCVAR_DEFINE_BOOL(pgr4_online_hold_player2, true, "PGR4",
+                    "Back + Start does not sign player 2 out while in an online party or race");
 
 // The popup's yes (Intro\PGR4_SignOut2.lua): player 2 signed out, the game told
 // (XN_SYS_SIGNINCHANGED), the title screen next.
@@ -396,6 +402,8 @@ REX_HOOK_RAW(sub_826A8F00) {
       g_probe_signin_released_at = ProbeNow();
     }
   }
+  // Local change (27/12/2026): BACK held accepts the invitation shown.
+  if (user == 0) Pgr4FriendsPad(base, state);
   if (user == 1 && (buttons & (kStart | kBack)) && !Pgr4InGameScreen()) {
     const uint16_t kept = buttons & ~(kStart | kBack);
     base[state + 4] = uint8_t(kept >> 8);
@@ -410,7 +418,11 @@ REX_HOOK_RAW(sub_826A8F00) {
   rex::Runtime* runtime = rex::Runtime::instance();
   rex::system::KernelState* kernel = runtime ? runtime->kernel_state() : nullptr;
   if (!kernel) return;
-  if (kernel->user_profile(1)) {
+  if (kernel->user_profile(1) && REXCVAR_GET(pgr4_online_hold_player2) && Pgr4OnlineInSession()) {
+    swallow[user] = true;
+    std::memset(base + state + 4, 0, 12);
+    REXLOG_INFO("PGR4 profile: player 2 stays signed in: in an online session");
+  } else if (kernel->user_profile(1)) {
     g_signout_asked = true;
     swallow[user] = true;
     std::memset(base + state + 4, 0, 12);
@@ -612,7 +624,7 @@ void Pgr4MigrateSettings() {
   // Local change (16/11/2026): each step once, for a pgr4.toml older than it (pgr4_settings_version;
   // pgr4.default.toml has the current one). Before, the steps ran at every start: a player who
   // chose the GTAO's old values again had them replaced at the next.
-  constexpr int32_t kSettingsVersion = 21;
+  constexpr int32_t kSettingsVersion = 22;
   const int32_t from = REXCVAR_GET(pgr4_settings_version);
   if (from >= kSettingsVersion) return;
   if (from < 1) MigrateToVersion1();
@@ -866,6 +878,13 @@ void Pgr4MigrateSettings() {
       REXLOG_INFO("PGR4 settings: pgr4_native_tune_flare_car_no_fog in pgr4.toml from 0.75 to 1");
     }
   }
+  // Version 22 (29/12/2026, Tazz: « tu la mets vide de base dans le toml des joueurs »): the prepared shaders' folder
+  // (cache_root, the SDK's), empty: where it always was. Only added to a pgr4.toml that lacks it.
+  if (from < 22 && !HasSetting("cache_root")) {
+    SaveSetting("cache_root", "''",
+                "# The folder of the prepared shaders ('': Documents\\pgr4\\cache; 'cache': beside pgr4.exe; or a full path).");
+    REXLOG_INFO("PGR4 settings: cache_root added to pgr4.toml, empty");
+  }
   REXCVAR_SET(pgr4_settings_version, kSettingsVersion);
   SaveSetting("pgr4_settings_version", std::to_string(kSettingsVersion),
               "# The version of these settings (src/pgr4_profile.cpp: brought up to date once).");
@@ -961,14 +980,17 @@ bool Pgr4Precompiling() { return REXCVAR_GET(pgr4_native_precompile); }
 REXCVAR_DEFINE_BOOL(pgr4_log_fresh, true, "PGR4",
                     "The log file started afresh at each start, the launcher's precompile in its own "
                     "(<name>_precompile) (off: appended to, one file)");
+bool Pgr4PcTest();  // pgr4_pc_test.cpp
+REXCVAR_DECLARE(bool, pgr4_pc_test_choose);
 void Pgr4FreshLog(rex::LogConfig& config) {
   const std::string file = REXCVAR_GET(log_file);
   if (file.empty() || !REXCVAR_GET(pgr4_log_fresh)) return;
   // The setting is UTF-8 text (rex::text_path, rex::path_text: utf8_paths, local change 14/12/2026).
   std::filesystem::path path = rex::text_path(file);
-  if (Pgr4Precompiling()) {
+  // Local change (29/12/2026): so do the launcher's two runs of its PC test (src/pgr4_pc_test.cpp).
+  if (Pgr4Precompiling() || Pgr4PcTest()) {
     std::filesystem::path name = path.stem();
-    name += "_precompile";
+    name += Pgr4Precompiling() ? "_precompile" : REXCVAR_GET(pgr4_pc_test_choose) ? "_pc_test" : "_pc_test_current";
     name += path.extension();
     path = path.parent_path() / name;
     REXCVAR_SET(log_file, rex::path_text(path));
@@ -992,6 +1014,27 @@ REXCVAR_DEFINE_BOOL(pgr4_launcher, false, "PGR4",
 // again from the known cvars (rex::cvar::SaveConfig), keeps a player's false.
 REXCVAR_DEFINE_BOOL(pgr4_launcher_update_check, true, "PGR4",
                     "PGR4Launcher looks for a newer release on GitHub and offers to install it");
+// Local change (27/12/2026, docs/plan_en_ligne.md): the online mode's switch, PGR4Launcher's (its
+// ONLINE ACCOUNT card and page) and the game's (src/pgr4_online.cpp), read at the start.
+REXCVAR_DEFINE_BOOL(pgr4_online, true, "PGR4",
+                    "The online mode: PGR4Launcher's ONLINE ACCOUNT and the game's PLAY ONLINE. Off: neither");
+// Development builds only (src/pgr4_online.cpp, src/online/test_service.h): two games on one PC.
+REXCVAR_DEFINE_INT32(pgr4_online_test, 0, "PGR4",
+                     "Development: 1 to 16, plays online with that made-up account, without the server; "
+                     "0: the player's own");
+REXCVAR_DEFINE_STRING(pgr4_online_service, "", "PGR4",
+                      "Development: who carries the online mode, \"epic\" or \"test\" (games on this "
+                      "PC only); empty: Epic for the player's account, the test one for a made-up one");
+REXCVAR_DEFINE_INT32(pgr4_online_test_protocol, 0, "PGR4",
+                     "Development: plays online as a game of another version, with this number");
+REXCVAR_DEFINE_STRING(pgr4_online_test_network, "", "PGR4",
+                      "Development: the network between two games on one PC, "
+                      "\"delay ms,more at most ms,lost %,repeated %\"");
+// Local change (27/12/2026): read by PGR4Launcher only, declared here for the same reason.
+REXCVAR_DEFINE_BOOL(pgr4_launcher_hide_mouse, true, "PGR4",
+                    "PGR4Launcher, a controller connected: the mouse is hidden once still for 3 s");
+REXCVAR_DEFINE_BOOL(pgr4_launcher_fit_screen, true, "PGR4",
+                    "PGR4Launcher drawn smaller on a screen too small for it at its scale");
 
 bool Pgr4StartedByLauncher() {
   if (REXCVAR_GET(pgr4_launcher)) return true;

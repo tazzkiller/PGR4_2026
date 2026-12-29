@@ -15,6 +15,9 @@
 #include <cmath>
 #include <cstring>
 
+bool Pgr4PcTest();  // src/pgr4_pc_test.cpp: the launcher's test of the PC
+void Pgr4PcTestLost(const char* what);  // ... ended: too much for this card, the launcher tries lighter
+
 namespace pgr4::native {
 bool CubeLogActive();  // textures.cpp (debug)
 }
@@ -304,6 +307,7 @@ bool RenderTargets::Create(RenderTarget* rt, uint32_t height) {
   if (FAILED(hr)) {
     REXLOG_ERROR("PGR4 native RT: CreateCommittedResource {}x{} fmt {} x{} failed: {:08X}", d.Width,
                  d.Height, int(d.Format), rt->samples, uint32_t(hr));
+    if (Pgr4PcTest()) Pgr4PcTestLost("a target");  // local change (29/12/2026)
     return false;
   }
   if (log_)
@@ -813,6 +817,19 @@ void RenderTargets::DropOverridden() {
     it = targets_.erase(it);
   }
   for (GetMemo& m : get_memo_) m = {};
+}
+
+uint64_t RenderTargets::SceneBytes(uint32_t samples) const {
+  uint64_t bytes = 0;
+  for (const auto& [key, rt] : targets_) {
+    // The surface the game draws its scene on (Upscaler::kSceneSurface: pitch 1280, 2x), the host's samples or its own.
+    if (rt->pitch != 1280 || rt->edram_samples != 2 || !rt->resource) continue;
+    D3D12_RESOURCE_DESC d = rt->resource->GetDesc();
+    d.SampleDesc.Count = samples;
+    d.Alignment = 0;
+    bytes += device_->GetResourceAllocationInfo(0, 1, &d).SizeInBytes;
+  }
+  return bytes;
 }
 
 void RenderTargets::BeginFrame(uint64_t frame, uint64_t frame_fence, uint64_t completed_fence) {

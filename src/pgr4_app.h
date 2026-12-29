@@ -3,12 +3,19 @@
 // the settings file is pgr4.toml and the generated code (pgr4_init.h) matches.
 #pragma once
 
+#include <rex/input/input_system.h>
 #include <rex/rex_app.h>
 
 #include "title_launch.h"
 
 // src/pgr4_profile.cpp: the player's gamertag, asked at the first launch.
 void Pgr4SetupProfile(rex::Runtime* runtime);
+void Pgr4StartOnline(rex::Runtime* runtime);  // src/pgr4_online.cpp
+void Pgr4OnlineStop();                          // src/pgr4_online_sessions.cpp
+void Pgr4FriendsStop();                         // src/pgr4_online_friends.cpp
+void Pgr4BoardsStop();                          // src/pgr4_online_boards.cpp
+void Pgr4StartRadios(rex::Runtime* runtime);  // src/pgr4_radios.cpp
+void Pgr4StartAchievementNotices(rex::Runtime* runtime);  // src/pgr4_achievement_notice.cpp
 // src/pgr4_profile.cpp: the first launch's renderer settings (definition from the screen).
 void Pgr4DumpImage();
 void Pgr4FirstLaunchConfig();
@@ -16,8 +23,12 @@ void Pgr4MigrateSettings();  // src/pgr4_profile.cpp: settings whose defaults ch
 void Pgr4LogKeyboard();      // src/pgr4_profile.cpp: the keyboard and its keys, in the log
 // src/pgr4_menu.cpp: the game's window brought to the front (the launcher allows it).
 void Pgr4BringWindowToFront();
+void Pgr4FindHdPack();  // src/pgr4_menu.cpp: the HD textures' pack, for GRAPHICS's row
 // src/pgr4_profile.cpp: started by the launcher to compile the shaders only.
 bool Pgr4Precompiling();
+bool Pgr4PcTest();  // src/pgr4_pc_test.cpp: started by the launcher for its test of the PC
+void Pgr4PcTestStarts();
+void Pgr4PcTestWindow(void* hwnd);  // ... its window: hidden, of the screen's size
 // src/pgr4_profile.cpp: the log file started afresh (pgr4_log_fresh), before the SDK opens it.
 void Pgr4FreshLog(rex::LogConfig& config);
 // src/pgr4_profile.cpp: false (the launcher opened instead) when pgr4.exe was started on its own.
@@ -48,6 +59,15 @@ class Pgr4App : public rex::ReXApp {
     return Pgr4StartedByLauncher() && rex::ReXApp::SetupEnvironment();
   }
 
+  // Local change (29/12/2026, Tazz: « la manette vibre pendant le test »): the PC test's hidden game opens no
+  // controller, only the runtime's silent one (nop): nothing sent to the player's (motors, triggers, a DualSense's
+  // coils, played as USB sound whatever the vibration setting), nor read from it (the launcher's B).
+  void OnPreSetup(rex::RuntimeConfig& config) override {
+    if (!Pgr4PcTest()) return;
+    Pgr4PcTestStarts();
+    config.input_factory = [](bool) { return rex::input::CreateDefaultInputSystem(true); };
+  }
+
   void OnPostLoadXexImage() override { title_launch::Restore(runtime()); }
 
   void OnPreLaunchModule() override {
@@ -57,6 +77,14 @@ class Pgr4App : public rex::ReXApp {
     // shaders are compiled.
     if (Pgr4Precompiling()) {
       if (rex::ui::Window* w = window()) Pgr4HideWindow(w->GetNativeWindowHandle());
+      return;
+    }
+    // Local change (29/12/2026): the launcher's test of the PC (src/pgr4_pc_test.cpp): hidden too, and
+    // the race drawn as the player's, but no settings written, profile, online account nor radios.
+    if (Pgr4PcTest()) {
+      if (rex::ui::Window* w = window()) Pgr4PcTestWindow(w->GetNativeWindowHandle());
+      Pgr4ApplyRenderAspect();
+      Pgr4FindHdPack();
       return;
     }
     // On the UI thread, the window made: the release's title, the mouse cursor hidden after 3 s
@@ -72,7 +100,25 @@ class Pgr4App : public rex::ReXApp {
     Pgr4FirstLaunchConfig();
     Pgr4MigrateSettings();
     Pgr4LogKeyboard();  // local change (10/12/2026)
+    Pgr4FindHdPack();   // local change (28/12/2026)
     Pgr4SetupProfile(runtime());
+    Pgr4StartOnline(runtime());  // local change (27/12/2026): the online account
+    Pgr4StartRadios(runtime());  // local change (28/12/2026): the player's own radios
+    Pgr4StartAchievementNotices(runtime());  // local change (29/12/2026)
+  }
+
+  // Local change (27/12/2026): every end of the program, while the game still runs: the online rooms
+  // are left, so that the other players do not wait for this PC.
+  bool OnWindowCloseRequested() override {
+    Pgr4FriendsStop();
+    Pgr4BoardsStop();
+    Pgr4OnlineStop();
+    return true;
+  }
+  void OnShutdown() override {
+    Pgr4FriendsStop();
+    Pgr4BoardsStop();
+    Pgr4OnlineStop();
   }
 
   // The garage's arcade cabinet launches gw.xex.

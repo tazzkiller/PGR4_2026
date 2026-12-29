@@ -29,6 +29,7 @@
 #include "scene_effects.h"
 #include "neural_rendering.h"
 #include "volumetrics.h"
+#include "test_frame.h"  // local change (29/12/2026): the launcher's test of the PC
 #include "textures.h"
 #include "upscaler.h"
 #include "streamline.h"
@@ -423,7 +424,10 @@ REXCVAR_DEFINE_BOOL(pgr4_native_side_by_side_live, true, "PGR4 native",
                     "while the game lays out two views side by side; off: whenever the option is "
                     "chosen, in solo too");
 bool Pgr4SideBySideLaidOut();  // src/pgr4_hooks.cpp: two views, the option on
+void Pgr4SimulateAchievement();  // src/pgr4_achievement_notice.cpp: a notice, nothing unlocked
 int32_t Pgr4NumViewports();    // src/pgr4_hooks.cpp: the game's NumViewports (0x82B5EDD4)
+bool Pgr4PcTest();             // src/pgr4_pc_test.cpp: the launcher's test of the PC
+void Pgr4PcTestLost(const char* what);  // ... ended: too much for this card, the launcher tries lighter
 
 REXCVAR_DEFINE_BOOL(pgr4_native_original_look, false, "PGR4 native",
                     "The game as it was, without this project's changes (the overlay's check "
@@ -431,6 +435,7 @@ REXCVAR_DEFINE_BOOL(pgr4_native_original_look, false, "PGR4 native",
                     "or water plane changes; the other settings kept as they are");
 
 namespace pgr4::native {
+void (*g_test_frame)(const TestFrame&) = nullptr;  // test_frame.h
 
 // Local change (25/11/2026): volumetrics.h (pgr4_native_split_screen_views, _view_rows).
 uint32_t g_pgr4_scene_view = 0;
@@ -733,6 +738,7 @@ NativeRenderer* NativeRenderer::Get() {
     auto* n = new NativeRenderer();
     if (!n->Initialize()) {
       REXLOG_ERROR("PGR4 native: initialization failed; native path off for this run");
+      if (Pgr4PcTest()) Pgr4PcTestLost("the renderer's start");  // local change (29/12/2026)
       g_failed = true;
       delete n;
       return static_cast<NativeRenderer*>(nullptr);
@@ -1137,6 +1143,12 @@ bool NativeRenderer::CreatePipeline() {
 // (overlay.h): draw resolution scale and anisotropy. The device, swapchain, Streamline and pacer
 // stay; the textures and resolved images start over (each frame's are made again by its draws).
 bool NativeRenderer::RebuildPipeline() {
+  const bool made = MakePipelineAgain();
+  if (!made && Pgr4PcTest()) Pgr4PcTestLost("the pipeline made again");  // local change (29/12/2026)
+  return made;
+}
+
+bool NativeRenderer::MakePipelineAgain() {
   // Between frames (a Swap's end, the render thread idle): no recorded draw holds the old one.
   const uint64_t t0 = NowNs();
   aniso_requested_.store(false, std::memory_order_relaxed);  // the new draw renderer reads it
@@ -2838,6 +2850,7 @@ void NativeRenderer::Fail() {
   if (pacer_) pacer_->Stop();
   REXLOG_ERROR("PGR4 native: frame {} failed; native path off for the rest of the run",
                frame_index_);
+  if (Pgr4PcTest()) Pgr4PcTestLost("a frame");  // local change (29/12/2026): the old renderer would go on, unmeasured
   if (!primary_) {
     live_.store(nullptr, std::memory_order_relaxed);
     return;
@@ -2974,7 +2987,9 @@ bool NativeRenderer::AttachPacedSwapchain() {
     if (!waitable && (d.swapchain_waitable() || !xess::Active())) return false;
     // Local change: through Streamline's swapchain the waitable is not one signal a present.
     // Local change (branch xe): nor through XeSS-FG's proxy, which presents its frames itself.
-    pacer_->set_shown_on_fence(streamline::Active() || xess::Active());
+    // Local change (29/12/2026): nor in the launcher's test of the PC, whose frames are not presented at all
+    // (D3D12Device::Present).
+    pacer_->set_shown_on_fence(streamline::Active() || xess::Active() || Pgr4PcTest());
     // Local addition (12/12/2026, branch xe, Tazz: the official implementation): with XeSS-FG, no
     // gate of ours before a frame begins (WaitToBegin: an earlier frame shown first). Intel's
     // sample paces its frames with xellSleep alone (basic_sample.cpp:277-280; its waitable off by
@@ -3444,6 +3459,7 @@ void NativeRenderer::ExecuteSwap(const SwapCall& swap) {
     if (a.rebuild_pipeline) rebuild_requested_.store(true, std::memory_order_relaxed);
     if (a.apply_anisotropy) RequestAnisotropy();
     if (a.apply_msaa) msaa_requested_.store(true, std::memory_order_relaxed);
+    if (a.simulate_achievement) Pgr4SimulateAchievement();
     if (overlay_->drew()) draw_->InvalidateListState();
   }
   if (fg) fg->OnSwap(present_->front_buffer_base());
@@ -3560,6 +3576,22 @@ void NativeRenderer::ExecuteSwap(const SwapCall& swap) {
     stats_.rec_forwarded = rec.forwarded;
   }
   WriteCsvRow(stats_, t1 - frame_start_ns_);
+  // Local change (29/12/2026): the launcher's test of the PC (test_frame.h).
+  if (g_test_frame) {
+    static uint64_t created = 0;
+    TestFrame f;
+    f.frame = frame_index_ - 1;
+    f.frame_ns = t1 - frame_start_ns_;
+    f.gpu_ns = d.gpu_busy_ns();
+    f.draws = stats_.draws;
+    f.shown = shown;
+    f.pipelines = draw_->stats().pso_created + draw_->stats().pso_pending;
+    f.textures = textures_->HdToCome();
+    f.created = textures_->stats().created - std::exchange(created, textures_->stats().created);
+    f.video_used = textures_->video_usage();
+    f.video_budget = textures_->video_budget();
+    g_test_frame(f);
+  }
   LogPasses();  // local change, development
   AddToStatsLog(stats_, t1 - frame_start_ns_);
   ResetFrameCounters();

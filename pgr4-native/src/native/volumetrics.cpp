@@ -24,10 +24,12 @@
 
 // Local change (22/11/2026, Tazz): the volumetric effects chosen in the launcher (VOLUMETRIC EFFECTS),
 // off by default: off, nothing of them made or prepared (the precompile, the prewarm, the volume, the
-// draws' fog variants) and the GRAPHICS menu's row hidden. Read at the start (the volume) and live.
+// draws' fog variants). Read at the start (the volume) and live. The GRAPHICS menu's row, hidden then,
+// asks to restart since 29/12/2026 (pgr4_menu.cpp PN_AskVolumetric).
 REXCVAR_DEFINE_BOOL(pgr4_native_volumetric_effects, false, "PGR4 native",
                     "The volumetric effects (the launcher's choice): off, their shaders neither made "
-                    "nor prepared and the game's GRAPHICS menu without them");
+                    "nor prepared; turned on in the game's GRAPHICS menu, it asks to restart for them "
+                    "(pgr4_menu_volumetric_always)");
 REXCVAR_DEFINE_BOOL(pgr4_native_volumetric, false, "PGR4 native",
                     "Volumetric fog over the 3D scene: the game's fog redone in volume (drifting "
                     "banks, the sun's shafts) and the sun's glow in the air (an option; live)");

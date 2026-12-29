@@ -22,11 +22,15 @@ on the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) and the D3D12 rende
   them on) and 13 more weathers.
 - **Vibration rebuilt from the game's own physics and sounds**: DualSense adaptive triggers and
   haptics, Xbox impulse triggers; the original rumble is still there.
+- **Online play**: the game's own online mode, with parties, custom and ranked races, friends,
+  leaderboards and ghosts. An account is made in the launcher (a nickname and a password).
 - **Split screen**, horizontal or vertical, and **System Link** over a LAN or a VPN.
+- **Your own radio stations**, made in the launcher from your own music files.
 - **Keyboard** as player 1 or 2, with your own keys.
-- **Achievements screen**, photos also saved as PNG, photos and replays deletable.
-- **Launcher**: finds the game, its title update and DLC, prepares the shaders, installs new
-  versions from GitHub; 13 languages.
+- **Achievements screen** and notices, photos also saved as PNG, photos and replays deletable.
+- **Launcher**: finds the game (its folder or its Xbox 360 ISO), its title update and DLC, sets the
+  graphics options, benchmarks the PC to propose them, prepares the shaders, installs new versions from
+  GitHub; 13 languages.
 
 **No game files are included.** You need your own copy of the game: its `default.xex`, and the
 Title Update 2 `default.xexp`. The code in `generated/` is produced on your PC from your
@@ -52,6 +56,8 @@ The build expects these folders side by side:
   thirdparty\XeGTAO\           Intel XeGTAO (XeGTAO.h, XeGTAO.hlsli, LICENSE)
   thirdparty\xess\              Intel XeSS SDK 3.0.2
   thirdparty\RenoDX\            RenoDX's LICENSE
+  thirdparty\eos\SDK\           Epic Online Services C SDK 1.20.1.3 (optional: the online mode)
+  online_ids\                   your own services' identifiers (optional: the online mode)
 ```
 
 ## Build
@@ -104,7 +110,15 @@ Run every command from a *x64 Native Tools Command Prompt for VS 2022* with LLVM
 7. **The game's executables**: copy the disc's `default.xex` and Title Update 2's
    `default.xexp` into `pgr4\assets\`.
 
-8. **Code generation and build**:
+8. **Online mode** (optional: without it everything else builds and plays the same). It needs your
+   own Epic Online Services product and your own Firebase project; the ones of the releases are not
+   in this repository.
+   - Unpack Epic's C SDK 1.20.1.3 into `thirdparty\eos` (`SDK\`, `ThirdPartyNotices\`).
+   - `online_ids\epic.toml`: `product_id`, `sandbox_id`, `deployment_id`, `client_id`,
+     `client_secret`. `online_ids\firebase.toml`: `api_key`, `project_id`.
+   - In Firebase: e-mail and password sign-in, Firestore, and the rules of `config\firestore.rules`.
+
+9. **Code generation and build**:
 
    ```
    cd pgr4
@@ -120,7 +134,7 @@ Run every command from a *x64 Native Tools Command Prompt for VS 2022* with LLVM
 Start **`PGR4Launcher.exe`**, not `pgr4.exe`: started on its own, `pgr4.exe` opens the launcher
 and closes. The launcher finds (or lets you choose) the game's folder, the title update and the
 DLC, writes its `pgr4.toml` from `pgr4.default.toml`, prepares the shaders, then starts the game.
-Saves and caches go to `Documents\pgr4`.
+Saves and caches go to `Documents\pgr4` (`cache_root` in `pgr4.toml` moves the caches).
 
 Play with a controller, or with the keyboard (the launcher's KEYBOARD page).
 
@@ -130,7 +144,7 @@ Play with a controller, or with the keyboard (the launcher's KEYBOARD page).
 |---|---|
 | `src/` | the game's hooks, menus, profile and launcher |
 | `pgr4-native/` | the D3D12 renderer (MIT, with local changes) |
-| `config/` | codegen settings for Title Update 2 |
+| `config/` | codegen settings for Title Update 2, the online mode's Firestore rules |
 | `shaders/` | replacement pixel shaders (HLSL) |
 | `textures/` | replacement textures |
 | `patches/` | the changes to the ReXGlue SDK, libmspack and Streamline |
@@ -150,8 +164,13 @@ The optional HD texture pack (`textures_hd.pak`) is not part of this repository.
   FSR and MSAA).
 - [XeSS](https://github.com/intel/xess) by Intel (Intel Simplified Software License): the XeSS
   upscaler, its frame generation and XeLL; its DLLs and license ship beside the game.
+- [Epic Online Services](https://onlineservices.epicgames.com) by Epic Games: the online races and
+  parties; its DLL and notices ship beside the game.
+- [FFmpeg](https://ffmpeg.org) (LGPL 2.1): the game's sound and the player's own radios.
 - [RenoDX](https://github.com/clshortfuse/renodx) by Carlos Lopez Jr. (MIT), and its DLSS 5 add-on
   [RenoDX-DLSS5-Generic](https://github.com/Yukikaze20170315/RenoDX-DLSS5-Generic) (MIT): the
   luminance rule and the look settings of DLSS 5 (`pgr4-native/src/native/neural_rendering.cpp`).
 - [PGR4-ReGPU](https://github.com/zer0ducksgiven/PGR4-ReGPU) (MIT): the cars' projected shadow fix
   and the method of recording the driver's calls on their own thread.
+
+The licenses of the libraries built into the game are in the release's `licenses\` folder.
