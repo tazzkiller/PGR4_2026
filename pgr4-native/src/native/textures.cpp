@@ -124,6 +124,11 @@ extern std::atomic<bool> g_pgr4_dev;  // draw.cpp: development (the capture dir 
 
 
 REXCVAR_DECLARE(bool, pgr4_native_dred);
+bool Pgr4PlayStationIcons();  // src/pgr4_wheel.cpp: the first controller is a PlayStation one, or a wheel with its names
+// src/pgr4_key_icons.h (01/01/2027): the keyboard's keys over the button icons while player 1 plays with it; 0: not.
+uint32_t Pgr4KeyIcons();
+bool Pgr4KeyIconsOver(uint8_t* blocks, size_t pitch, uint32_t width);
+bool Pgr4KeyIconsOverDds(std::vector<uint8_t>& file);
 #ifndef PGR4_TEXTURES_OFFLINE
 // A race's, the garage's, a replay's or photo screen shown (draw.cpp, set by src/pgr4_menu.cpp).
 extern bool g_pgr4_race_screen;
@@ -629,6 +634,11 @@ void HdReadGuarded(const std::filesystem::path& pack, const HdSource& s, uint64_
   }
 }
 constexpr int kHdReaders = 2;
+// Local change (01/01/2027, pgr4 project): the button icons (src/key_icons.h's kTexture), and the HD version of them with the
+// keyboard's keys: a name of its own for each drawing, as another file of textures_hd, made from the icons' own.
+constexpr uint64_t kButtonIcons = 0xCB9C371CA8213F81ull;
+constexpr uint64_t kKeyIconsHd = 0x4B45595300000000ull, kKeyIconsHdMask = 0xFFFFFFFF00000000ull;
+bool KeyIconsHd(uint64_t hash) { return (hash & kKeyIconsHdMask) == kKeyIconsHd; }
 void HdReader(HdFiles& hd) {
   for (;;) {
     uint64_t hash;
@@ -640,8 +650,9 @@ void HdReader(HdFiles& hd) {
       hd.wake.wait(lock, [&] { return !hd.queue.empty(); });
       hash = hd.queue.back();
       hd.queue.pop_back();
-      path = hd.files[hash];
-      if (auto n = hd.normals.find(hash); n != hd.normals.end()) {
+      const uint64_t source = KeyIconsHd(hash) ? kButtonIcons : hash;
+      path = hd.files[source];
+      if (auto n = hd.normals.find(source); n != hd.normals.end()) {
         normal = n->second;
         with_normal = true;
       }
@@ -650,6 +661,11 @@ void HdReader(HdFiles& hd) {
     auto file = std::make_shared<HdData>();
     HdReadGuarded(pack, path, hash, file->file);
     if (with_normal) HdReadGuarded(pack, normal, hash, file->normal);
+    if (KeyIconsHd(hash) && !file->file.empty() && !Pgr4KeyIconsOverDds(file->file)) {
+      PGR4_LOG_FIRST(1, WARN, "PGR4 native textures: no keyboard icons of the size of {:016X}.dds: the game's own size kept",
+                     kButtonIcons);
+      file->file.clear();
+    }
     const size_t bytes = file->file.size() + file->normal.size();
     std::lock_guard<std::mutex> lock(hd.mutex);
     hd.asked.erase(hash);
@@ -895,9 +911,9 @@ const char* DdsFormatName(DXGI_FORMAT format) {
   }
 }
 
-void ReplaceOrDump(const TextureKey& key, const GuestTextureMemory& guest,
-                   const std::vector<HostSubresource>& footprints, uint8_t* dst,
-                   DXGI_FORMAT format) {
+void ReplaceOrDumpFile(const TextureKey& key, const GuestTextureMemory& guest,
+                       const std::vector<HostSubresource>& footprints, uint8_t* dst,
+                       DXGI_FORMAT format) {
   const std::string dump_dir = REXCVAR_GET(pgr4_native_texture_dump_dir);
   const std::string replace_dir = REXCVAR_GET(pgr4_native_texture_replace_dir);
   if (dump_dir.empty() && replace_dir.empty()) return;
@@ -912,7 +928,7 @@ void ReplaceOrDump(const TextureKey& key, const GuestTextureMemory& guest,
     files.listed = true;
     std::error_code ec;
     // Local change (pgr4 project): playstation\ holds those for a PlayStation controller (the
-    // button icons; rex::input::PlayStationLayout), in place of the folder's.
+    // button icons; Pgr4PlayStationIcons), in place of the folder's.
     auto list = [&ec](const std::filesystem::path& dir,
                       std::unordered_map<uint64_t, std::filesystem::path>& into) {
       for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
@@ -941,7 +957,7 @@ void ReplaceOrDump(const TextureKey& key, const GuestTextureMemory& guest,
       files.switchable.push_back(range);
   }
   const std::filesystem::path* file = nullptr;
-  if (rex::input::PlayStationLayout())
+  if (Pgr4PlayStationIcons())
     if (auto it = files.playstation.find(hash); it != files.playstation.end()) file = &it->second;
   if (!file)
     if (auto it = files.replacements.find(hash); it != files.replacements.end()) {
@@ -1004,6 +1020,29 @@ void ReplaceOrDump(const TextureKey& key, const GuestTextureMemory& guest,
         out.write(reinterpret_cast<const char*>(dst + f.offset +
                                                 (uint64_t(z) * f.block_rows + row) * f.row_pitch),
                   f.row_bytes);
+}
+// Local change (01/01/2027, pgr4 project): then the keyboard's keys over the button icons, whichever they are (the game's or a
+// PlayStation controller's), and their memory known for when they change (TextureCache::Get).
+void ReplaceOrDump(const TextureKey& key, const GuestTextureMemory& guest,
+                   const std::vector<HostSubresource>& footprints, uint8_t* dst,
+                   DXGI_FORMAT format) {
+  ReplaceOrDumpFile(key, guest, footprints, dst, format);
+  const bool bc3 = format == DXGI_FORMAT_BC3_UNORM || format == DXGI_FORMAT_BC3_TYPELESS;
+  if (!bc3 || key.width != 512 || key.height != 512 || key.is_3d() || !key.base_page || footprints.size() != 1 ||
+      TextureHash(key, guest) != kButtonIcons)
+    return;
+  {
+    TextureFiles& files = Files();
+    std::lock_guard<std::mutex> lock(files.mutex);
+    const std::pair<uint32_t, uint32_t> range{key.base_page << 12, uint32_t(guest.base_size)};
+    if (std::find(files.switchable.begin(), files.switchable.end(), range) == files.switchable.end())
+      files.switchable.push_back(range);
+  }
+  if (!Pgr4KeyIcons()) return;
+  const HostSubresource& f = footprints[0];
+  const bool put = Pgr4KeyIconsOver(dst + f.offset, f.row_pitch, key.width);
+  PGR4_LOG_FIRST(8, INFO, "PGR4 native textures: the button icons at {:08X}: {}", key.base_page << 12,
+                 put ? "the keyboard's keys put over them" : "the keyboard's keys NOT put over them");
 }
 }  // namespace
 
@@ -2172,10 +2211,13 @@ void TextureCache::ApplyHd(Texture& t, ID3D12GraphicsCommandList* list, uint64_t
   if (hd.files.empty()) return;
   auto it = hd.files.find(hash);
   if (it == hd.files.end()) return;
+  // Local change (01/01/2027, pgr4 project): the button icons with the keyboard's keys, an HD version of their own.
+  const uint32_t key_icons = hash == kButtonIcons ? Pgr4KeyIcons() : 0;
+  const uint64_t wanted = key_icons ? kKeyIconsHd | key_icons : hash;
   // Local change (pgr4 project): the PlayStation version of a texture (the button icons) is not covered
   // by the HD version of the Xbox one: the pack has CB9C371CA8213F81, so the icons stayed Xbox in the
   // game whatever the controller (06/11/2026).
-  if (rex::input::PlayStationLayout()) {
+  if (!key_icons && Pgr4PlayStationIcons()) {
     TextureFiles& files = Files();
     std::lock_guard<std::mutex> lock(files.mutex);
     if (files.playstation.count(hash)) return;
@@ -2183,12 +2225,12 @@ void TextureCache::ApplyHd(Texture& t, ID3D12GraphicsCommandList* list, uint64_t
   // Local change: the first HD texture of an area (a race's or the garage's loading) has the
   // rest of the area's read and made ahead (PumpPreload).
   PreloadArea(hash);
-  if (t.hd_hash != hash) {
+  if (t.hd_hash != wanted) {
     if (t.hd) t.other_hd.push_back(std::move(t.hd));
-    t.hd_hash = hash;
-    t.hd_pending = hash;
-  } else if (pending == hash) {
-    t.hd_pending = hash;
+    t.hd_hash = wanted;
+    t.hd_pending = wanted;
+  } else if (pending == wanted) {
+    t.hd_pending = wanted;
   }
   if (t.hd_pending) {
     TakeHd(t, list, frame_fence);
@@ -2516,11 +2558,13 @@ bool TextureCache::Get(const uint32_t fetch_dwords[6], ID3D12GraphicsCommandList
     preload_frame_ = retire_count_;
     PumpPreload(list, frame_fence);
   }
-  // Local change (pgr4 project): the controller's family changed (rex::input::PlayStationLayout):
+  // Local change (pgr4 project): the controller's family changed (Pgr4PlayStationIcons):
   // the textures with a PlayStation version (the button icons, the controls screen's controller)
-  // made stale, so that their next use loads the other version.
-  if (const bool playstation = rex::input::PlayStationLayout(); playstation != playstation_) {
-    playstation_ = playstation;
+  // made stale, so that their next use loads the other version. And the button icons when the keyboard's keys are to be shown,
+  // others are, or no more.
+  if (const uint32_t playstation = Pgr4PlayStationIcons() ? 1 : 0, shown = Pgr4KeyIcons() << 1 | playstation;
+      shown != icons_shown_) {
+    icons_shown_ = shown;
     std::vector<std::pair<uint32_t, uint32_t>> ranges;
     {
       TextureFiles& files = Files();
@@ -2529,8 +2573,8 @@ bool TextureCache::Get(const uint32_t fetch_dwords[6], ID3D12GraphicsCommandList
     }
     for (const auto& [start, length] : ranges) Invalidate(start, length, true);
     if (!ranges.empty())
-      REXLOG_INFO("PGR4 native textures: {} controller, {} texture(s) reloaded",
-                  playstation ? "PlayStation" : "Xbox", ranges.size());
+      REXLOG_INFO("PGR4 native textures: {} controller{}, {} texture(s) reloaded",
+                  playstation ? "PlayStation" : "Xbox", shown >> 1 ? ", the keyboard's keys" : "", ranges.size());
   }
   // Local change (pgr4 project): "the game without our changes" switched: the replaced textures
   // (texture_replace_dir) made stale, so that their next use loads the game's or ours.

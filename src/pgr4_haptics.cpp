@@ -107,6 +107,7 @@ extern "C" void rex_input_title_haptics(uint32_t user_index, bool own, uint16_t 
 extern "C" void rex_input_title_trigger_effect(uint32_t user_index, const uint8_t* effect,
                                                const uint8_t* release, uint32_t size);
 extern "C" int rex_input_title_pad_kind(uint32_t user_index);
+bool Pgr4PlaceIsWheel(int place);  // src/pgr4_wheel.cpp
 extern "C" void rex_input_title_audio_haptics(uint32_t user_index, bool kept);
 extern "C" uint32_t rex_input_title_game_levels(uint32_t user_index, uint16_t* low, uint16_t* high);
 // rexglue-sdk sdl_input_driver.cpp: the trigger levels the driver passed on since the last call
@@ -1137,6 +1138,7 @@ struct Capture {
 };
 std::mutex g_mutex;
 Capture g_cap[4];
+uint32_t g_gone[4] = {};  // the pad's linked vehicle, destroyed and still linked (OnVehicleGone without `forget`)
 std::atomic<bool> g_thread_started{false};
 
 // The send hook's view of each pad (any thread).
@@ -2230,7 +2232,7 @@ PopHold g_pop_hold[4];
 struct MoHist {
   static constexpr int kN = 32;  // 128 ms of 4 ms ticks
   double t[kN] = {};
-  float pk[kN][pgr4_csp::kMos] = {};
+  float pk[kN][pgr4_csp::kMoHeard] = {};
   int head = 0;
   double last_read = 0.0;
 };
@@ -2832,29 +2834,39 @@ void ProbeLine(int pad, PadOut& o, double now) {
   o = NextWindow(o, now, calls);
 }
 
+// A racing wheel's vehicle and its sounds (WheelFeels, WheelSounds): told by the physics, read each tick.
+struct WheelEar {
+  std::atomic<uint32_t> vehicle{0};
+  std::atomic<double> told{-1.0}, read{-1.0};
+  std::array<std::atomic<float>, pgr4_csp::kMoHeard> level{};
+};
+std::array<WheelEar, 4> g_wheel_ear;
+static_assert(kWheelSounds == pgr4_csp::kMoHeard && kWheelCrash == pgr4_csp::kMoCrash && kWheelLanding == pgr4_csp::kMoLanding &&
+              kWheelSurface == pgr4_csp::kMoSurface && kWheelRoad == pgr4_csp::kMoRoad && kWheelCobbles == pgr4_csp::kMoCobbles);
+
 void Tick(double now) {
   const bool master = REXCVAR_GET(pgr4_haptics);
   const bool probe = g_pgr4_dev.load(std::memory_order_relaxed);
   // pgr4_haptics_motor_sounds: each slot's sounds read since the last tick, and each class's largest
   // over the game's rumble period.
-  float mo_lvl_s[pgr4_csp::kSlots][pgr4_csp::kMos] = {};
+  float mo_lvl_s[pgr4_csp::kSlots][pgr4_csp::kMoHeard] = {};
   bool mo_read_s[pgr4_csp::kSlots] = {};
   float mo_gap_ms_s[pgr4_csp::kSlots] = {};
   for (int sl = 0; sl < pgr4_csp::kSlots; ++sl) {
     MoHist& h = g_mo_hist[sl];
-    float pk[pgr4_csp::kMos];
+    float pk[pgr4_csp::kMoHeard];
     double span = 0.0;
     if (pgr4_csp::TakeMotors(sl, pk, span)) {
       h.head = (h.head + 1) % MoHist::kN;
       h.t[h.head] = now;
-      for (int c = 0; c < pgr4_csp::kMos; ++c) h.pk[h.head][c] = pk[c];
+      for (int c = 0; c < pgr4_csp::kMoHeard; ++c) h.pk[h.head][c] = pk[c];
       if (h.last_read > 0.0) mo_gap_ms_s[sl] = float((now - h.last_read) * 1000.0);
       h.last_read = now;
       mo_read_s[sl] = true;
     }
     for (int i = 0; i < MoHist::kN; ++i)
       if (h.t[i] > 0.0 && now - h.t[i] < kGameRumblePeriod)
-        for (int c = 0; c < pgr4_csp::kMos; ++c) mo_lvl_s[sl][c] = std::max(mo_lvl_s[sl][c], h.pk[i][c]);
+        for (int c = 0; c < pgr4_csp::kMoHeard; ++c) mo_lvl_s[sl][c] = std::max(mo_lvl_s[sl][c], h.pk[i][c]);
   }
   bool mo_any = false;
   for (int pad = 0; pad < 4; ++pad) {
@@ -2875,6 +2887,10 @@ void Tick(double now) {
       step_n = c.last_n;
       vehicle = linked ? c.vehicle : 0;
     }
+    // A racing wheel feels this place's vehicle: the one it was told, before the line of a rolling start too.
+    WheelEar& ear = g_wheel_ear[size_t(pad)];
+    const bool wheel_feels = Pgr4PlaceIsWheel(pad) && now - ear.told.load(std::memory_order_acquire) < 0.25;
+    if (wheel_feels) vehicle = ear.vehicle.load(std::memory_order_relaxed);
     // The pad's vehicle: its own sounds (each pad its own vehicle's) and the tap's link probe.
     pgr4_csp::SetPadVehicle(pad, vehicle);
     // This pad's sounds' slot (its own vehicle's).
@@ -2882,8 +2898,15 @@ void Tick(double now) {
     const float* const mo_lvl = mo_lvl_s[mo_slot];
     const bool mo_read = mo_read_s[mo_slot];
     const float mo_gap_ms = mo_gap_ms_s[mo_slot];
+    if (wheel_feels) {
+      mo_any = true;
+      for (size_t c = 0; c < ear.level.size(); ++c)
+        ear.level[c].store(Unit(mo_lvl[c] / pgr4_csp::kFilterLimiterKnee), std::memory_order_relaxed);
+      if (mo_read) ear.read.store(now, std::memory_order_release);
+    }
     const bool enhanced = g_gate[pad].enhanced.load(std::memory_order_relaxed);
-    const int kind = linked ? rex_input_title_pad_kind(uint32_t(pad)) : 0;
+    // Local change (30/12/2026): a racing wheel is no pad to either profile (src/pgr4_wheel.cpp).
+    const int kind = linked && !Pgr4PlaceIsWheel(pad) ? rex_input_title_pad_kind(uint32_t(pad)) : 0;
     // A DualSense (coils, triggers), or another pad (kind 1: its motors and impulse triggers).
     const bool ds = kind == 2;
     const bool own = master && enhanced && linked && (ds || kind == 1);
@@ -3672,6 +3695,10 @@ void OnStep(PPCContext& ctx, uint8_t* base) {
   for (int pad = 0; pad < 4; ++pad) {
     Capture& c = g_cap[pad];
     if (!c.link.vehicle) continue;
+    if (g_gone[pad] == c.link.vehicle) {
+      REXLOG_WARN("PGR4 haptics: pad {}: FAULT, step {} reads vehicle {:08X} after its end", pad, n, c.link.vehicle);
+      g_gone[pad] = 0;
+    }
     if (c.vehicle != c.link.vehicle || c.bike != c.link.bike)
       ResetCapture(c, c.link.vehicle, c.link.bike);
     if (c.last_n != INT32_MIN && n == c.last_n) continue;  // the same step again (the menus' loop)
@@ -3686,6 +3713,36 @@ void OnStep(PPCContext& ctx, uint8_t* base) {
   if (any) StartThread();
 }
 
+void WheelFeels(int place, uint32_t vehicle) {
+  if (place < 0 || place >= int(g_wheel_ear.size()) || !vehicle) return;
+  WheelEar& ear = g_wheel_ear[size_t(place)];
+  ear.vehicle.store(vehicle, std::memory_order_relaxed);
+  ear.told.store(Now(), std::memory_order_release);
+  StartThread();
+}
+
+bool WheelSounds(int place, float (&level)[kWheelSounds]) {
+  std::fill(std::begin(level), std::end(level), 0.0f);
+  if (place < 0 || place >= int(g_wheel_ear.size())) return false;
+  const WheelEar& ear = g_wheel_ear[size_t(place)];
+  if (Now() - ear.read.load(std::memory_order_acquire) > 0.1) return false;
+  for (size_t c = 0; c < ear.level.size(); ++c) level[c] = ear.level[c].load(std::memory_order_relaxed);
+  return true;
+}
+
+void OnVehicleGone(uint32_t vehicle, bool forget) {
+  for (WheelEar& ear : g_wheel_ear)
+    if (vehicle && ear.vehicle.load(std::memory_order_relaxed) == vehicle) ear.told.store(-1.0, std::memory_order_release);
+  std::lock_guard lock(g_mutex);
+  for (int pad = 0; pad < 4; ++pad) {
+    Capture& c = g_cap[pad];
+    if (!vehicle || c.link.vehicle != vehicle) continue;
+    REXLOG_INFO("PGR4 haptics: pad {}: vehicle {:08X} is gone while linked{}", pad, vehicle, forget ? ", let go" : "");
+    if (forget) c.link = Link{};
+    g_gone[pad] = forget ? 0 : vehicle;
+  }
+}
+
 void OnCarMixer(const uint8_t* base, uint32_t state, bool active, bool before_start) {
   const uint32_t car = state - 0x32C;
   const int8_t pad = int8_t(G(base, car)[0x24]);
@@ -3698,7 +3755,7 @@ void OnCarMixer(const uint8_t* base, uint32_t state, bool active, bool before_st
   ++c.q.mixer_calls;
   c.q.mixer_active += active;
   c.q.mixer_driving += driving;
-  if (driving) c.link = {car, false, n};
+  if (driving) c.link = {car, false, n}, g_gone[pad] = 0;
   else if (c.link.vehicle == car) c.link = Link{};
 }
 
@@ -3934,7 +3991,7 @@ void OnBikeMixer(const uint8_t* base, uint32_t state, bool active) {
   ++c.q.mixer_calls;
   c.q.mixer_active += active;
   c.q.mixer_driving += driving;
-  if (driving) c.link = {bike, true, n};
+  if (driving) c.link = {bike, true, n}, g_gone[pad] = 0;
   else if (c.link.vehicle == bike) c.link = Link{};
 }
 

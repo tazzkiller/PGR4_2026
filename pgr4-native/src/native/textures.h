@@ -576,7 +576,7 @@ class TextureCache {
   EvictCallback evict_callback_;
   static constexpr size_t kMaxEvictionsPerFrame = 128;
   bool views_tight_ = false;
-  bool playstation_ = false;
+  uint32_t icons_shown_ = 0;  // the button icons' version: 1 a PlayStation controller's, and twice Pgr4KeyIcons()
   uint64_t refused_until_ = 0;  // retire_count_ until which a refused texture counts as pressure
   std::vector<Texture*> evict_batch_;             // scratch
   std::vector<ID3D12Resource*> evict_resources_;  // scratch

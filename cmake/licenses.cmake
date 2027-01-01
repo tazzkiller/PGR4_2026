@@ -27,6 +27,12 @@ pgr4_license("ReXGlue SDK" "https://github.com/rexglue/rexglue-sdk"
     "The recompiler and the runtime, changed: patches/rexglue-sdk.diff." "${PGR4_REXGLUE_SDK_SRC}/LICENSE")
 pgr4_license("pgr4-native" "https://github.com/shaunsingh/pgr4-native" "The renderer, changed."
     "${CMAKE_CURRENT_SOURCE_DIR}/pgr4-native/LICENSE" "${CMAKE_CURRENT_SOURCE_DIR}/pgr4-native/THIRD_PARTY_NOTICES.md")
+pgr4_license("PGR4-ReGPU" "https://github.com/zer0ducksgiven/PGR4-ReGPU"
+    "src/pgr4_wheel_steer.cpp: how far a racing wheel turns and its linear steering. src/pgr4_hooks.cpp: the cars' projected sun shadow. pgr4-native/src/native/command_recorder.h: its method of recording the driver's calls."
+    "${ours}/PGR4-ReGPU.txt")
+pgr4_license("Forza Horizon 1: ReImagined" "https://github.com/FH1-ReImagined/ForzaHorizon1-ReImagined"
+    "src/wheel_input.cpp, in the game and the launcher: the wheels, pedals and gear levers known by their USB numbers, by way of PGR4-ReGPU."
+    "${ours}/ForzaHorizon1-ReImagined.txt")
 pgr4_license("RTX40MFG-Unlock" "https://github.com/dashdogy/RTX40MFG-Unlock" "In pgr4.exe."
     "${PGR4_NATIVE_SRC}/native/mfg_unlock/LICENSE")
 pgr4_license("FFmpeg" "https://github.com/wmarti/FFmpeg, commit 0604b464c7cb4ebc94940cf1f324a3b26b87717c"

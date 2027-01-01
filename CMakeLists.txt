@@ -265,8 +265,24 @@ target_sources(pgr4 PRIVATE src/pgr4_online_boards.cpp src/online/boards.cpp)
 target_sources(pgr4 PRIVATE src/pgr4_radios.cpp)
 # The notice of an achievement unlocked, in the friends' notices' window.
 target_sources(pgr4 PRIVATE src/pgr4_achievement_notice.cpp)
+# What each player plays with, in the friends' window.
+target_sources(pgr4 PRIVATE src/pgr4_device_signs.cpp)
+# The stunt on a bike on the left stick's click.
+target_sources(pgr4 PRIVATE src/pgr4_pad_taunt.cpp)
+# The button icons as the keyboard's keys (01/01/2027).
+target_sources(pgr4 PRIVATE src/key_icons.cpp src/pgr4_key_icons.cpp)
+target_link_libraries(pgr4 PRIVATE gdi32)
 # The launcher's test of the PC (GRAPHICS OPTIONS): a race drawn hidden and measured.
 target_sources(pgr4 PRIVATE src/pgr4_pc_test.cpp)
+# The racing wheels, over DirectInput (branch steering_wheel, docs/plan_volants.md).
+target_sources(pgr4 PRIVATE src/pgr4_wheel.cpp src/pgr4_wheel_force.cpp src/pgr4_wheel_steer.cpp src/pgr4_wheel_drive.cpp src/wheel_feel.cpp src/wheel_force.cpp
+               src/wheel_input.cpp src/wheel_setup.cpp src/pgr4_wheel_setup.cpp src/pgr4_wheel_menus.cpp)
+# The controllers as the SDK reads them, while a wheel is set: its driver's header is SDL's too.
+set_source_files_properties(src/pgr4_wheel_menus.cpp PROPERTIES
+    INCLUDE_DIRECTORIES "${PGR4_REXGLUE_SDK_SRC}/thirdparty/sdl3/include")
+target_link_libraries(pgr4 PRIVATE dinput8)
+# The race's HUD at the edges of a frame that is not 16:9.
+target_sources(pgr4 PRIVATE src/pgr4_hud_frame.cpp)
 target_include_directories(pgr4 PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/online_ids")
 target_include_directories(pgr4 SYSTEM PRIVATE
     "${PGR4_REXGLUE_SDK_SRC}/thirdparty/inja/third_party/include")  # nlohmann/json.hpp
@@ -288,7 +304,7 @@ if(pgr4_epic)
 endif()
 add_executable(pgr4_launcher WIN32 src/launcher/launcher.cpp src/online/account.cpp
     src/online/friends.cpp src/online/levels.cpp src/online/boards.cpp src/online/skill.cpp
-    src/online/firestore.cpp src/online/web.cpp res/pgr4.rc)
+    src/online/firestore.cpp src/online/web.cpp src/wheel_input.cpp res/pgr4.rc)
 target_include_directories(pgr4_launcher PRIVATE src "${CMAKE_CURRENT_BINARY_DIR}/online_ids"
     "${PGR4_REXGLUE_SDK_SRC}/thirdparty/inja/third_party/include"  # nlohmann/json.hpp
     "${PGR4_REXGLUE_SDK_SRC}/include"  # rex/filesystem/disc_image.h: the game's disc image reader
@@ -303,13 +319,13 @@ target_compile_definitions(pgr4_launcher PRIVATE UNICODE _UNICODE
 target_compile_options(pgr4_launcher PRIVATE -Wno-c23-extensions)
 # Local change (05/12/2026): the release's version, the one its GitHub release is tagged with
 # (v<version>): the launcher compares it with the latest release's and offers that one when newer.
-# Raise it with each release (the title screen's "V2.0 (TAZZ)", src/pgr4_menu.cpp, is apart).
-set(PGR4_VERSION "2.0")
+# Raise it with each release (the title screen's "V2.1 (TAZZ)", src/pgr4_menu.cpp, is apart).
+set(PGR4_VERSION "2.1")
 target_compile_definitions(pgr4_launcher PRIVATE PGR4_VERSION="${PGR4_VERSION}")
 # The release's zip inflated with stb_image's zlib decoder (public domain, the SDK's copy).
 target_include_directories(pgr4_launcher PRIVATE "${PGR4_REXGLUE_SDK_SRC}/thirdparty/stb")
 target_link_libraries(pgr4_launcher PRIVATE d2d1 d3d12 dwrite dxgi ole32 shell32 xinput iphlpapi
-    ws2_32 dwmapi uuid windowscodecs winhttp bcrypt crypt32)
+    ws2_32 dwmapi uuid windowscodecs winhttp bcrypt crypt32 dinput8 dxguid)
 # SDL3 for the controllers (local change: PlayStation ones too, and their family for the button
 # hints): its own static build from the SDK's sources, with the launcher's static C runtime (the
 # SDK's links the DLL one) and without what the launcher does not use.

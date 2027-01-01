@@ -2,6 +2,9 @@
 // requests, who is there and what they are playing, blocks, and invitations into a party or a race. In
 // the account's own Firebase project (firestore.h); who may read or write what is config/firestore.rules'
 // business. On threads of its own: nothing here makes the game wait.
+//
+// And everybody who is online (01/01/2027): those who chose to be shown to all, their invitations to
+// players who are not their friends, and this player's own choice.
 #pragma once
 
 #include <cstdint>
@@ -20,12 +23,20 @@ namespace pgr4::online {
 constexpr size_t kFriendsMost = 100;
 // The game's own values (its UIEnums.Presence): 0 the menus, up to 12.
 constexpr int kDoingMost = 12;
+// What a player plays with; -1: not said, by an older version.
+enum Device { kPad, kWheel, kKeyboard };
+// The most players read at a time: each one counts in the project's free quota.
+constexpr int kOnlineMost = 100;
+
+// To whom this player is there: their own choice.
+enum class Standing { kEverybody, kFriends, kNobody };
 
 enum class Tie {
   kAsksMe,   // they asked
   kFriend,
   kAsked,    // this player asked
   kBlocked,  // by this player. Blocked by the other: never said
+  kStranger,  // of Players() alone
 };
 
 struct Friend {
@@ -33,7 +44,9 @@ struct Friend {
   Tie tie = Tie::kFriend;
   bool here = false;
   int doing = 0;
-  RoomId playing = 0;    // where they are, when friends may enter it uninvited; 0: no
+  bool net = false;      // their custom race is online
+  int device = -1;       // Device
+  RoomId playing = 0;    // where they are, when this player may enter it uninvited; 0: no
   bool playing_party = false;
   RoomId room = 0;       // they invite this player there; 0: no
   bool party = false;    // a party, or a race
@@ -88,6 +101,13 @@ struct FriendsSetup {
   // Never a nickname, a number or a proof.
   std::function<void(const std::string& line, bool error)> log;
   double haste = 1;  // a trial's: every wait of the list below this many times shorter
+  // Everybody online, the invitations of those who are not friends and the standing. Off: the friends alone,
+  // shown there as before.
+  bool everybody = true;
+  Standing standing = Standing::kEverybody;
+  // Who accepted a request while this player was away, or while the changes did not come, is news too. Off:
+  // only when the request was seen waiting first, in this same session.
+  bool accepted_away = true;
 };
 
 class Friends {
@@ -97,19 +117,30 @@ class Friends {
 
   // The account as its server just confirmed it (link.h); no number: none any more.
   void SetAccount(const std::string& number, const std::string& name, const std::string& proof);
-  void SetDoing(int doing);
-  // Where the friends may enter from their list; 0: nowhere.
-  void SetPlaying(RoomId room, bool party);
+  void SetDoing(int doing, bool net);
+  void SetDevice(int device);
+  // Where the friends may enter from their list, and anybody from theirs; 0: nowhere.
+  void SetPlaying(RoomId room, bool party, bool open_to_all);
+  void SetStanding(Standing standing);
+  Standing standing() const;
   // The rooms this player is in, for the invitations into them to end with them.
   void SetRooms(const std::vector<RoomId>& rooms);
 
   FriendsState state() const;
   // Requests received first, then friends (those there first), requests sent, blocks; by nickname.
   std::vector<Friend> List() const;
+  // The players online are on the screen: read from then on, until they no longer are.
+  void Watch(bool watching);
+  // They, without this player nor the blocks, either side's: friends there first, then the others, by
+  // nickname. And who is not there but invites this player.
+  std::vector<Friend> Players() const;
+  FriendsState players_state() const;
   std::vector<FriendNews> News();
+  // A kAccepted taken from News that was never on the screen, as the program ends: the next session's.
+  void NotTold(const std::string& number);
   std::optional<FriendAnswer> Answer();
 
-  // `name` for kAdd, `number` for the others.
+  // `name` for kAdd, `number` for the others. Of a player who is not a friend: kInvite, kAnswerInvite.
   void Ask(FriendAsk ask, const std::string& who, RoomId room = 0, bool party = false);
   bool Asking() const;  // one is not answered yet
 

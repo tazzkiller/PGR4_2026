@@ -47,6 +47,11 @@ uint32_t Pgr4FriendsText(uint8_t* base, uint32_t id, int language);
 // PhotoMode.EnumeratePhotos(what, kFriendsKind, a): what the scripts ask.
 constexpr double kFriendsKind = 93;
 double Pgr4FriendsCall(uint8_t* base, double what, double a);
+// Player 1's Guide button (Xbox, PS), just pressed: true when it opens or closes the FRIENDS window.
+bool Pgr4FriendsGuide(const uint8_t* base);
+// Whether the Guide button, whoever presses it, is to be left alone: the game is loading (pgr4_guide_not_loading).
+bool Pgr4GuideWaitsForLoading();
+std::string Pgr4LoadingLua();  // ... added to GUIBank.lua, which says so
 // Controller 1, just read by the game.
 void Pgr4FriendsPad(uint8_t* base, uint32_t state);
 

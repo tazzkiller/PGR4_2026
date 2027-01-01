@@ -22,6 +22,8 @@ void OnCarMixer(const uint8_t* base, uint32_t state, bool active, bool before_st
 bool CarMixerProbeWanted();
 void CarMixerBefore(const uint8_t* base, uint32_t state, float& knock, float& gear);
 void OnCarMixerRun(const uint8_t* base, uint32_t state, float knock_before, float gear_before);
+// The game destroys a vehicle: no step reads it from here on (forget), or, left as before, the probe says so.
+void OnVehicleGone(uint32_t vehicle, bool forget);
 // The motorbike mixer's hook (sub_822F79D8, r3 the state = bike + 3520, r4 active).
 void OnBikeMixer(const uint8_t* base, uint32_t state, bool active);
 // sub_822E63C0 (a wheel's brake torque = brake^2 x F, clamped): F as the game will use it (the
@@ -37,6 +39,14 @@ struct PadState {
   int kind = 0;
 };
 PadState StateOf(uint32_t pad);
+
+// A racing wheel's place (src/pgr4_wheel_force.cpp, 31/12/2026): the vehicle it feels, told at each of its physics steps.
+// The vehicle's sounds are then read as a pad's motors have them; nothing of a pad's own changes.
+void WheelFeels(int place, uint32_t vehicle);
+// Their levels, one per class (pgr4_csp::Mo), as the motors have them before any scale of the pads' own: the largest of
+// the game's rumble period over the knee of its FilterLimiter, 0 to 1. false: none read in the last tenth of a second.
+constexpr int kWheelSounds = 11, kWheelCrash = 0, kWheelLanding = 2, kWheelSurface = 3, kWheelRoad = 9, kWheelCobbles = 10;
+bool WheelSounds(int place, float (&level)[kWheelSounds]);
 
 // The tyres' marks (pgr4_haptics_slide). sub_8243FC38 (r3 a wheel object) updates a wheel's
 // effects and tracks and evaluates each track's curve through sub_8285F1A8 (r3 the curve, f1 its

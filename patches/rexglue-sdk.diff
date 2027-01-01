@@ -2194,7 +2194,7 @@ index 52116f1..d0ccaf0 100644
      is_active_callback_ = is_active_callback;
    }
 diff --git a/include/rex/input/input_system.h b/include/rex/input/input_system.h
-index 0c27eed..c9791b9 100644
+index 0c27eed..6b94600 100644
 --- a/include/rex/input/input_system.h
 +++ b/include/rex/input/input_system.h
 @@ -14,6 +14,7 @@
@@ -2205,7 +2205,7 @@ index 0c27eed..c9791b9 100644
  #include <utility>
  #include <vector>
  
-@@ -51,6 +52,30 @@ class InputSystem : public system::IInputSystem {
+@@ -51,6 +52,36 @@ class InputSystem : public system::IInputSystem {
    /// GetState for the emulator's own UI, which reads while the guest is blocked.
    X_RESULT GetStateForUI(uint32_t user_index, X_INPUT_STATE* out_state);
    X_RESULT SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration);
@@ -2233,10 +2233,16 @@ index 0c27eed..c9791b9 100644
 +  /// last gave XInputSetState for a user, as it gave them (before the vibration switch), owned or
 +  /// not, and how many calls so far (rex_input_title_game_levels), from any thread.
 +  uint32_t TitleGameLevels(uint32_t user_index, uint16_t* low, uint16_t* high) const;
++  /// Local change (pgr4 project, 29/12/2026, issue 64): the physical pad feeding guest user `from`
++  /// feeds `to` from now on, and the pad that fed `to`, if any, feeds `from` (their ordinals are
++  /// exchanged, so each keeps its new user as it kept the former one, until unplugged). A device with
++  /// a user of its own (DeviceInfo::user, the keyboard) keeps it. On the thread that reads the pads
++  /// (rex_input_title_move_pad). 0 done, 1 no physical pad on `from`, 2 `to` is the keyboard's.
++  int MovePad(uint32_t from, uint32_t to);
    X_RESULT GetKeystroke(uint32_t user_index, uint32_t flags, X_INPUT_KEYSTROKE* out_keystroke);
  
    /// While any blocker is held the guest reads a neutral pad. Buttons still
-@@ -66,6 +91,15 @@ class InputSystem : public system::IInputSystem {
+@@ -66,6 +97,15 @@ class InputSystem : public system::IInputSystem {
    /// Guest user whose device most recently produced a button press.
    uint32_t GetLastUsedUser() const { return last_used_user_; }
  
@@ -2252,7 +2258,7 @@ index 0c27eed..c9791b9 100644
   private:
    using JoystickValue = std::pair<uint16_t, uint16_t>;
    /// Re-enumerates every driver and notifies the assignment when the set
-@@ -80,6 +114,21 @@ class InputSystem : public system::IInputSystem {
+@@ -80,6 +120,21 @@ class InputSystem : public system::IInputSystem {
    void UpdateConnectedUser(uint32_t user_index, bool connected);
    void AdjustDeadzoneLevels(uint32_t user_index, X_INPUT_GAMEPAD* gamepad) const;
    X_INPUT_VIBRATION ModifyVibrationLevel(const X_INPUT_VIBRATION* vibration) const;
@@ -2274,7 +2280,7 @@ index 0c27eed..c9791b9 100644
  
    rex::ui::Window* window_ = nullptr;
  
-@@ -101,6 +150,7 @@ class InputSystem : public system::IInputSystem {
+@@ -101,6 +156,7 @@ class InputSystem : public system::IInputSystem {
    std::atomic<int> ui_input_blockers_{0};
    // Masked out per user until the guest sees them released.
    std::array<uint16_t, kMaxGuestUsers> consumed_buttons_ = {};
@@ -10241,7 +10247,7 @@ index 52e0073..e5e4c6a 100644
    }
  }
 diff --git a/src/input/input_system.cpp b/src/input/input_system.cpp
-index 40740ee..aa4bbf6 100644
+index 40740ee..8325b8a 100644
 --- a/src/input/input_system.cpp
 +++ b/src/input/input_system.cpp
 @@ -10,7 +10,9 @@
@@ -10313,7 +10319,7 @@ index 40740ee..aa4bbf6 100644
      }
    }
  
-@@ -178,6 +209,106 @@ void InputSystem::RefreshDevices() {
+@@ -178,6 +209,170 @@ void InputSystem::RefreshDevices() {
    if (changed && assignment_) {
      assignment_->OnDevicesChanged(devices_);
    }
@@ -10417,10 +10423,74 @@ index 40740ee..aa4bbf6 100644
 +    return 0;
 +  }
 +  return targets.front().ps5 ? 2 : 1;
++}
++
++// Local change (pgr4 project, 29/12/2026, issue 64): see the header.
++int InputSystem::MovePad(uint32_t from, uint32_t to) {
++  if (!assignment_ || from >= kMaxGuestUsers || to >= kMaxGuestUsers || from == to) {
++    return 1;
++  }
++  RefreshDevices();
++  const auto pad_on = [&](uint32_t user) -> DeviceInfo* {
++    std::vector<DeviceId> ids;
++    assignment_->DevicesForUser(user, ids);
++    for (auto& device : devices_) {
++      if (!device.synthetic && device.user < 0 &&
++          std::find(ids.begin(), ids.end(), device.id) != ids.end()) {
++        return &device;
++      }
++    }
++    return nullptr;
++  };
++  // The user a device keeps for itself, which the pads' ordinals skip (SlotAssignment).
++  int32_t reserved = -1;
++  for (const auto& device : devices_) {
++    if (device.user >= 0 && device.user < int32_t(kMaxGuestUsers)) {
++      reserved = device.user;
++    }
++  }
++  if (reserved == int32_t(to)) {
++    return 2;
++  }
++  DeviceInfo* pad = pad_on(from);
++  if (!pad) {
++    return 1;
++  }
++  DeviceInfo* there = pad_on(to);
++  REXLOG_INFO("Controller moved from slot {} to slot {} ({}); slot {} takes: {}.", from, to,
++              pad->name, from, there ? there->name : std::string("none"));
++  if (there) {
++    std::swap(pad->ordinal, there->ordinal);
++  } else {
++    pad->ordinal = reserved >= 0 && to > uint32_t(reserved) ? to - 1 : to;
++  }
++
++  // devices_ stays in the order of the ordinals, its drivers beside it.
++  std::vector<size_t> order(devices_.size());
++  for (size_t i = 0; i < order.size(); i++) {
++    order[i] = i;
++  }
++  std::stable_sort(order.begin(), order.end(),
++                   [&](size_t a, size_t b) { return devices_[a].ordinal < devices_[b].ordinal; });
++  std::vector<DeviceInfo> devices;
++  std::vector<InputDriver*> owners;
++  for (size_t i : order) {
++    devices.push_back(devices_[i]);
++    owners.push_back(device_owners_[i]);
++  }
++  devices_ = std::move(devices);
++  device_owners_ = std::move(owners);
++
++  // What was kept of each pad by user goes with it.
++  std::swap(consumed_buttons_[from], consumed_buttons_[to]);
++  std::swap(user_max_joystick_value_[from], user_max_joystick_value_[to]);
++  assignment_->OnDevicesChanged(devices_);
++  PublishTitleTargets();
++  return 0;
  }
  
  InputDriver* InputSystem::DriverForDevice(DeviceId id) {
-@@ -290,9 +421,29 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
+@@ -290,9 +485,29 @@ X_RESULT InputSystem::GetState(uint32_t user_index, X_INPUT_STATE* out_state) {
      out_state->gamepad.buttons = static_cast<uint16_t>(buttons & ~consumed_buttons_[user_index]);
    }
  
@@ -10450,7 +10520,7 @@ index 40740ee..aa4bbf6 100644
  X_RESULT InputSystem::GetStateForUI(uint32_t user_index, X_INPUT_STATE* out_state) {
    SCOPE_profile_cpu_f("hid");
    if (!assignment_) {
-@@ -365,6 +516,7 @@ void InputSystem::ToggleVibration() {
+@@ -365,6 +580,7 @@ void InputSystem::ToggleVibration() {
    X_INPUT_VIBRATION silence = {};
    for (uint32_t user_index = 0; user_index < kMaxGuestUsers; user_index++) {
      SetState(user_index, &silence);
@@ -10458,7 +10528,7 @@ index 40740ee..aa4bbf6 100644
    }
  }
  
-@@ -426,6 +578,18 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
+@@ -426,6 +642,18 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
    assignment_->DevicesForUser(user_index, ids);
  
    const X_INPUT_VIBRATION modified = ModifyVibrationLevel(vibration);
@@ -10477,7 +10547,7 @@ index 40740ee..aa4bbf6 100644
  
    // Every pad on this user belongs to the same player, so all of them buzz.
    // Only pads decide the result: synthetic devices accept any vibration and
-@@ -441,7 +605,8 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
+@@ -441,7 +669,8 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
        continue;
      }
      X_INPUT_VIBRATION per_device = modified;
@@ -10487,7 +10557,7 @@ index 40740ee..aa4bbf6 100644
      if (info->synthetic) {
        any_synthetic = true;
        continue;
-@@ -459,6 +624,23 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
+@@ -459,6 +688,23 @@ X_RESULT InputSystem::SetState(uint32_t user_index, X_INPUT_VIBRATION* vibration
    return any_synthetic ? X_ERROR_SUCCESS : X_ERROR_DEVICE_NOT_CONNECTED;
  }
  
@@ -10511,7 +10581,7 @@ index 40740ee..aa4bbf6 100644
  X_RESULT InputSystem::GetKeystroke(uint32_t user_index, uint32_t flags,
                                     X_INPUT_KEYSTROKE* out_keystroke) {
    SCOPE_profile_cpu_f("hid");
-@@ -523,3 +705,58 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
+@@ -523,3 +769,63 @@ std::unique_ptr<InputSystem> CreateDefaultInputSystem(bool tool_mode) {
  }
  
  }  // namespace rex::input
@@ -10548,6 +10618,11 @@ index 40740ee..aa4bbf6 100644
 +  if (auto* input = TitleInputSystem()) {
 +    input->SetTitleAudioHaptics(user_index, kept);
 +  }
++}
++// Local change (pgr4 project, 29/12/2026, issue 64): InputSystem::MovePad.
++extern "C" int rex_input_title_move_pad(uint32_t from, uint32_t to) {
++  auto* input = TitleInputSystem();
++  return input ? input->MovePad(from, to) : 1;
 +}
 +extern "C" int rex_input_title_pad_kind(uint32_t user_index) {
 +  auto* input = TitleInputSystem();

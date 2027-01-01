@@ -180,7 +180,8 @@ int WheelMo(const std::string& n) {
   if (n == "RumbleStripSound") return kMoStrip;
   if (n.find("Skid") != std::string::npos) return kMoSkidFront;
   // The rough surfaces' rolling (Tazz, 07/12/2026: grass, gravel, cobbles); not the roads'.
-  if (n == "Grass_Road_Sound" || n == "Gravel_Road_Sound" || n == "Cobbles_Road_Sound") return kMoRough;
+  if (n == "Grass_Road_Sound" || n == "Gravel_Road_Sound") return kMoRough;
+  if (n == "Cobbles_Road_Sound") return kMoCobbles;  // in kMoRough too (AddBuf)
   // The roads' rolling (Tazz, 08/12/2026: « ajoutes les mais fait en sorte que je puisse le régler a
   // chaud »): the wheel graphs' other *_Road_Sound (Wheel_Dry / _Wet / _VeryWet / _Snow / _NurbSnow,
   // BikeWheel_*: each a MonoLoopingSound at its volume by the ground speed).
@@ -385,7 +386,7 @@ thread_local bool t_collect = false;
 // a float's bits, low 32 the time rendered in microseconds).
 std::atomic<bool> g_mtap{false};
 thread_local bool t_motors = false;
-std::atomic<uint64_t> g_mo[kSlots][kMos];
+std::atomic<uint64_t> g_mo[kSlots][kMoHeard];
 // Game mix: each slot's vehicle's camera preset for the renderer (the tap's thread; the coils read
 // their pad's slot).
 std::atomic<float> g_cam_preset[kSlots] = {};
@@ -485,7 +486,7 @@ struct TapState {
   int nlive = 0;
   std::array<int16_t, kHashSize> hash{};
   float acc[kSlots][kChans][kBlock] = {};
-  float mo[kSlots][kMos][kBlock] = {};  // pgr4_haptics_motor_sounds: each class's sum, this block
+  float mo[kSlots][kMoHeard][kBlock] = {};  // pgr4_haptics_motor_sounds: each class's sum, this block
   // Each slot's vehicle a bike (its link's vehicle +16 is 1, Resolve), this block: no wheels by side.
   bool bike[kSlots] = {};
   std::thread::id thread;
@@ -954,6 +955,7 @@ void AddBuf(const uint8_t* base, uint32_t addr, float g, int fam, int wheel, int
   // pgr4_haptics_motor_sounds: the class's sum too (a skid by its wheel's axle).
   float* m = nullptr;
   if (t_motors && mo >= 0) m = g_ts.mo[slot][mo == kMoSkidFront && wheel >= 2 ? kMoSkidRear : mo];
+  float* const rough = m && mo == kMoCobbles ? g_ts.mo[slot][kMoRough] : nullptr;
   const uint8_t* p = GP(base, addr);
   float* a = nullptr;
   float* b = nullptr;
@@ -1009,6 +1011,7 @@ void AddBuf(const uint8_t* base, uint32_t addr, float g, int fam, int wheel, int
     a[k] += gc * x;
     if (b) b[k] += gb * x;
     if (m) m[k] += g * x;
+    if (rough) rough[k] += g * x;
     if (road) {
       st.road_before = std::max(st.road_before, std::fabs(g * x));
       st.road_after = std::max(st.road_after, std::fabs(gc * x));
@@ -1169,7 +1172,7 @@ void Merge(TapStats& b) {
 void PublishMotors() {
   constexpr uint32_t kUs = 5333;  // 256 / 48000 s
   for (int s = 0; s < kSlots; ++s) {
-    for (int c = 0; c < kMos; ++c) {
+    for (int c = 0; c < kMoHeard; ++c) {
       float pk = 0.0f;
       for (int k = 0; k < kBlock; ++k) pk = std::max(pk, std::fabs(g_ts.mo[s][c][k]));
       if (!std::isfinite(pk)) pk = 0.0f;
@@ -1343,12 +1346,12 @@ void SetMotorTap(bool on) {
   g_mtap.store(on, std::memory_order_relaxed);
   if (!on)
     for (int s = 0; s < kSlots; ++s)
-      for (int c = 0; c < kMos; ++c) g_mo[s][c].store(0, std::memory_order_relaxed);
+      for (int c = 0; c < kMoHeard; ++c) g_mo[s][c].store(0, std::memory_order_relaxed);
 }
 bool TakeMotors(int slot, float* peak, double& span_s) {
   uint32_t us = 0;
   if (slot < 0 || slot >= kSlots) slot = 0;
-  for (int c = 0; c < kMos; ++c) {
+  for (int c = 0; c < kMoHeard; ++c) {
     const uint64_t v = g_mo[slot][c].exchange(0, std::memory_order_relaxed);
     const float p = std::bit_cast<float>(uint32_t(v >> 32));
     peak[c] = std::isfinite(p) ? std::max(p, 0.0f) : 0.0f;

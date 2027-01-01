@@ -18,13 +18,18 @@
 #include <windows.h>
 
 #include "hd_pack.h"  // local addition (28/12/2026)
+#include "pgr4_hud_frame.h"
 #include "pgr4_achievement_notice.h"
+#include "pgr4_device_signs.h"
 #include "pgr4_online.h"
 #include "pgr4_online_boards.h"
 #include "pgr4_online_friends.h"
 #include "pgr4_online_sessions.h"
+#include "pgr4_pad_taunt.h"
 #include "pgr4_pc_test.h"
 #include "pgr4_radios.h"
+#include "pgr4_wheel.h"
+#include "pgr4_wheel_setup.h"
 #include "native/neural_rendering.h"
 #include "native/overlay.h"
 #include "native/render_targets.h"
@@ -105,6 +110,7 @@ using pgr4::native::FLAGS_pgr4_native_texture_hd_storage_;
 using pgr4::native::FLAGS_pgr4_native_texture_hd_pack_storage_;
 REXCVAR_DECLARE(bool, pgr4_menu_hd_needs_pack);  // further on
 REXCVAR_DECLARE(bool, pgr4_menu_volumetric_always);  // further on
+REXCVAR_DECLARE(bool, pgr4_menu_scale_shaders);      // further on
 REXCVAR_DECLARE(bool, pgr4_native_enhanced_reflections);  // pgr4-native shader_replace.cpp
 REXCVAR_DECLARE(int32_t, pgr4_native_details);  // pgr4-native tunables.cpp
 REXCVAR_DECLARE(bool, pgr4_crowd_all_3d);  // src/pgr4_hooks.cpp
@@ -130,6 +136,7 @@ using pgr4::native::NativeRenderer;
 // Our text ids: below 2^31 (the scripts pass them as Lua numbers), clear of the ranges the text
 // resolvers handle themselves (0x1000-0x7FFE, from 0xFFFFFF9B) and of the .loc files' hashes.
 constexpr uint32_t kTextBase = 0x7F5E0000;
+constexpr uint32_t kTauntClick = kTextBase + 0x4800;  // the controls' screen's (TauntText), after the levels' names
 
 const char* const kModes[] = {"auto", "dlaa", "quality", "balanced", "performance",
                               "ultra_performance"};
@@ -371,6 +378,19 @@ enum Text : uint32_t {
   // Local change (29/12/2026): the volumetric effects turned on without their shaders
   // (PN_AskVolumetric).
   kVolumetricRestart,
+  // Local change (30/12/2026, Tazz: « un choix pour afficher ce compteur en vue cockpit »): the race pause's row, in
+  // the game's own words where it has them (its row IDS_SPEEDO_HUD, IDS_CAMERA_DASH_ONLY).
+  kCockpitGaugeRow,
+  // ... and its size (the same day: « le choix de sa taille, qui ira de 50 à 100 % par tranche de 5 % »).
+  kCockpitGaugeSizeRow,
+  kCockpitGauge50,  // ... to 100%, every 5
+  kCockpitGauge100 = kCockpitGauge50 + 10,
+  // ... and its place (the same day: « sa position, avec comme choix centre ou droite »).
+  kCockpitGaugePlaceRow,
+  kCockpitGaugeMiddle,
+  kCockpitGaugeRight,
+  // Local change (01/01/2027, Tazz): kRestartMessage for the render scale: each has its own shaders (PN_AskRestart).
+  kScaleRestart,
   kTextCount
 };
 // IDS_OVER_A_SYSTEM_LINK_HELP (PGR4UIStrings.loc), the Multiplayer menu's system link line:
@@ -417,7 +437,7 @@ const char16_t* const kTexts[kTextCount] = {
     nullptr,  nullptr,  nullptr,  nullptr,  nullptr,  nullptr,  nullptr, nullptr,
     nullptr,  u"X2",    u"X3",    u"X4",    u"X5",    u"X6",    u"MSAA",
     u"DLSS FRAME GENERATION", u"FSR FRAME GENERATION", nullptr, u"60%", u"70%", u"80%", u"90%",
-    u"100%", u"110%", u"120%", u"130%", u"140%", u"150%", u"V2.0 (TAZZ)",
+    u"100%", u"110%", u"120%", u"130%", u"140%", u"150%", u"V2.1 (TAZZ)",
 };
 
 // The others, in each of the game's languages (the loc folders' order), every glyph one the game's
@@ -494,7 +514,7 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"OBRAZ A PLYNULOST",
         u"OBRAZ A PLYNULOST (~~{A}~~ PRO NASTAVENÍ )",
         u"RESTARTOVAT HRU",
-        u"Toto nastavení vyžaduje restart hry. Probíhající závod bude ztracen. Restartovat nyní?",
+        u"Toto nastavení vyžaduje restart hry. Restartovat nyní?",
         u"POMĚR STRAN",
         u"OBJEMOVÉ EFEKTY",
         u"ROZDĚLENÁ OBRAZOVKA",
@@ -576,7 +596,7 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"BILD UND FLÜSSIGKEIT",
         u"BILD UND FLÜSSIGKEIT (~~{A}~~ ZUM EINSTELLEN )",
         u"SPIEL NEU STARTEN",
-        u"Diese Einstellung erfordert einen Neustart des Spiels. Ein laufendes Rennen geht verloren. Jetzt neu starten?",
+        u"Diese Einstellung erfordert einen Neustart des Spiels. Jetzt neu starten?",
         u"BILDFORMAT",
         u"VOLUMETRISCHE EFFEKTE",
         u"GETEILTER BILDSCHIRM",
@@ -658,7 +678,7 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"IMAGE AND SMOOTHNESS",
         u"IMAGE AND SMOOTHNESS (~~{A}~~ TO CONFIGURE )",
         u"RESTART GAME",
-        u"This setting requires restarting the game. A race in progress will be lost. Restart now?",
+        u"This setting requires restarting the game. Restart now?",
         u"ASPECT RATIO",
         u"VOLUMETRIC EFFECTS",
         u"SPLIT SCREEN",
@@ -740,7 +760,7 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"IMAGEN Y FLUIDEZ",
         u"IMAGEN Y FLUIDEZ (~~{A}~~ PARA CONFIGURAR )",
         u"REINICIAR EL JUEGO",
-        u"Este ajuste requiere reiniciar el juego. Se perderá la carrera en curso. ¿Reiniciar ahora?",
+        u"Este ajuste requiere reiniciar el juego. ¿Reiniciar ahora?",
         u"FORMATO DE IMAGEN",
         u"EFECTOS VOLUMÉTRICOS",
         u"PANTALLA DIVIDIDA",
@@ -822,7 +842,7 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"IMAGE ET FLUIDITÉ",
         u"IMAGE ET FLUIDITÉ (~~{A}~~ POUR CONFIGURER )",
         u"REDÉMARRER LE JEU",
-        u"Ce réglage nécessite de redémarrer le jeu. Une course en cours sera perdue. Redémarrer maintenant ?",
+        u"Ce réglage nécessite de redémarrer le jeu. Redémarrer maintenant ?",
         u"FORMAT D'IMAGE",
         u"EFFETS VOLUMÉTRIQUES",
         u"ÉCRAN PARTAGÉ",
@@ -904,7 +924,7 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"KÉP ÉS FOLYAMATOSSÁG",
         u"KÉP ÉS FOLYAMATOSSÁG (~~{A}~~: BEÁLLÍTÁS )",
         u"JÁTÉK ÚJRAINDÍTÁSA",
-        u"Ehhez a beállításhoz újra kell indítani a játékot. A folyamatban lévő verseny elvész. Újraindítás most?",
+        u"Ehhez a beállításhoz újra kell indítani a játékot. Újraindítás most?",
         u"KÉPARÁNY",
         u"VOLUMETRIKUS EFFEKTEK",
         u"OSZTOTT KÉPERNYŐ",
@@ -986,7 +1006,7 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"IMMAGINE E FLUIDITÀ",
         u"IMMAGINE E FLUIDITÀ (~~{A}~~ PER CONFIGURARE )",
         u"RIAVVIA IL GIOCO",
-        u"Questa impostazione richiede il riavvio del gioco. Una gara in corso andrà persa. Riavviare ora?",
+        u"Questa impostazione richiede il riavvio del gioco. Riavviare ora?",
         u"FORMATO IMMAGINE",
         u"EFFETTI VOLUMETRICI",
         u"SCHERMO CONDIVISO",
@@ -1024,17 +1044,17 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"グラフィック",
         u"アンチエイリアス",
         u"MSAA",
-        u"品質",
+        u"画質",
         u"自動",
         u"ネイティブ (100%)",
-        u"品質",
+        u"クオリティ",
         u"バランス",
         u"パフォーマンス",
         u"ウルトラパフォーマンス",
         u"フレーム生成",
         u"オフ",
         u"オン",
-        u"描画スケール",
+        u"レンダリングスケール",
         u"MSAA",
         u"異方性フィルタリング",
         u"ゲーム",
@@ -1062,18 +1082,18 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"プレイヤー2: SHARE + OPTIONS でサインイン/サインアウト",
         u"シャープネス",
         u"HDテクスチャ",
-        u"高品質なエフェクト",
-        u"高品質なディテール",
+        u"高画質エフェクト",
+        u"高画質ディテール",
         u"アンビエントオクルージョン",
         u"画質となめらかさ",
         u"画質となめらかさ (~~{A}~~で設定 )",
-        u"ゲームを再起動",
-        u"この設定にはゲームの再起動が必要です。進行中のレースは失われます。再起動しますか?",
-        u"画面比率",
+        u"ゲームをリブート",
+        u"この設定はゲームのリブート後に有効になります。今すぐリブートしますか?",
+        u"アスペクトレシオ",
         u"ボリューメトリックエフェクト",
         u"画面分割",
         u"上下",
-        u"左右",
+        u"よこ並び",
         u"変更は次のレースから適用されます。",
         u"~~{Y}~~ 削除",
         u"この写真を削除しますか? 元に戻すことはできません。",
@@ -1082,7 +1102,7 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"すべての実績と獲得の条件",
         u"未獲得",
         u"獲得日:",
-        u"高品質",
+        u"エンハンス",
         u"オリジナル",
         u"オンラインでプレイ",
         u"オンラインで最適なライバルと対戦",
@@ -1150,7 +1170,7 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"화질과 부드러움",
         u"화질과 부드러움 (~~{A}~~로 설정 )",
         u"게임 다시 시작",
-        u"이 설정을 적용하려면 게임을 다시 시작해야 합니다. 진행 중인 레이스는 사라집니다. 지금 다시 시작하시겠습니까?",
+        u"이 설정을 적용하려면 게임을 다시 시작해야 합니다. 지금 다시 시작하시겠습니까?",
         u"화면비",
         u"체적 효과",
         u"화면 분할",
@@ -1232,7 +1252,7 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"OBRAZ I PŁYNNOŚĆ",
         u"OBRAZ I PŁYNNOŚĆ (~~{A}~~, ABY USTAWIĆ )",
         u"URUCHOM GRĘ PONOWNIE",
-        u"To ustawienie wymaga ponownego uruchomienia gry. Trwający wyścig zostanie utracony. Uruchomić ponownie teraz?",
+        u"To ustawienie wymaga ponownego uruchomienia gry. Uruchomić ponownie teraz?",
         u"PROPORCJE OBRAZU",
         u"EFEKTY WOLUMETRYCZNE",
         u"PODZIELONY EKRAN",
@@ -1314,7 +1334,7 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"ИЗОБРАЖЕНИЕ И ПЛАВНОСТЬ",
         u"ИЗОБРАЖЕНИЕ И ПЛАВНОСТЬ (~~{A}~~: НАСТРОЙКА )",
         u"ПЕРЕЗАПУСК ИГРЫ",
-        u"Для этого параметра нужно перезапустить игру. Текущая гонка будет потеряна. Перезапустить сейчас?",
+        u"Для этого параметра нужно перезапустить игру. Перезапустить сейчас?",
         u"ФОРМАТ ЭКРАНА",
         u"ОБЪЕМНЫЕ ЭФФЕКТЫ",
         u"РАЗДЕЛЕННЫЙ ЭКРАН",
@@ -1396,7 +1416,7 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"图像与顺滑度",
         u"图像与顺滑度 (~~{A}~~ 设置 )",
         u"重新启动游戏",
-        u"此设置需要重新启动游戏。正在进行的比赛将会丢失。现在重新启动吗?",
+        u"此设置需要重新启动游戏。现在重新启动吗?",
         u"屏幕比例",
         u"体积效果",
         u"分屏",
@@ -1434,26 +1454,26 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"視訊",
         u"ANTI-ALIASING",
         u"MSAA",
-        u"品質",
+        u"畫面等級",
         u"自動",
-        u"原生 (100%)",
-        u"品質",
+        u"完整 (100%)",
+        u"畫面優先",
         u"平衡",
         u"效能",
-        u"極致效能",
+        u"超高效能",
         u"畫格生成",
         u"關閉",
         u"開啟",
         u"影像大小",
         u"MSAA",
-        u"非等向性過濾",
+        u"非等向性",
         u"遊戲",
         u"顯示",
         u"視窗模式、顯示大小、畫格率上限與亮度",
         u"畫質與流暢度、高畫質材質、效果、非等向性過濾與動態模糊",
-        u"視窗模式",
-        u"視窗",
-        u"無邊視窗",
+        u"顯示模式",
+        u"非全螢幕",
+        u"BORDERLESS",
         u"全螢幕",
         u"動態模糊",
         u"關閉",
@@ -1470,15 +1490,15 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"要登出玩家 2 並返回單人遊戲嗎？",
         u"玩家 2：按 BACK + START 登入或登出",
         u"玩家 2：按 SHARE + OPTIONS 登入或登出",
-        u"銳化",
-        u"高畫質材質",
+        u"SHARPNESS",
+        u"HD TEXTURES",
         u"增強效果",
         u"增強細節",
-        u"環境光阻隔",
-        u"畫質與流暢度",
-        u"畫質與流暢度 (~~{A}~~ 設定 )",
+        u"環境光影",
+        u"畫面與流暢度",
+        u"畫面與流暢度 (~~{A}~~ 設定 )",
         u"重新啟動遊戲",
-        u"此設定需要重新啟動遊戲。進行中的比賽將會遺失。現在重新啟動嗎？",
+        u"此設定必須重新啟動遊戲才能生效。現在重新啟動嗎？",
         u"畫面比例",
         u"體積效果",
         u"分割畫面",
@@ -1493,7 +1513,7 @@ const char16_t* const kTranslations[kLangCount][kLocalizedCount] = {
         u"尚未解鎖",
         u"解鎖日期：",
         u"增強",
-        u"原版",
+        u"經典",
         u"線上遊戲",
         u"在線上尋找最合適的對手",
         u"透過線上、分割畫面或網路 (LAN 或 VPN) 與其他車手競速",
@@ -1700,6 +1720,43 @@ const char16_t* TextIn(Lang lang, Text t) {
     if (lang == kIt) return kItalian[t - kOffFemPlural];
     return TextIn(lang, (t - kOffFemPlural) % 2 == 0 ? kOff : kOn);
   }
+  if (t == kCockpitGaugeRow) {
+    static constexpr const char16_t* kName[kLangCount] = {
+        u"TACHOMETR Z POHLEDU JEZDCE", u"HUD: TACHO IM COCKPIT", u"COCKPIT TACHOMETER", u"CUENTARREVOLUCIONES INTERIOR",
+        u"ATH TACHYMÈTRE COCKPIT", u"ÓRÁK BELSŐ NÉZETBEN", u"TACHIMETRO VISUALE INTERNA", u"コックピット タコメーター",
+        u"운전석 속도계 표시", u"ZEGARY W KOKPICIE", u"ПРИБОРЫ В КОКПИТЕ", u"车手视角转速表", u"車內視角轉速表"};
+    return kName[lang];
+  }
+  if (t == kCockpitGaugeSizeRow) {
+    static constexpr const char16_t* kName[kLangCount] = {
+        u"VELIKOST TACHOMETRU JEZDCE", u"TACHO-GRÖSSE IM COCKPIT", u"COCKPIT TACHOMETER SIZE",
+        u"TAMAÑO CUENTARREVOLUCIONES", u"TAILLE TACHYMÈTRE COCKPIT", u"BELSŐ NÉZET: ÓRÁK MÉRETE",
+        u"DIMENSIONI TACHIMETRO", u"コックピット メーター サイズ", u"운전석 속도계 크기", u"ROZMIAR ZEGARÓW W KOKPICIE",
+        u"РАЗМЕР ПРИБОРОВ В КОКПИТЕ", u"车手视角转速表大小", u"車內視角轉速表大小"};
+    return kName[lang];
+  }
+  if (t >= kCockpitGauge50 && t <= kCockpitGauge100) {
+    static constexpr const char16_t* kPercent[] = {u"50%", u"55%", u"60%", u"65%", u"70%", u"75%",
+                                                   u"80%", u"85%", u"90%", u"95%", u"100%"};
+    return kPercent[t - kCockpitGauge50];
+  }
+  if (t == kCockpitGaugePlaceRow) {
+    static constexpr const char16_t* kName[kLangCount] = {
+        u"POLOHA TACHOMETRU JEZDCE", u"TACHO-POSITION IM COCKPIT", u"COCKPIT TACHOMETER POSITION",
+        u"POSICIÓN CUENTARREVOLUCIONES", u"POSITION TACHYMÈTRE COCKPIT", u"BELSŐ NÉZET: ÓRÁK HELYE",
+        u"POSIZIONE TACHIMETRO", u"コックピット メーター 位置", u"운전석 속도계 위치", u"POZYCJA ZEGARÓW W KOKPICIE",
+        u"МЕСТО ПРИБОРОВ В КОКПИТЕ", u"车手视角转速表位置", u"車內視角轉速表位置"};
+    return kName[lang];
+  }
+  if (t == kCockpitGaugeMiddle || t == kCockpitGaugeRight) {
+    // Words the race's fonts have (loc/*/fonts/game_font.dat): fewer characters than the menus'.
+    static constexpr const char16_t* kPlace[2][kLangCount] = {
+        {u"UPROSTŘED", u"MITTE", u"CENTER", u"CENTRO", u"CENTRE", u"KÖZÉPEN", u"CENTRO", u"中心", u"중앙", u"ŚRODEK",
+         u"ПО ЦЕНТРУ", u"居中", u"置中"},
+        {u"VPRAVO", u"RECHTS", u"RIGHT", u"DERECHA", u"DROITE", u"JOBBRA", u"DESTRA", u"みぎ", u"오른쪽", u"PO PRAWEJ",
+         u"СПРАВА", u"右侧", u"右方"}};
+    return kPlace[t - kCockpitGaugeMiddle][lang];
+  }
   if (t == kDsEffectsRow) {
     static constexpr const char16_t* kName[kLangCount] = {
         u"EFEKTY DUALSENSE",  u"DUALSENSE-EFFEKTE",  u"DUALSENSE EFFECTS", u"EFECTOS DUALSENSE",
@@ -1712,29 +1769,47 @@ const char16_t* TextIn(Lang lang, Text t) {
   // without the word shader, whose first letter the game's texts do not have.
   if (t == kVolumetricRestart) {
     static constexpr const char16_t* kMessage[kLangCount] = {
-        u"Hra se musí restartovat, aby se načetly shadery těchto efektů. Probíhající závod bude "
-        u"ztracen. Restartovat nyní?",
-        u"Das Spiel muss neu gestartet werden, um die Shader dieser Effekte zu laden. Ein "
-        u"laufendes Rennen geht verloren. Jetzt neu starten?",
-        u"The game must restart to load the shaders of these effects. A race in progress will be "
-        u"lost. Restart now?",
-        u"El juego debe reiniciarse para cargar los shaders de estos efectos. Se perderá la "
-        u"carrera en curso. ¿Reiniciar ahora?",
-        u"Le jeu doit redémarrer pour charger les shaders de ces effets. Une course en cours sera "
-        u"perdue. Redémarrer maintenant ?",
-        u"Az effektek árnyalóinak betöltéséhez újra kell indítani a játékot. A folyamatban lévő "
-        u"verseny elvész. Újraindítás most?",
-        u"Il gioco deve essere riavviato per caricare gli shader di questi effetti. Una gara in "
-        u"corso andrà persa. Riavviare ora?",
-        u"エフェクトのシェーダーを読み込むため、ゲームの再起動が必要です。進行中のレースは失われます。再起動しますか?",
-        u"이 효과를 불러오려면 게임을 다시 시작해야 합니다. 진행 중인 레이스는 사라집니다. 지금 "
-        u"다시 시작하시겠습니까?",
-        u"Aby wczytać shadery tych efektów, trzeba ponownie uruchomić grę. Trwający wyścig "
-        u"zostanie utracony. Uruchomić teraz?",
-        u"Чтобы загрузить шейдеры этих эффектов, нужно перезапустить игру. Текущая гонка будет "
-        u"потеряна. Перезапустить сейчас?",
-        u"需要重新启动游戏以加载这些效果的着色器。正在进行的比赛将会丢失。现在重新启动吗?",
-        u"需要重新啟動遊戲以載入這些效果的著色器。進行中的比賽將會遺失。現在重新啟動嗎？"};
+        u"Hra se musí restartovat, aby se načetly shadery těchto efektů. Restartovat nyní?",
+        u"Das Spiel muss neu gestartet werden, um die Shader dieser Effekte zu laden. Jetzt neu starten?",
+        u"The game must restart to load the shaders of these effects. Restart now?",
+        u"El juego debe reiniciarse para cargar los shaders de estos efectos. ¿Reiniciar ahora?",
+        u"Le jeu doit redémarrer pour charger les shaders de ces effets. Redémarrer maintenant ?",
+        u"Az effektek árnyalóinak betöltéséhez újra kell indítani a játékot. Újraindítás most?",
+        u"Il gioco deve essere riavviato per caricare gli shader di questi effetti. Riavviare ora?",
+        u"エフェクトのシェーダーはゲームのリブート後に読み込まれます。今すぐリブートしますか?",
+        u"이 효과를 불러오려면 게임을 다시 시작해야 합니다. 지금 다시 시작하시겠습니까?",
+        u"Aby wczytać shadery tych efektów, trzeba ponownie uruchomić grę. Uruchomić teraz?",
+        u"Чтобы загрузить шейдеры этих эффектов, нужно перезапустить игру. Перезапустить сейчас?",
+        u"需要重新启动游戏以加载这些效果的着色器。现在重新启动吗?",
+        u"必須重新啟動遊戲以載入這些效果的著色器。現在重新啟動嗎？"};
+    return kMessage[lang];
+  }
+  // None of these restarts' texts says a race in progress is lost (Tazz, 01/01/2027: « les gens sont pas bêtes »).
+  // Every character in the menus' fonts and in the race's, which has fewer (loc/*/fonts/game_font.dat): Japanese
+  // without 必要, Chinese without 译 and 編譯, Korean as above.
+  if (t == kScaleRestart) {
+    static constexpr const char16_t* kMessage[kLangCount] = {
+        u"Toto nastavení vyžaduje restart hry. Může být nutné znovu předkompilovat shadery. Restartovat nyní?",
+        u"Diese Einstellung erfordert einen Neustart des Spiels. Die Shader müssen eventuell neu "
+        u"vorkompiliert werden. Jetzt neu starten?",
+        u"This setting requires restarting the game. The shaders may need to be precompiled again. Restart "
+        u"now?",
+        u"Este ajuste requiere reiniciar el juego. Puede que haya que volver a precompilar los shaders. "
+        u"¿Reiniciar ahora?",
+        u"Ce réglage nécessite de redémarrer le jeu. Une nouvelle précompilation des shaders peut être "
+        u"nécessaire. Redémarrer maintenant ?",
+        u"Ehhez a beállításhoz újra kell indítani a játékot. Szükség lehet az árnyalók újbóli előkészítésére. "
+        u"Újraindítás most?",
+        u"Questa impostazione richiede il riavvio del gioco. Potrebbe essere necessaria una nuova "
+        u"precompilazione degli shader. Riavviare ora?",
+        u"この設定はゲームのリブート後に有効になります。シェーダーの再コンパイルが行われる場合があります。今すぐリブートしますか?",
+        u"이 설정을 적용하려면 게임을 다시 시작해야 합니다. 그래픽 데이터를 다시 준비해야 할 수도 있습니다. 지금 다시 시작하시겠습니까?",
+        u"To ustawienie wymaga ponownego uruchomienia gry. Może być konieczna ponowna prekompilacja shaderów. "
+        u"Uruchomić ponownie teraz?",
+        u"Для этого параметра нужно перезапустить игру. Может потребоваться новая предкомпиляция шейдеров. "
+        u"Перезапустить сейчас?",
+        u"此设置需要重新启动游戏。可能需要重新准备着色器。现在重新启动吗?",
+        u"此設定必須重新啟動遊戲才能生效。著色器可能必須重新準備。現在重新啟動嗎？"};
     return kMessage[lang];
   }
   if (t == kUpscalerXess) return u"INTEL XESS";
@@ -1778,7 +1853,7 @@ const char16_t* TextIn(Lang lang, Text t) {
   if (t == kDlss5Light) {
     static constexpr const char16_t* kName[kLangCount] = {
         u"LEHKÝ", u"LEICHT", u"LIGHT", u"LIGERO", u"LÉGER",  u"KÖNNYŰ", u"LEGGERO",
-        u"軽量",  u"경량",   u"LEKKI", u"ЛЕГКИЙ", u"轻量", u"輕量"};
+        u"軽量",  u"경량",   u"LEKKI", u"ЛЕГКИЙ", u"轻量", u"精簡"};
     return kName[lang];
   }
   if (t == kDlss5Full) {
@@ -1803,7 +1878,7 @@ const char16_t* TextIn(Lang lang, Text t) {
     static constexpr const char16_t* kName[kLangCount] = {
         u"VYLEPŠENÝ DAV",      u"VERBESSERTES PUBLIKUM", u"ENHANCED CROWD",
         u"MULTITUD MEJORADA",  u"FOULE AMÉLIORÉE",       u"JAVÍTOTT KÖZÖNSÉG",
-        u"FOLLA MIGLIORATA",   u"高品質なギャラリー",    u"향상된 관중",
+        u"FOLLA MIGLIORATA",   u"高画質ギャラリー",    u"향상된 관중",
         u"ULEPSZONY TŁUM",     u"УЛУЧШЕННАЯ ТОЛПА",      u"增强人群",
         u"增強人群"};
     return kName[lang];
@@ -1815,7 +1890,7 @@ const char16_t* TextIn(Lang lang, Text t) {
         u"HALO DE LOS FAROS",   u"HALO DES PHARES",     u"FÉNYSZÓRÓK FÉNYE",
         u"ALONE DEI FARI",      u"ヘッドライトのフレア", u"헤드라이트 플레어",
         u"BLASK REFLEKTORÓW",   u"ОРЕОЛ ФАР",           u"车灯光晕",
-        u"車燈光環"};
+        u"車輛光環"};
     return kName[lang];
   }
   if (t == kFlareMedium) {
@@ -2360,6 +2435,12 @@ std::string PageScript(Page page, const Values& values) {
     }
     s += "  GUI.restart_title = " + Id(kRestartTitle) + "\n";
     s += "  GUI.restart_message = " + Id(kRestartMessage) + "\n";
+    // Local change (01/01/2027, Tazz): the launcher keeps the shaders of each render scale apart: one not used yet has
+    // them all to prepare.
+    const bool shaders = REXCVAR_GET(pgr4_menu_scale_shaders);
+    if (shaders) s += "  GUI.scale_message = " + Id(kScaleRestart) + "\n";
+    REXLOG_INFO("PGR4 menu: a render scale changed asks for the restart {} the shaders' sentence "
+                "(pgr4_menu_scale_shaders {})", shaders ? "with" : "without", shaders);
   }
   // Local change (29/12/2026): the volumetric effects' shaders: the launcher prepares them at each
   // start when its own choice is on (pgr4_native_volumetric_effects, which the running game never
@@ -2493,10 +2574,12 @@ function PN_AskRestart()
      (GUI.aspect_start == nil or UIButtons.GetSelection(GUI.aspect_ID) == GUI.aspect_start) then
     return false
   end
+  local message = GUI.restart_message
+  if GUI.scale_message ~= nil and UIButtons.GetSelection(GUI.scale_ID) ~= GUI.scale_start then message = GUI.scale_message end
   CustomPopup.Data["PGR4_RESTART"] = {
     darken = true,
     title_text_ID = GUI.restart_title,
-    message_text_ID = GUI.restart_message,
+    message_text_ID = message,
     next_text_ID = UIText.IDS_YES_A,
     back_text_ID = UIText.IDS_NO_B,
     next_screen = "Intro\\PX_" .. PN_Digits() .. ".lua",
@@ -2944,6 +3027,8 @@ Lang g_lang = kEn;
 // The last script the find hook was asked for.
 std::string g_last_screen;
 std::atomic<bool> g_in_game_screen{false};  // the last screen was a race's (InGame\...)
+std::atomic<bool> g_driving_screen{false};  // ... one where the vehicle is driven (local change, 30/12/2026)
+std::atomic<bool> g_title_screen{false};    // the last screen was the title's (Intro\StartScreen.lua)
 // The last screen shows a race, the garage (InGame\GarageHUD.lua), a replay or the photo mode
 // over them: where the GTAO applies (pgr4-native scene_effects.cpp).
 std::atomic<bool> g_gtao_screen{false};
@@ -3026,6 +3111,12 @@ std::string WrapGameScript(PPCContext& ctx, uint8_t* base, const std::string& na
   return s;
 }
 
+// Local change (29/12/2026, issue 64): a controller that starts from the title screen without a
+// profile takes player 1's place first (pgr4_profile.cpp, pgr4_pad_takes_place), then its press goes
+// on. Asked through PhotoMode.EnumeratePhotos(what, kPlaceKind, pad) (its hook below).
+constexpr double kPlaceKind = 92.0;
+double Pgr4PadPlace(double what, double pad);  // pgr4_profile.cpp
+
 std::string StartScreenQuit(PPCContext& ctx, uint8_t* base, const std::string& name) {
   std::string s = WrapGameScript(ctx, base, name, R"lua(
 CustomPopup.Data["PGR4_QUIT_GAME"] = {
@@ -3036,8 +3127,12 @@ CustomPopup.Data["PGR4_QUIT_GAME"] = {
   back_text_ID = UIText.IDS_NO_B,
   next_screen = "Intro\\PGR4_Quit.lua",
 }
+local function pgr4_place(what, pad)
+  return PhotoMode.EnumeratePhotos(what, )lua" + std::to_string(int(kPlaceKind)) + R"lua(, pad)
+end
 local pgr4_init = Init
 function Init()
+  pgr4_place(2, 0)
   pgr4_init()
   SetupInfoText()lua" + Id(kQuitHint) + R"lua(, 1.0, false)
   SetupInfoText()lua" + Id(kVersionTag) + R"lua(, 1.0, true)
@@ -3048,7 +3143,24 @@ function MessageUpdate(message, a, b, c, d)
     SetupCustomPopup("PGR4_QUIT_GAME")
     return
   end
+  -- A controller without a profile: its place first, the press after (FrameUpdate).
+  if message == "BUTTON_NEXT" and a ~= 0 and Profile.NeedToBlag(a) == true and pgr4_place(1, a) == 1 then
+    return false
+  end
   return pgr4_message_update(message, a, b, c, d)
+end
+local pgr4_frame_update = FrameUpdate
+function FrameUpdate(t)
+  local pad = pgr4_place(0, 0)
+  if pad >= 0 and UIScreen.IsPopupActive() == false then
+    if pad >= 10 then
+      MessageUpdate("BUTTON_NEXT", pad - 10, 0, 0, 0)
+    else
+      pgr4_message_update("BUTTON_NEXT", pad, 0, 0, 0)
+    end
+    return
+  end
+  return pgr4_frame_update(t)
 end
 )lua");
   if (!s.empty()) REXLOG_INFO("PGR4 menu: the title screen with B to quit");
@@ -3062,13 +3174,33 @@ end
 // around the controller's picture at GUI.button_positions (1 left stick, 7 d-pad, ...), set for
 // the Xbox 360 controller, whose left stick is above its d-pad. The DualSense's d-pad is above
 // its left stick: those two places swapped. The picture is textures\playstation's.
-std::string ControllersPlayStation(PPCContext& ctx, uint8_t* base, const std::string& name) {
-  return WrapGameScript(ctx, base, name, R"lua(
+// Local change (01/01/2027): with the stunt on the left stick's click (src/pgr4_pad_taunt.cpp), its
+// label under the left stick's, as far as the game sets its own two by two (LB at 123, LT at 143).
+std::string ControllersScreen(PPCContext& ctx, uint8_t* base, const std::string& name, bool playstation,
+                              bool click) {
+  std::string lua;
+  if (playstation) {
+    lua += R"lua(
 if GUI ~= nil and GUI.button_positions ~= nil then
   local p = GUI.button_positions
   p[1], p[7] = p[7], p[1]
 end
-)lua");
+)lua";
+  }
+  if (click) {
+    lua += R"lua(
+local pgr4_init = Init
+function Init()
+  pgr4_init()
+  local stick, label = GUI.button_positions[1], GUI.controller_button
+  label.text, label.justify = )lua" +
+           std::to_string(kTauntClick) + R"lua(, GUI.button_justify[1]
+  label.x, label.y = stick.x, stick.y - 60 + 20
+  UIButtons.AddButton(label)
+end
+)lua";
+  }
+  return WrapGameScript(ctx, base, name, lua);
 }
 
 // The career's garage choice (CareerMode\Garage.lua) with --pgr4_unlock_all: its Init makes the
@@ -3344,6 +3476,26 @@ end
 )lua";
 }
 
+// Local change (30/12/2026, Tazz: « un choix pour afficher ce compteur en vue cockpit », « là où on trouve les
+// vibrations », « au-dessus de CARTE »): the race pause's OPTIONS have the cockpit's gauge (pgr4_hooks.cpp,
+// pgr4_cockpit_gauge) between the game's SPEEDO HUD and its MAP, the last of its rows and there in every race
+// (map_exist), one options_cr lower; OFF or ON as the game's own, saved by A through
+// PhotoMode.EnumeratePhotos(value, kind). Under it its size, in percents of the bumper view's (Tazz, the same day: « de
+// 50 à 100 % par tranche de 5 % »), then its place, the middle or the right (« centre ou droite, et centre par défaut »),
+// but in split screen, whose gauge is another one, never reduced nor moved.
+REXCVAR_DECLARE(bool, pgr4_cockpit_gauge);
+REXCVAR_DECLARE(double, pgr4_cockpit_gauge_size);
+void Pgr4SetCockpitGauge(bool on);
+REXCVAR_DECLARE(bool, pgr4_cockpit_gauge_right);
+void Pgr4SetCockpitGaugeSize(int percent);
+void Pgr4SetCockpitGaugeRight(bool right);
+int32_t Pgr4NumViewports();  // src/pgr4_hooks.cpp
+void Pgr4SplitLayoutDue(bool due);  // src/pgr4_hooks.cpp: a loading screen shown
+int CockpitGaugePercent() {  // the row's nearest to the setting
+  const double size = REXCVAR_GET(pgr4_cockpit_gauge_size);
+  return int(std::lround(std::clamp(size > 0.0 ? size : 1.0, 0.5, 1.0) * 20.0)) * 5;
+}
+constexpr double kCockpitGaugeKind = 90.0;
 // Ingame\IngameOptions.lua, the race pause's OPTIONS (Screens_InGame_IngameOptions: its rows,
 // each there or not by race, made by SetupVariableSpinner(text, y, 320, x) at y + options_cr
 // each inside GUI.effects_scroll_group, put in GUI.options_ID[GUI.maxOption] (from 1) with
@@ -3362,6 +3514,27 @@ end
 // pad, sub_8230FE08) and handing DUALSENSE EFFECTS' value over, after the game's own save.
 // DUALSENSE EFFECTS not open (AdaptiveRowLua), the last row: DOWN stops on the one above it.
 std::string PauseOptionsLua() {
+  const bool size_row = Pgr4NumViewports() < 2;
+  std::string size_items;
+  for (int i = kCockpitGauge100 - kCockpitGauge50; size_row && i >= 0; --i)  // RIGHT goes to the item added before
+    size_items += "      UIButtons.AddItem(id, " + std::to_string(50 + 5 * i) + ", " + Id(Text(kCockpitGauge50 + i)) +
+                  ", false)\n";
+  if (size_row)
+    size_items = "      id = spinner(" + Id(kCockpitGaugeSizeRow) + ", y, a, b, c)\n" + size_items +
+                 "      UIButtons.SetSelection(id, " + std::to_string(CockpitGaugePercent()) + R"lua()
+      GUI.options_ID[GUI.maxOption] = id
+      GUI.maxOption = GUI.maxOption + 1
+      GUI.pgr4_cockpit_size_ID = id
+      y = y + UIGlobals.options_cr
+      id = spinner()lua" + Id(kCockpitGaugePlaceRow) + R"lua(, y, a, b, c)
+      UIButtons.AddItem(id, 3, )lua" + Id(kCockpitGaugeRight) + R"lua(, false)
+      UIButtons.AddItem(id, 2, )lua" + Id(kCockpitGaugeMiddle) + R"lua(, false)
+      UIButtons.SetSelection(id, )lua" + (REXCVAR_GET(pgr4_cockpit_gauge_right) ? "3" : "2") + R"lua()
+      GUI.options_ID[GUI.maxOption] = id
+      GUI.maxOption = GUI.maxOption + 1
+      GUI.pgr4_cockpit_place_ID = id
+      y = y + UIGlobals.options_cr
+)lua";
   const std::string vib_items = "        UIButtons.AddItem(id, 2, " + Id(kVibOriginal) +
                                 ", false)\n        UIButtons.AddItem(id, 1, " + Id(kVibEnhanced) +
                                 ", false)\n";
@@ -3378,7 +3551,7 @@ end
 local pgr4_pause_init = Init
 function Init()
   local spinner, group_end, scroll = SetupVariableSpinner, SetupGroupEnd, SetupFrameScrollBar
-  local extra = 2
+  local extra = )lua" + std::string(size_row ? "5" : "3") + R"lua(
   local last_y, last_a, last_b, last_c, added = nil, nil, nil, nil, false
   SetupFrameScrollBar = function(frame, flag, size, ...)
     if type(size) == "number" and size > 0 and type(frame) == "table" and frame.height ~= nil then
@@ -3389,6 +3562,16 @@ function Init()
     return scroll(frame, flag, size, ...)
   end
   SetupVariableSpinner = function(text, y, a, b, c)
+    if text == UIText.IDS_MAP then
+      local id = spinner()lua" + Id(kCockpitGaugeRow) + R"lua(, y, a, b, c)
+      UIButtons.AddItem(id, 0, UIText.IDS_OFF, false)
+      UIButtons.AddItem(id, 1, UIText.IDS_ON, false)
+      UIButtons.SetSelection(id, )lua" + (REXCVAR_GET(pgr4_cockpit_gauge) ? "1" : "0") + R"lua()
+      GUI.options_ID[GUI.maxOption] = id
+      GUI.maxOption = GUI.maxOption + 1
+      GUI.pgr4_cockpit_ID = id
+      y = y + UIGlobals.options_cr
+)lua" + size_items + R"lua(    end
     last_y, last_a, last_b, last_c = y, a, b, c
     return spinner(text, y, a, b, c)
   end
@@ -3428,6 +3611,18 @@ function MessageUpdate(msg, ...)
   local saving = msg == "BUTTON_A" and GUI.finished ~= true
   local r = pgr4_pause_message(msg, ...)
   if saving then
+    if GUI.pgr4_cockpit_ID ~= nil then
+      PhotoMode.EnumeratePhotos(UIButtons.GetSelection(GUI.pgr4_cockpit_ID), )lua" +
+         std::to_string(int(kCockpitGaugeKind)) + R"lua(, 0, 0)
+    end
+    if GUI.pgr4_cockpit_size_ID ~= nil then
+      PhotoMode.EnumeratePhotos(UIButtons.GetSelection(GUI.pgr4_cockpit_size_ID), )lua" +
+         std::to_string(int(kCockpitGaugeKind)) + R"lua(, 0, 0)
+    end
+    if GUI.pgr4_cockpit_place_ID ~= nil then
+      PhotoMode.EnumeratePhotos(UIButtons.GetSelection(GUI.pgr4_cockpit_place_ID), )lua" +
+         std::to_string(int(kCockpitGaugeKind)) + R"lua(, 0, 0)
+    end
     if GUI.pgr4_vibration_ID ~= nil then
       Profile.SetOptionsVars({Vibration = UIButtons.GetSelection(GUI.pgr4_vibration_ID)})
       Profile.ChangeControllerRumble()
@@ -4249,7 +4444,8 @@ end
 // at SCREEN_RIGHT - 64 for every viewport (HudHelper pc 448-450), bank_y at the view's top + 32;
 // with the side by side HUD, the bank at its half's right edge - 66 (the same 682 for player 2).
 std::string HudHelperSideBySide(PPCContext& ctx, uint8_t* base, const std::string& name) {
-  return WrapGameScript(ctx, base, name, R"lua(
+  // Local change (30/12/2026): the stars' own places are made from the screen's edges as this script is run.
+  return WrapGameScript(ctx, base, name, Pgr4HudEdgesAfter(false) + R"lua(
 local pgr4_adjust = AdjustPositionAndSizeForViewports
 if pgr4_adjust ~= nil then
   function AdjustPositionAndSizeForViewports(vd, item, ...)
@@ -4262,7 +4458,7 @@ if pgr4_adjust ~= nil then
     return result
   end
 end
-)lua");
+)lua", Pgr4HudEdgesBefore());
 }
 // The game's window: its process's visible top-level window, else null.
 HWND GameWindow() {
@@ -4283,6 +4479,7 @@ HWND GameWindow() {
 void CloseGameWindow() {
   if (HWND hwnd = GameWindow()) PostMessageW(hwnd, WM_CLOSE, 0, 0);
 }
+void Pgr4CloseWindow() { CloseGameWindow(); }
 // The game's window in front (src/pgr4_app.h, once it is made): the launcher that started the game
 // allowed it (AllowSetForegroundWindow) before closing.
 void Pgr4BringWindowToFront() {
@@ -4304,6 +4501,9 @@ REXCVAR_DEFINE_BOOL(pgr4_menu_volumetric_always, true, "PGR4",
                     "has not prepared their shaders (pgr4_native_volumetric_effects off as the "
                     "game started), the game asks to restart (off: the row only with the "
                     "launcher's choice on)");
+REXCVAR_DEFINE_BOOL(pgr4_menu_scale_shaders, true, "PGR4",
+                    "DISPLAY's question on a render scale changed says too that the shaders may need to be "
+                    "precompiled again (off: the restart alone); read each time the page opens");
 REXCVAR_DEFINE_BOOL(pgr4_signout_title_from_update, true, "PGR4",
                     "Player 2's sign-out goes on to the title screen from GUIBank's GlobalUpdate, "
                     "as the game does on a profile change (off: from Intro\\PGR4_SignOut2.lua's "
@@ -4797,7 +4997,14 @@ std::vector<uint32_t> Pgr4AchievementsListed() {
 bool Pgr4AchievementOf(uint32_t id, int language, std::u16string& name, uint32_t& image) {
   const AchEntry* const a = AchAny(id);
   if (!a) return false;
-  name = AchTexts(Lang(std::clamp(language, 0, int(kLangCount) - 1)), *a).name;
+  const Lang lang = Lang(std::clamp(language, 0, int(kLangCount) - 1));
+  name = AchTexts(lang, *a).name;
+  // Local change (31/12/2026): a race has the small font alone (loc\<language>\fonts\game_font.dat, kAchMissing is of
+  // the menus' larger one). Of its characters the traditional Chinese names lack these, 8 of the 50: in English, as
+  // AchTexts does. The Japanese, Korean and simplified Chinese ones lack none (work\police_course\liste.md).
+  constexpr std::u16string_view kRaceMissing = u"霸王冠軍覺鬼斧工今敵";
+  if (lang == kTc && name.find_first_of(kRaceMissing) != std::u16string::npos)
+    name = AchClean(lang, Utf8To16(a->label[1]));
   image = a->image_id;
   return true;
 }
@@ -5451,8 +5658,10 @@ REX_HOOK_RAW(sub_82883CC0) {
   g_script.clear();
   g_script_pos = 0;
   if (Pgr4PcTestScript(base, name, &g_script)) return;  // local change (29/12/2026): the PC's test
+  if (Pgr4WheelSetupScript(base, name, &g_script)) return;  // local change (30/12/2026): the wheel's setting
   // Local change (27/12/2026): the online mode, before the screen's Init.
   const bool online_there = Pgr4OnlineScreen(ctx, base, name);
+  Pgr4WheelTrackScreen(name);  // local change (01/01/2027): the wheel's test track from the options, left
   if (const std::string dir = REXCVAR_GET(pgr4_script_dump_dir); !dir.empty()) {
     std::string file = name;
     for (char& c : file)
@@ -5504,6 +5713,13 @@ REX_HOOK_RAW(sub_82883CC0) {
       const std::string_view rest = std::string_view(lower).substr(kScreens.size());
       if (rest.find('\\') != std::string_view::npos && rest.rfind("shared\\", 0) != 0) {
         g_in_game_screen = rest.rfind("ingame\\", 0) == 0;
+        // The countdown, the rolling start and the race: the only ones that ask for the race's keys
+        // (BUTTON_NEXT_CAMERA, BUTTON_CAR_NAMES: HUD.lua alone) or lead to it.
+        g_driving_screen = rest == "ingame\\hud.lua" || rest == "ingame\\321go.lua" || rest == "ingame\\rollingstart.lua";
+        // The race's HUD; and the wait for the others before it, which shows its lights.
+        Pgr4HudScreen(g_driving_screen || rest == "ingame\\waitingforothers.lua");
+        Pgr4SplitLayoutDue(rest.starts_with("loading\\"));
+        g_title_screen = rest == "intro\\startscreen.lua";
         constexpr std::string_view kSceneScreens[] = {
             "replay\\watchreplay.lua", "photomode\\photomode.lua", "photomode\\photoeffects.lua",
             "photomode\\savephoto.lua", "photomode\\uploadphoto.lua"};
@@ -5540,8 +5756,21 @@ REX_HOOK_RAW(sub_82883CC0) {
       return;
     }
   }
-  if (EndsWithNoCase(name, "Options\\Controllers.lua") && rex::input::PlayStationLayout()) {
-    if (std::string script = ControllersPlayStation(ctx, base, name); !script.empty()) {
+  // Local change (01/01/2027, Tazz: « quand le jeu est lancé avec un volant connecté, il faut que le menu options / manette
+  // s'appelle steering wheel, et que quand on valide il charge notre circuit d'essai »): src/pgr4_wheel_setup.cpp.
+  if (EndsWithNoCase(name, "Options\\MainMenu.lua") && Pgr4WheelLine(base)) {
+    if (std::string script = WrapGameScript(ctx, base, name, Pgr4WheelLineLua()); !script.empty()) {
+      g_script = std::move(script);
+      return;
+    }
+  }
+  if (EndsWithNoCase(name, "Options\\Controllers.lua") && Pgr4WheelTrackScript(base, &g_script)) return;
+  if (const bool click = Pgr4PadTauntShown(base);
+      EndsWithNoCase(name, "Options\\Controllers.lua") && (rex::input::PlayStationLayout() || click)) {
+    if (std::string script = ControllersScreen(ctx, base, name, rex::input::PlayStationLayout(), click);
+        !script.empty()) {
+      REXLOG_INFO("PGR4 menu: the controls' screen{}{}", rex::input::PlayStationLayout() ? ", a PlayStation controller's" : "",
+                  click ? ", the stunt on the left stick's click" : "");
       g_script = std::move(script);
       return;
     }
@@ -5741,7 +5970,9 @@ function EndLoop(a) return true end
       return;
     }
   }
+  Pgr4KeepWheelGears();  // local change (30/12/2026): what is left to write of the test track's gears
   if (EndsWithNoCase(name, "Intro\\MainMenu.lua")) {
+    Pgr4GiveWheelGears(base);
     if (const std::string line = Pgr4FriendsMainMenuLua(); !line.empty()) {
       if (std::string script = WrapGameScript(ctx, base, name, line); !script.empty()) {
         g_script = std::move(script);
@@ -5799,13 +6030,25 @@ end
   if (EndsWithNoCase(name, "Screens\\GUIBank.lua")) {
     if (std::string script = GuiBankLostHost(ctx, base, name); !script.empty()) {
       g_script = std::move(script) + HudSideBySideLua() +  // local change (25/11/2026)
-                 Pgr4FriendsNoticeLua();                    // local change (27/12/2026)
+                 Pgr4HudFrameLua() +                        // local change (30/12/2026): after the halves'
+                 "\ndo\n" + Pgr4LoadingLua() + "end\n" +     // local change (01/01/2027)
+                 Pgr4FriendsNoticeLua() +                   // local change (27/12/2026)
+                 Pgr4WheelSetupLua();                       // local change (30/12/2026)
       return;
     }
   }
   // Local change (25/11/2026): the side by side HUD's kudos stars (HudHelperSideBySide).
   if (EndsWithNoCase(name, "Screens\\HudHelper.lua")) {
     if (std::string script = HudHelperSideBySide(ctx, base, name); !script.empty()) {
+      g_script = std::move(script);
+      return;
+    }
+  }
+  // Local change (30/12/2026): the start's screens, at the edges of a frame that is not 16:9 (pgr4_hud_frame.h).
+  if (Pgr4HudIsWhole() &&
+      (EndsWithNoCase(name, "Ingame\\321Go.lua") || EndsWithNoCase(name, "Ingame\\RollingStart.lua"))) {
+    if (std::string script = WrapGameScript(ctx, base, name, Pgr4HudEdgesAfter(true), Pgr4HudEdgesBefore());
+        !script.empty()) {
       g_script = std::move(script);
       return;
     }
@@ -6015,6 +6258,24 @@ uint32_t OnlineTextFor(const uint8_t* base, uint32_t asked) {
 constexpr uint32_t kIdsLeaveParty = 0x9F64F2BC;
 constexpr uint32_t kLeavePartyChars = 128;  // 61 at most (German)
 uint32_t g_leave_party_text = 0;            // in guest memory
+// Local change (01/01/2027): the game's IDS_TAUNT with its own icon of the left stick's click, as the
+// controls' screen has the sticks' (the icon after the text: sub_8259A4F8, LEFT_STICK).
+constexpr uint32_t kIdsTaunt = 0xD6C8F821;
+constexpr uint32_t kTauntChars = 128;  // 22 at most, its icon 9
+uint32_t g_taunt_text = 0;             // in guest memory
+uint32_t TauntText(uint8_t* base, uint32_t game) {
+  std::u16string text = ReadGuestText(base, game, kTauntChars - 16);
+  text += u" ~~{L3}~~";
+  std::lock_guard<std::mutex> lock(g_text_mutex);
+  if (!g_taunt_text) g_taunt_text = rex::system::kernel_memory()->SystemHeapAlloc(kTauntChars * 2);
+  if (!g_taunt_text) return game;
+  for (size_t i = 0; i <= text.size(); ++i) {
+    const char16_t c = i < text.size() ? text[i] : u'\0';
+    base[g_taunt_text + 2 * i] = uint8_t(c >> 8);
+    base[g_taunt_text + 2 * i + 1] = uint8_t(c & 0xFF);
+  }
+  return g_taunt_text;
+}
 uint32_t g_leave_party_said = 0;            // the text last told to the log
 uint32_t LeavePartyText(uint8_t* base, uint32_t game) {
   constexpr std::u16string_view kBreak = u"~~/n~~";
@@ -6056,6 +6317,7 @@ REX_HOOK_RAW(sub_8289B1D0) {
     ctx.r3.u64 = LevelNameText(ctx, base, asked - kLevelNameBase);
     return;
   }
+  const bool wheel_setup = Pgr4WheelSetupHasText(asked);  // local change (30/12/2026)
   if (Pgr4RadiosHasText(asked)) {  // local change (28/12/2026): the player's own radios
     ctx.r3.u64 = Pgr4RadiosText(base, asked);
     return;
@@ -6077,6 +6339,12 @@ REX_HOOK_RAW(sub_8289B1D0) {
       base[t.guest + 2 * i + 1] = uint8_t(c & 0xFF);
     }
     ctx.r3.u64 = t.guest;
+    return;
+  }
+  if (asked == kTauntClick) {  // local change (01/01/2027)
+    ctx.r4.u64 = kIdsTaunt;
+    __imp__sub_8289B1D0(ctx, base);
+    ctx.r3.u64 = TauntText(base, ctx.r3.u32);
     return;
   }
   // Local change (27/12/2026): another of the game's own texts, which says what happened online. Those
@@ -6106,7 +6374,7 @@ REX_HOOK_RAW(sub_8289B1D0) {
   // found the same way.
   const bool achievement = id >= kAchBase && id < kAchBase + kAchIds;
   const bool friends = Pgr4FriendsHasText(id);  // local change (27/12/2026)
-  if ((id >= kTextBase && id < kTextBase + kTextCount) || achievement || friends) {
+  if ((id >= kTextBase && id < kTextBase + kTextCount) || achievement || friends || wheel_setup) {
     const uint64_t locmgr = ctx.r3.u64;
     ctx.r4.u64 = kIdsGraphicsText;
     __imp__sub_8289B1D0(ctx, base);
@@ -6133,7 +6401,8 @@ REX_HOOK_RAW(sub_8289B1D0) {
       }
       if (g_lang != before) REXLOG_INFO("PGR4 menu: page language {}", uint32_t(g_lang));
     }
-    if (const uint32_t addr = friends       ? Pgr4FriendsText(base, id, g_lang)
+    if (const uint32_t addr = wheel_setup   ? Pgr4WheelSetupText(base, id, g_lang)
+                              : friends     ? Pgr4FriendsText(base, id, g_lang)
                               : achievement ? AchGuestText(g_lang, id - kAchBase)
                                           : GuestText(g_lang, Text(id - kTextBase))) {
       ctx.r3.u64 = addr;
@@ -6312,6 +6581,7 @@ REX_HOOK_RAW(sub_825DEF08) {
     const uint32_t L = ctx.r3.u32;
     const double answer = Pgr4FriendsCall(base, LuaNumber(ctx, base, L, 1), LuaNumber(ctx, base, L, 3));
     Pgr4DrawAchievementPicture(ctx, base);  // local change (29/12/2026): the notice just put up may ask for one
+    Pgr4DrawDeviceSigns(ctx, base);         // local change (01/01/2027): the friends' window, for its players
     const uint32_t top = LoadBe32(base, L + 8);
     uint64_t bits;
     std::memcpy(&bits, &answer, 8);
@@ -6320,6 +6590,33 @@ REX_HOOK_RAW(sub_825DEF08) {
     StoreBe32(base, top + 8, 3);  // LUA_TNUMBER
     StoreBe32(base, L + 8, top + 16);
     ctx.r3.u64 = 1;
+    return;
+  }
+  // Local change (29/12/2026, issue 64): the title screen's questions (StartScreenQuit); and (30/12/2026) those
+  // of the window a wheel is set in (src/pgr4_wheel_setup.cpp).
+  const bool wheel_setup = LuaNumber(ctx, base, ctx.r3.u32, 2) == kWheelSetupKind;
+  if (wheel_setup || LuaNumber(ctx, base, ctx.r3.u32, 2) == kPlaceKind) {
+    const uint32_t L = ctx.r3.u32;
+    const double what = LuaNumber(ctx, base, L, 1), with = LuaNumber(ctx, base, L, 3);
+    const double answer = wheel_setup ? Pgr4WheelSetupCall(base, what, with, g_lang) : Pgr4PadPlace(what, with);
+    const uint32_t top = LoadBe32(base, L + 8);
+    uint64_t bits;
+    std::memcpy(&bits, &answer, 8);
+    StoreBe32(base, top, uint32_t(bits >> 32));
+    StoreBe32(base, top + 4, uint32_t(bits));
+    StoreBe32(base, top + 8, 3);  // LUA_TNUMBER
+    StoreBe32(base, L + 8, top + 16);
+    ctx.r3.u64 = 1;
+    return;
+  }
+  // Local change (30/12/2026): the cockpit's gauge rows' save (PauseOptionsLua): 0 or 1, its place, 2 or 3
+  // (the right), or its size in percents.
+  if (LuaNumber(ctx, base, ctx.r3.u32, 2) == kCockpitGaugeKind) {
+    const double on = LuaNumber(ctx, base, ctx.r3.u32, 1);
+    if (on == 0.0 || on == 1.0) Pgr4SetCockpitGauge(on == 1.0);
+    if (on == 2.0 || on == 3.0) Pgr4SetCockpitGaugeRight(on == 3.0);
+    if (on >= 50.0 && on <= 100.0) Pgr4SetCockpitGaugeSize(int(on));
+    ctx.r3.u64 = 0;
     return;
   }
   // Local change (04/12/2026): the DUALSENSE EFFECTS rows' save (AdaptiveGeneralLua,
@@ -6540,6 +6837,16 @@ REX_HOOK_RAW(sub_82894880) {
   StoreBe32(base, slot + 4, uint32_t(bits));
 }
 
+// Local change (29/12/2026, issue 64): Profile.Blag(pad) (sub_825E1EB8), the game going on without a
+// profile for this controller (nothing saved, no online mode): said in the log, nothing changed.
+REX_EXTERN(__imp__sub_825E1EB8);
+REX_HOOK_RAW(sub_825E1EB8) {
+  const double pad = LuaNumber(ctx, base, ctx.r3.u32, 1);
+  REXLOG_INFO("PGR4 profile: controller {:.0f} goes on without a profile, at {}", pad + 1.0,
+              g_last_screen);
+  __imp__sub_825E1EB8(ctx, base);
+}
+
 // table.getn(t) (sub_82521A00): its count pushed. While the pause menu sizes its frame, two more
 // (PC DISPLAY, PC GRAPHICS) when it has more than CONTINUE and QUIT (every list but that one has OPTIONS).
 REX_EXTERN(__imp__sub_82521A00);
@@ -6619,6 +6926,8 @@ REX_HOOK_RAW(sub_828941C8) {
 
 // Whether the screen shown is a race's (Ingame\...).
 bool Pgr4InGameScreen() { return g_in_game_screen; }
+bool Pgr4DrivingScreen() { return g_driving_screen; }  // local change (30/12/2026): src/pgr4_wheel.cpp
+bool Pgr4TitleScreen() { return g_title_screen; }
 bool Pgr4GtaoScreen() { return g_gtao_screen; }
 
 // ---------------------------------------------------------------------------------------------

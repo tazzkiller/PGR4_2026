@@ -7,6 +7,7 @@
 #include <fmt/format.h>
 #include <rex/filesystem.h>
 #include <rex/cvar.h>
+#include <rex/input/flags.h>
 #include <rex/logging.h>
 #include <rex/runtime.h>
 #include <rex/system/kernel_state.h>
@@ -31,8 +32,12 @@
 #include <thread>
 #include <vector>
 
+#include "pgr4_device_signs.h"
+#include "pgr4_key_icons.h"
 #include "pgr4_online_friends.h"
 #include "pgr4_online_sessions.h"
+#include "pgr4_wheel_menus.h"  // a controller and the keyboard beside a wheel
+#include "pgr4_wheel_setup.h"  // ... and its test track from the options
 
 REXCVAR_DEFINE_STRING(pgr4_profile_name, "", "PGR4",
                       "The player's gamertag (1 to 15 letters, digits or spaces, starting with a "
@@ -314,6 +319,151 @@ void Pgr4SignOutSecondPlayer() {
                 kernel ? kernel->signed_in_mask() : 0);
 }
 
+// Local change (29/12/2026, issue 64: PLAY ONLINE back at the multiplayer menu at once). On the
+// console every controller has its own profile; here player 1 alone is signed in, at user index 0. A controller at another place (a wheel, a virtual pad or the keyboard
+// before it) went on from the title screen without a profile (Intro\StartScreen.lua: Profile.NeedToBlag,
+// then Blag): nothing saved, no online mode, no leaderboards.
+// The controller that starts from the title screen now takes player 1's place when it would have gone
+// on without a profile, the one there taking its place, and the press goes on as player 1's
+// (StartScreenQuit's Lua, Pgr4PadPlace). Nobody takes it anywhere else, nor from the keyboard chosen
+// as player 1 in the launcher. Back + Start on controllers 3 and 4 takes place 2 first, without a
+// player 2 and unless the keyboard is player 2.
+// The places are changed in the read of place 0 below: the thread that reads the controllers is the
+// only one to touch them. The game is told the way it tells itself: its mask of the places whose
+// controller changed (0x82A92414, a bit per place), for which its next update (sub_82310328) takes the
+// place as unplugged and plugged again, the device's kind (wheel or pad) and its motors with it.
+REXCVAR_DEFINE_BOOL(pgr4_pad_takes_place, true, "PGR4",
+                    "The controller that starts from the title screen is player 1's, whatever its "
+                    "number, and Back + Start on controllers 3 and 4 makes it player 2's (off: "
+                    "without a profile, as in 2.0)");
+extern "C" int rex_input_title_move_pad(uint32_t from, uint32_t to);  // the SDK's input_system.cpp
+extern "C" int rex_input_title_pad_kind(uint32_t user_index);
+bool Pgr4TitleScreen();  // pgr4_menu.cpp: the last screen was the title's
+namespace {
+// Each place's combination held, and its controller kept from the game until its buttons are let go.
+// On the thread that reads the controllers.
+bool g_pad_held[4], g_pad_swallow[4];
+std::atomic<int> g_place_title{-1};    // the title screen's request: the place that pressed
+std::atomic<int> g_place_second{-1};   // Back + Start on place 3 or 4 (2, 3)
+std::atomic<int> g_place_answer{-1};   // the press goes on as this place's
+std::atomic<int> g_place_start{-1};    // Start pressed and let go alone at the title screen
+ProbeTime g_place_asked_at{0}, g_place_moved_at{0};
+std::atomic<int> g_place_moved_to{-1};
+constexpr uint32_t kPadPorts = 0x82A90680 + 0x14, kPadPortStride = 0x760;  // sub_82311A70
+constexpr uint32_t kPadChanged = 0x82A92414;
+
+rex::system::KernelState* Kernel() {
+  rex::Runtime* runtime = rex::Runtime::instance();
+  return runtime ? runtime->kernel_state() : nullptr;
+}
+
+// Development: the four places in values.
+void ProbePlaces(uint8_t* base, const char* when) {
+  if (!Pgr4P2Probe()) return;
+  std::string s;
+  rex::system::KernelState* kernel = Kernel();
+  for (uint32_t u = 0; u < 4; ++u) {
+    const uint32_t port = kPadPorts + u * kPadPortStride;
+    const auto word = [&](uint32_t a) { return rex::memory::load_and_swap<uint32_t>(base + port + a); };
+    s += fmt::format("{}{}: pad {}, profile {}, game's place {} (flags {:02X}, kind {}), buttons {:X}, "
+                     "kept {}",
+                     u ? "; " : "", u + 1, rex_input_title_pad_kind(u),
+                     kernel && kernel->user_profile(u) ? "in" : "none",
+                     word(0x414) == 0xFFFFFFFF ? "empty" : "plugged", base[port + 0xD8],
+                     base[port + 0x685], word(0x6A0), g_pad_swallow[u]);
+  }
+  REXLOG_INFO("PGR4 places probe: {} | {}", when, s);
+}
+
+void PlaceMoved(uint8_t* base, int from, int to) {
+  base[kPadChanged] |= uint8_t(1u << from | 1u << to);
+  g_pad_swallow[from] = g_pad_swallow[to] = true;
+  g_place_moved_to = to;
+  g_place_moved_at = ProbeNow();
+}
+
+// Before each read of place 0: the places asked for.
+void TakePlaces(uint8_t* base) {
+  const int title = g_place_title.exchange(-1), second = g_place_second.exchange(-1);
+  if (title > 0) {
+    ProbePlaces(base, "asked at the title screen");
+    const int result = rex_input_title_move_pad(uint32_t(title), 0);
+    if (result == 0) {
+      PlaceMoved(base, title, 0);
+      g_place_answer = 0;
+      REXLOG_INFO("PGR4 profile: controller {} is player 1's now (started from the title screen "
+                  "without a profile)", title + 1);
+    } else if (result == 1 && rex_input_title_pad_kind(0) == 0) {
+      // The keyboard as player 2 and no controller at all: nobody else could start.
+      g_place_answer = title;
+      REXLOG_INFO("PGR4 profile: controller {} goes on as it is: no controller to move, none at "
+                  "place 1", title + 1);
+    } else {
+      REXLOG_INFO("PGR4 profile: controller {} does not start: {}", title + 1,
+                  result == 2 ? "the keyboard is player 1 (launcher)"
+                              : "the keyboard is player 2 (launcher), player 1 has a controller");
+    }
+    g_place_asked_at = 0;
+  } else if (second > 1) {
+    rex::system::KernelState* kernel = Kernel();
+    if (!kernel || kernel->user_profile(1)) return;
+    ProbePlaces(base, "asked with Back + Start");
+    const int result = rex_input_title_move_pad(uint32_t(second), 1);
+    if (result == 0) {
+      PlaceMoved(base, second, 1);
+      REXLOG_INFO("PGR4 profile: controller {} is player 2's now (Back + Start)", second + 1);
+      if (Pgr4P2Probe()) {
+        g_probe_signin_user = 1;
+        g_probe_signin_at = ProbeNow();
+        g_probe_signin_released = false;
+      }
+      OpenSignin(kernel, true);
+    } else {
+      REXLOG_INFO("PGR4 profile: controller {} is not made player 2's: {}", second + 1,
+                  result == 2 ? "the keyboard is player 2 (launcher)" : "no controller to move");
+    }
+  }
+  // Development: half a second after, the game's place must be plugged again.
+  if (const int to = g_place_moved_to; to >= 0 && ProbeMs(g_place_moved_at) > 500.0) {
+    g_place_moved_to = -1;
+    ProbePlaces(base, "half a second after");
+    const uint32_t port = kPadPorts + uint32_t(to) * kPadPortStride;
+    if (rex::memory::load_and_swap<uint32_t>(base + port + 0x414) != uint32_t(to))
+      REXLOG_WARN("PGR4 places probe: FAULT, place {} is not plugged for the game after its "
+                  "controller came", to + 1);
+  }
+}
+}  // namespace
+
+// Development (the wheel's probe, src/pgr4_wheel.cpp): this place's controller is kept from the game.
+bool Pgr4PadKept(uint32_t place) { return place < 4 && g_pad_swallow[place]; }
+
+// The title screen's script (StartScreenQuit). `what` 1: controller `pad` (a user index) pressed A or
+// Start without a profile: 1 when it is taken care of, 0 as in the game. 0, each frame: 0-3 the press
+// goes on as this place's, 10 + 1-3 Start was let go alone on this place (as a press), -1 nothing.
+double Pgr4PadPlace(double what, double pad) {
+  if (!REXCVAR_GET(pgr4_pad_takes_place)) return what == 0.0 ? -1.0 : 0.0;
+  if (what == 1.0) {
+    if (!(pad >= 1.0 && pad <= 3.0)) return 0.0;
+    g_place_asked_at = ProbeNow();
+    g_place_title = int(pad);
+    return 1.0;
+  }
+  if (what == 2.0) {  // the title screen just came
+    g_place_title = g_place_answer = g_place_start = -1;
+    g_place_asked_at = 0;
+    return 0.0;
+  }
+  if (g_place_asked_at.load() && ProbeMs(g_place_asked_at) > 1000.0) {
+    g_place_asked_at = 0;
+    REXLOG_WARN("PGR4 profile: FAULT, the title screen's request had no answer in 1 s (no "
+                "controller read)");
+  }
+  if (const int answer = g_place_answer.exchange(-1); answer >= 0) return answer;
+  if (const int start = g_place_start.exchange(-1); start > 0) return 10.0 + start;
+  return -1.0;
+}
+
 // The console's Guide on controllers 1 and 2 (user indexes 0 and 1), as Back + Start held (or
 // Guide, with guide_button pass-through). Without player 2: on controller 2, the sign-in UI there;
 // the game reacts to the sign-in as on a console (back to its start screen, profiles loaded, the
@@ -322,12 +472,34 @@ void Pgr4SignOutSecondPlayer() {
 // game until released (Start would open the pause menu). In the menus, controller 2's Back and
 // Start never reach the game: they are this combination's (in a race, Start pauses for player 2).
 // sub_826A8F00(user, state) is the game's XamInputGetState thunk.
+// Local change (01/01/2027): a controller and the keyboard that lead the menus beside a wheel are player 1's
+// (src/pgr4_wheel_menus.cpp): at their own places the game has nothing of them but this combination.
 bool Pgr4AutopilotInput(uint8_t* base, uint32_t state);  // src/pgr4_autopilot.cpp
 bool Pgr4FreeCamInput(uint8_t* base, uint32_t state);    // src/pgr4_freecam.cpp
 REX_EXTERN(__imp__sub_826A8F00);
 REX_HOOK_RAW(sub_826A8F00) {
   const uint32_t user = ctx.r3.u32, state = ctx.r4.u32;
+  if (user == 0) {
+    TakePlaces(base);  // local change (29/12/2026, issue 64)
+    rex::system::KernelState* const kernel = Kernel();
+    if (const int from = Pgr4MenusLink(base, kernel && kernel->user_profile(1))) {  // local change (01/01/2027)
+      const int result = rex_input_title_move_pad(uint32_t(from), 0);
+      if (result == 0) PlaceMoved(base, from, 0);
+      Pgr4MenusMoved(from, result);
+    }
+    Pgr4WheelTrackFrame();  // the wheel's test track from the options (src/pgr4_wheel_setup.cpp)
+  }
   __imp__sub_826A8F00(ctx, base);
+  // Local change (01/01/2027): the guide's key is in the SDK's keyboard state (its 0x0400), the controllers' is not
+  // (guide_button): the console never gave it to the game, and it is player 2's combination below.
+  // With guide_button, it is not either while the game is loading, nor one held since then.
+  static bool guide_left[4] = {};
+  if (ctx.r3.u32 == 0 && state && user < 4) {
+    const bool guide = (base[state + 4] & (0x0400 >> 8)) != 0;
+    guide_left[user] = guide && (guide_left[user] || Pgr4GuideWaitsForLoading());
+    if (!REXCVAR_GET(guide_button) || guide_left[user]) base[state + 4] &= uint8_t(~(0x0400 >> 8));
+  }
+  if (user == 0 && ctx.r3.u32 == 0) Pgr4MenusStay(base, state);
   // Development: the free camera takes the controller while it is on (src/pgr4_freecam.cpp).
   if (user == 0 && state && Pgr4FreeCamInput(base, state)) {
     ctx.r3.u64 = 0;
@@ -338,7 +510,8 @@ REX_HOOK_RAW(sub_826A8F00) {
     ctx.r3.u64 = 0;
     return;
   }
-  static bool held[4], swallow[4];
+  bool* const held = g_pad_held;
+  bool* const swallow = g_pad_swallow;
   // Development: player 2's probe (Pgr4P2Probe), controllers 1 and 2.
   const bool probe = user < 2 && Pgr4P2Probe();
   static uint32_t probe_polls[2], probe_errors[2];
@@ -355,6 +528,9 @@ REX_HOOK_RAW(sub_826A8F00) {
   if (user >= 4 || ctx.r3.u32 != 0 || !state) return;
   // X_INPUT_STATE: packet number, then XINPUT_GAMEPAD (big-endian buttons first, 12 bytes).
   const uint16_t buttons = uint16_t(base[state + 4] << 8 | base[state + 5]);
+  const bool linked = Pgr4MenusLinked(user);
+  if (linked) std::memset(base + state + 4, 0, 12);
+  if (Pgr4WheelTrack()) return;  // nor this combination, nor what it opens: the track's keys are its own
   constexpr uint16_t kStart = 0x0010, kBack = 0x0020, kGuide = 0x0400;
   const bool pressed = (buttons & kGuide) || (buttons & (kStart | kBack)) == (kStart | kBack);
   const bool fresh = pressed && !held[user];
@@ -403,8 +579,32 @@ REX_HOOK_RAW(sub_826A8F00) {
     }
   }
   // Local change (27/12/2026): BACK held accepts the invitation shown.
-  if (user == 0) Pgr4FriendsPad(base, state);
-  if (user == 1 && (buttons & (kStart | kBack)) && !Pgr4InGameScreen()) {
+  if (user == 0) {
+    Pgr4ReadDevices(base);
+    Pgr4KeyIconsFrame();
+    Pgr4FriendsPad(base, state);
+  }
+  // Local change (29/12/2026, issue 64): at the title screen, Start on a controller without a profile
+  // is a press once let go without Back (with it: player 2's combination), so it is kept from the game
+  // on controllers 3 and 4 there as it is on controller 2 in all the menus.
+  if (user > 0 && !linked) {
+    static bool start_down[4], start_alone[4];
+    const bool start = (buttons & kStart) != 0;
+    if (Pgr4TitleScreen() && REXCVAR_GET(pgr4_pad_takes_place) && Kernel() &&
+        !Kernel()->user_profile(user)) {
+      if (start && !start_down[user]) start_alone[user] = !swallow[user];
+      if (buttons & kBack) start_alone[user] = false;
+      if (!start && start_down[user] && start_alone[user]) g_place_start = int(user);
+      if (user > 1 && (buttons & (kStart | kBack))) {
+        const uint16_t kept = buttons & ~(kStart | kBack);
+        base[state + 4] = uint8_t(kept >> 8);
+        base[state + 5] = uint8_t(kept);
+      }
+    }
+    if (!start) start_alone[user] = false;
+    start_down[user] = start;
+  }
+  if (user == 1 && !linked && (buttons & (kStart | kBack)) && !Pgr4InGameScreen()) {
     const uint16_t kept = buttons & ~(kStart | kBack);
     base[state + 4] = uint8_t(kept >> 8);
     base[state + 5] = uint8_t(kept);
@@ -414,10 +614,17 @@ REX_HOOK_RAW(sub_826A8F00) {
     std::memset(base + state + 4, 0, 12);
     return;
   }
-  if (!fresh || user > 1) return;
+  if (!fresh || (user > 1 && !REXCVAR_GET(pgr4_pad_takes_place))) return;
   rex::Runtime* runtime = rex::Runtime::instance();
   rex::system::KernelState* kernel = runtime ? runtime->kernel_state() : nullptr;
   if (!kernel) return;
+  if (user > 1) {  // local change (29/12/2026, issue 64): place 2 first (TakePlaces)
+    if (kernel->user_profile(1)) return;
+    swallow[user] = true;
+    std::memset(base + state + 4, 0, 12);
+    g_place_second = int(user);
+    return;
+  }
   if (kernel->user_profile(1) && REXCVAR_GET(pgr4_online_hold_player2) && Pgr4OnlineInSession()) {
     swallow[user] = true;
     std::memset(base + state + 4, 0, 12);
@@ -895,8 +1102,10 @@ void Pgr4MigrateSettings() {
 // the player it is, each button's keys (keybind_<button>, the launcher's KEYBOARD page writes them); a key the
 // game never presses as a warning: a name rex::ui::ParseVirtualKey does not know (the SDK's
 // TokenPressed: no key), or Shift, Ctrl or Alt alone (LiveModifiers: held, they are modifiers).
+// Local change (01/01/2027, Tazz: « il manque guide pour le clavier dans le launcher »): the guide's key, none in the
+// SDK, is the launcher's default (G) for a pgr4.toml without its line, unless the player gave that key to another button.
 void Pgr4LogKeyboard() {
-  const std::pair<const char*, std::string> binds[] = {
+  std::pair<const char*, std::string> binds[] = {
       {"a", REXCVAR_GET(keybind_a)},
       {"b", REXCVAR_GET(keybind_b)},
       {"x", REXCVAR_GET(keybind_x)},
@@ -923,6 +1132,18 @@ void Pgr4LogKeyboard() {
       {"dpad_left", REXCVAR_GET(keybind_dpad_left)},
       {"dpad_right", REXCVAR_GET(keybind_dpad_right)},
   };
+  constexpr const char* kGuideKey = "G";
+  for (auto& [name, keys] : binds) {
+    if (std::string_view(name) != "guide" || !keys.empty() || HasSetting("keybind_guide")) continue;
+    const bool taken = std::any_of(std::begin(binds), std::end(binds), [&](const auto& other) {
+      std::string all = "," + other.second + ",";
+      std::erase(all, ' ');
+      return all.find(std::string(",") + kGuideKey + ",") != std::string::npos;
+    });
+    if (taken) continue;
+    keys = kGuideKey;
+    REXCVAR_SET(keybind_guide, keys);
+  }
   std::string list;
   for (const auto& [name, keys] : binds) {
     list += fmt::format("{}{}=\"{}\"", list.empty() ? "" : " ", name, keys);
@@ -981,6 +1202,7 @@ REXCVAR_DEFINE_BOOL(pgr4_log_fresh, true, "PGR4",
                     "The log file started afresh at each start, the launcher's precompile in its own "
                     "(<name>_precompile) (off: appended to, one file)");
 bool Pgr4PcTest();  // pgr4_pc_test.cpp
+bool Pgr4WheelSetup();  // pgr4_wheel_setup.cpp
 REXCVAR_DECLARE(bool, pgr4_pc_test_choose);
 void Pgr4FreshLog(rex::LogConfig& config) {
   const std::string file = REXCVAR_GET(log_file);
@@ -988,9 +1210,10 @@ void Pgr4FreshLog(rex::LogConfig& config) {
   // The setting is UTF-8 text (rex::text_path, rex::path_text: utf8_paths, local change 14/12/2026).
   std::filesystem::path path = rex::text_path(file);
   // Local change (29/12/2026): so do the launcher's two runs of its PC test (src/pgr4_pc_test.cpp).
-  if (Pgr4Precompiling() || Pgr4PcTest()) {
+  // Local change (30/12/2026): and the wheel's setting (src/pgr4_wheel_setup.cpp).
+  if (Pgr4Precompiling() || Pgr4PcTest() || Pgr4WheelSetup()) {
     std::filesystem::path name = path.stem();
-    name += Pgr4Precompiling() ? "_precompile" : REXCVAR_GET(pgr4_pc_test_choose) ? "_pc_test" : "_pc_test_current";
+    name += Pgr4Precompiling() ? "_precompile" : Pgr4WheelSetup() ? "_wheel_setup" : REXCVAR_GET(pgr4_pc_test_choose) ? "_pc_test" : "_pc_test_current";
     name += path.extension();
     path = path.parent_path() / name;
     REXCVAR_SET(log_file, rex::path_text(path));
@@ -1027,6 +1250,9 @@ REXCVAR_DEFINE_STRING(pgr4_online_service, "", "PGR4",
                       "PC only); empty: Epic for the player's account, the test one for a made-up one");
 REXCVAR_DEFINE_INT32(pgr4_online_test_protocol, 0, "PGR4",
                      "Development: plays online as a game of another version, with this number");
+REXCVAR_DEFINE_INT32(pgr4_online_test_device, -1, "PGR4",
+                     "Development: what player 1 is said to play with, 0 a controller, 1 a wheel, 2 the keyboard; "
+                     "the tens are its guest's. -1: what is really there");
 REXCVAR_DEFINE_STRING(pgr4_online_test_network, "", "PGR4",
                       "Development: the network between two games on one PC, "
                       "\"delay ms,more at most ms,lost %,repeated %\"");

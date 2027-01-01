@@ -71,7 +71,7 @@ enum Text {
   kNoticeParty,
   kNoticeRace,
   kNoticeHold,  // The controller's own Back button, where the sentence names it (Tazz: after the verb)
-  kLeave,  // The question before a race is left; its title is the game's IDS_LEAVE_SESSION
+  kLeave,  // The question before a race is left; its title is the game's IDS_ARE_YOU_SURE
   kNotFriend,  // The card of a player; their nickname is its title
   kIsFriend,
   kBtAddFriend,  // On the card
@@ -82,6 +82,29 @@ enum Text {
   kAskSendOut,  // And IDS_REMOVE_PLAYER_BODY, without its buttons: they are on the lines below, as everywhere here
   kAchievement,  // The notice of one unlocked (Tazz, 29/12/2026), in the words of the achievements' screen
   kInviteFriends,  // The line of a lobby that opens its window, and its title (Tazz, 29/12/2026: « inviter des amis »)
+  kPlayers,  // The second tab: everybody online (Tazz, 01/01/2027)
+  kStanding0,  // This player's own status: its button before the words (Tazz)
+  kStanding1,
+  kStanding2,
+  kStandingSays0,  // What it does, as it changes
+  kStandingSays1,
+  kStandingSays2,
+  kPlayersEmpty,
+  kPlayersOpening,
+  kPlayersUnreachable,  // Asked again by itself
+  kPlayersRefused,  // By the server: its rules are older, or the day's quota is spent
+  kBtCard,
+  kCustomOnline,  // A custom race of the online mode (Tazz, 01/01/2027); kDoing6 is one of this PC or of a local network
+  kOnlineMenu,  // The two lines that open the window: Tazz, 01/01/2027, since it has the online players too
+  kNoticeWhereMenu,  // The same place as kNoticeWhere, by that name
+  kStatusTab,  // The third tab: this player's own status (Tazz, 01/01/2027)
+  kStandingName0,
+  kStandingName1,
+  kStandingName2,
+  kCurrent,  // The one in force
+  kAskWhich,  // X on a friend: A removes, Y blocks
+  kAskWhichRequest,  // X on a request received: A refuses, Y blocks
+  kOnlineMenuHelp,  // kEntryHelp, with the players online
   kTextCount
 };
 constexpr int kLanguages = 13;

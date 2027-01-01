@@ -6,11 +6,16 @@ rules_version = '2';
 // without them nobody reads or writes anything.
 //
 //   names/<nickname in small letters>   { uid, name }         whose nickname it is, as they write it
-//   players/<uid>                       { here, doing, at, room, party }
+//   players/<uid>                       { here, doing, net, device, at, room, party }
 //                                       a player, as their friends see them; room and party only where
 //                                       friends may enter uninvited
+//   online/<uid>                        { name, doing, net, device, at, room }
+//                                       a player as everybody sees them, there only while they want it; room
+//                                       only where anybody may enter
 //   links/<uid>_<uid>                   { of, names, state, by, at, invites }
 //                                       two players, the smaller uid first
+//   invites/<from>_<to>                 { of, name, room, party, at }
+//                                       an invitation to a player who is not a friend (friends': in links)
 //   levels/<player>                     { open, m3 to m7: { mu, sigma, games } }
 //                                       a player's level in each ranked discipline, and the championships
 //                                       they entered that are not counted yet
@@ -37,6 +42,16 @@ service cloud.firestore {
     function nickname(text) { return text is string && text.matches('[A-Za-z][A-Za-z0-9]{0,14}'); }
     function mine(text) { return nickname(text) && text.lower() == small(); }
 
+    // What a player is doing: one of the game's own thirteen (its XboxLive.SetPresence), whether their custom
+    // race is online (the game has one word for both), and what they play with (controller, wheel, keyboard).
+    function does() {
+      return next().doing is int && next().doing >= 0 && next().doing <= 12
+          && next().get('net', false) is bool
+          && next().get('device', 0) is int && next().get('device', 0) >= 0 && next().get('device', 0) <= 2
+          && next().at == request.time;
+    }
+    function room(text) { return text is string && text.matches('[0-9A-F]{16}'); }
+
     // A nickname is asked for one at a time: nobody gets the list of them.
     match /names/{name} {
       allow get: if signedIn();
@@ -53,15 +68,51 @@ service cloud.firestore {
       }
       allow get: if signedIn() && (uid == me() || linked());
       allow create, update: if signedIn() && uid == me()
-                            && next().keys().hasOnly(['here', 'doing', 'at', 'room', 'party'])
-                            && next().here is bool
-                            // The game's own thirteen (its XboxLive.SetPresence).
-                            && next().doing is int && next().doing >= 0 && next().doing <= 12
+                            && next().keys().hasOnly(['here', 'doing', 'net', 'device', 'at', 'room', 'party'])
+                            && next().here is bool && does()
                             && (!next().keys().hasAny(['room', 'party'])
-                                || (next().room is string && next().room.matches('[0-9A-F]{16}')
-                                    && next().party is bool))
-                            && next().at == request.time;
+                                || (room(next().room) && next().party is bool));
       allow delete: if signedIn() && uid == me();
+    }
+
+    // Everybody's list, a hundred at most: each one read counts in the project's free quota.
+    match /online/{uid} {
+      allow list: if signedIn() && request.query.limit <= 100;
+      allow create, update: if signedIn() && uid == me()
+                            && next().keys().hasOnly(['name', 'doing', 'net', 'device', 'at', 'room'])
+                            && mine(next().name) && does()
+                            && (!('room' in next()) || room(next().room));
+      allow delete: if signedIn() && uid == me();
+    }
+
+    match /invites/{pair} {
+      function now() { return resource.data; }
+      function link(two) {
+        return /databases/$(database)/documents/links/$(two[0] < two[1] ? two[0] + '_' + two[1] : two[1] + '_' + two[0]);
+      }
+      // Only to one who shows themself to everybody, and never past a block, either's.
+      function invites() {
+        let two = pair.split('_');
+        return two.size() == 2 && two[0] == me() && two[1] != me()
+            && next().keys().hasOnly(['of', 'name', 'room', 'party', 'at'])
+            && next().of == two && mine(next().name)
+            && room(next().room) && next().party is bool && next().at == request.time
+            && exists(/databases/$(database)/documents/online/$(two[1]))
+            && (!exists(link(two)) || get(link(two)).data.state != 'blocked');
+      }
+      // As between friends (links): a notice stays 7 s on the other's screen, the rest is for one who would
+      // insist.
+      function rested() { return request.time > now().at + duration.value(25, 's'); }
+
+      allow get, list: if signedIn() && me() in resource.data.of;
+      allow create: if signedIn() && invites();
+      // Another one, or this one taken back by who sent it.
+      allow update: if signedIn()
+                    && ((invites() && rested())
+                        || (now().of[0] == me() && next().diff(now()).affectedKeys().hasOnly(['room'])
+                            && next().room == ''));
+      // Answered by who got it, or over.
+      allow delete: if signedIn() && (now().of[1] == me() || (now().of[0] == me() && rested()));
     }
 
     match /links/{pair} {
@@ -104,7 +155,7 @@ service cloud.firestore {
         return now().state == 'friends' && changes(['invites'])
             && after().diff(before()).affectedKeys().hasOnly([me()])
             && after()[me()].keys().hasOnly(['room', 'party', 'at'])
-            && after()[me()].room is string && after()[me()].room.matches('[0-9A-F]{16}')
+            && room(after()[me()].room)
             && after()[me()].party is bool
             && after()[me()].at == request.time
             && (!(me() in before())

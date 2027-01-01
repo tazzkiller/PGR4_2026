@@ -10,10 +10,12 @@
 #include <rex/runtime.h>
 #include <rex/hook.h>
 #include <rex/input/input.h>  // PadUnplugCount (the race pause on an unplug)
+#include "pgr4_hud_frame.h"
 #include "pgr4_haptics.h"  // the controllers' haptic simulation (haptics v2)
 #include "pgr4_online_sessions.h"  // the wait before an online race
 #include "pgr4_pad_audio.h"  // Watch (a DualSense come over USB)
 #include "pgr4_sight.h"  // the scenery in sight down the streets (Ultra+)
+#include "pgr4_wheel_drive.h"  // the wheels' gear lever, clutch and handbrake
 #include "../pgr4-native/src/native/crowd_groups.h"  // development: the constants of the crowd's groups
 #include <rex/logging.h>
 #include <fmt/ranges.h>  // fmt::join (the DualSense probe's bytes)
@@ -29,6 +31,7 @@
 #include <fstream>
 #include <filesystem>
 #include <chrono>
+#include <utility>
 #include <vector>
 #include <deque>
 #include <unordered_map>
@@ -150,11 +153,20 @@ REXCVAR_DEFINE_BOOL(pgr4_game_frame_time, true, "PGR4",
 // was tuned on the console's 30 FPS. At 120 fps it caught up four times as often (68 % of the gap
 // per 1/30 s instead of 25 %): the head stuck to the car body and its every shake reached the
 // image. Per real frame, 1 - (1 - amount)^(frame time x 30) catches up as on the console.
+// Wrong (read again 01/01/2027): see pgr4_cockpit_head_share below.
 REXCVAR_DEFINE_BOOL(pgr4_cockpit_head_fix, true, "PGR4",
                     "The cockpit camera's head smoothing as on the console's 30 FPS at any frame "
                     "rate (false: the game's per-frame factor)");
+// Local change (01/01/2027): it is not a smoothing. The slerp begins at an orientation made anew at
+// each picture (sub_827DBE08: the car's heading, level, at the slope of the road), never at the last
+// picture's: 0.25 is the head's share of the view, the same at any frame rate. Made per real frame it
+// was 0.25 at 30 FPS but 0.075 at 110. Measured too: the start worked back from the view is that
+// slope to 0.00 mrad at 30, 106 and 149 FPS.
+REXCVAR_DEFINE_BOOL(pgr4_cockpit_head_share, true, "PGR4",
+                    "The driver's head's share of the cockpit view as the game has it (0.25) at any "
+                    "frame rate (false: less of it the higher the frame rate, as before 01/01/2027)");
 void Pgr4DashHeadHook(PPCRegister& r10) {
-  if (!REXCVAR_GET(pgr4_cockpit_head_fix)) return;
+  if (!REXCVAR_GET(pgr4_cockpit_head_fix) || REXCVAR_GET(pgr4_cockpit_head_share)) return;
   static uint32_t copy = 0;  // a 16-byte aligned stand-in for the variable, value at +32
   auto* memory = rex::system::kernel_memory();
   if (!copy) {
@@ -241,10 +253,17 @@ REXCVAR_DEFINE_BOOL(pgr4_split_side_by_side, false, "PGR4",
 // the race's end, 752 resolves): the layout the game made at the race's load (its two views'),
 // kept to its next; what the messages, the HUD and our renderer follow, not the option live.
 std::atomic<bool> g_side_by_side_laid{false};
+// Local change (30/12/2026): a loading screen shown (src/pgr4_menu.cpp). RaceLoad.lua sends the gauges their rectangles
+// (SendViewportDetails) before the views are laid out (2 s before in the log of 30/12, 16:31:08 and :10): until then the
+// layout to come is the option's, not the last race's. A session's first side by side race had its gauges in the top and
+// bottom bands.
+std::atomic<bool> g_split_layout_due{false};
+void Pgr4SplitLayoutDue(bool due) { g_split_layout_due.store(due, std::memory_order_relaxed); }
 void Pgr4SideBySideHook(PPCRegister& r) {
   // The layout's read, logged with the profile's own value (the views' layout is made once a race).
   const bool side = REXCVAR_GET(pgr4_split_side_by_side);
   g_side_by_side_laid.store(side, std::memory_order_relaxed);
+  Pgr4SplitLayoutDue(false);
   static uint32_t logged = 0;
   if (logged < 8) {
     ++logged;
@@ -299,8 +318,10 @@ REXCVAR_DEFINE_DOUBLE(pgr4_split_side_by_side_gauge_x, 0.65, "PGR4",
                       "Side by side split screen: the speed and rev gauges' x in their half (the "
                       "game's 0.825 for its wide bands)");
 bool Pgr4SideBySideHud() {
-  return g_side_by_side_laid.load(std::memory_order_relaxed) &&
-         REXCVAR_GET(pgr4_split_side_by_side_hud);
+  const bool side = g_split_layout_due.load(std::memory_order_relaxed)
+                        ? REXCVAR_GET(pgr4_split_side_by_side)
+                        : g_side_by_side_laid.load(std::memory_order_relaxed);
+  return side && REXCVAR_GET(pgr4_split_side_by_side_hud);
 }
 void Pgr4SideBySideLuaHook(PPCRegister& r) {
   // The scripts see the side by side layout only for its HUD (the views' layout is the engine's,
@@ -455,6 +476,12 @@ REX_HOOK_RAW(sub_826E32F0) {
 // SetScissorRect (fn_826C59D8): r4 points at {x1, y1, x2, y2}.
 void Pgr4ScissorRectHook(PPCRegister& r4) {
   if (!r4.u32) return;
+  if (Pgr4HudIsWhole()) {  // local change (30/12/2026): before the function cuts it at the picture
+    int32_t at[4];
+    for (uint32_t k = 0; k < 4; ++k) at[k] = int32_t(GuestLoad32(r4.u32 + 4 * k));
+    if (Pgr4HudWindow(at))
+      for (uint32_t k = 0; k < 4; ++k) GuestStore32(r4.u32 + 4 * k, uint32_t(at[k]));
+  }
   if (GuestLoad32(r4.u32 + 8) == 1280 && GuestLoad32(r4.u32 + 12) == 720)
     GuestStore32(r4.u32 + 12, pgr4::native::FfxSceneHeight());
 }
@@ -768,6 +795,11 @@ REXCVAR_DEFINE_BOOL(pgr4_pause_on_guide_button, true, "PGR4",
                     "the guide did on the console");
 REX_EXTERN(__imp__sub_824C1F98);
 REX_EXTERN(sub_82882788);  // posts a screen event: f1..f4, r3 the queue, r4 the event's name
+uint32_t Pgr4MenusGuide(uint32_t places);  // src/pgr4_wheel_menus.cpp
+uint32_t Pgr4KeyboardGuide();
+bool Pgr4FriendsGuide(const uint8_t* base);  // src/pgr4_online_friends.cpp
+bool Pgr4GuideWaitsForLoading();
+bool Pgr4WheelTrack();  // src/pgr4_wheel_setup.cpp
 REX_HOOK_RAW(sub_824C1F98) {
   const uint32_t game = ctx.r3.u32;
   __imp__sub_824C1F98(ctx, base);
@@ -784,7 +816,20 @@ REX_HOOK_RAW(sub_824C1F98) {
     guide_seen[i] = guide;
   }
   started = true;
+  guide_mask |= Pgr4KeyboardGuide();  // local change (01/01/2027): its key on the keyboard
+  guide_mask = Pgr4MenusGuide(guide_mask);  // local change (01/01/2027): a controller beside player 1's wheel
+  // Local change (01/01/2027): nothing of it while the game is loading, where the race would begin paused (RaceLoad.lua's own
+  // GUIDE_ENABLED) and the friends' window open by itself.
+  if (guide_mask && Pgr4GuideWaitsForLoading()) {
+    REXLOG_INFO("PGR4: guide button pressed (slots mask {:X}) while the game is loading: left alone (game state {})", guide_mask,
+                int32_t(GuestLoad32(game + 0x38)));
+    guide_mask = 0;
+  }
+  // The wheel's test track from the options (01/01/2027): its window asks for the wheel, the pause menu would lead elsewhere.
+  if (Pgr4WheelTrack()) return;
   if (!lost_mask && !guide_mask) return;
+  // Local change (01/01/2027): player 1's opens the friends' window too, in a race once this has paused it.
+  const bool friends = (guide_mask & 1) && Pgr4FriendsGuide(base);
   const int32_t state = int32_t(GuestLoad32(game + 0x38));
   int32_t pads[2] = {-1, -1};
   const int32_t profiles[2] = {int32_t(GuestLoad32(0x82C88E50)), int32_t(GuestLoad32(0x82C88E54))};
@@ -795,18 +840,19 @@ REX_HOOK_RAW(sub_824C1F98) {
     if (pads[p] >= 0 && pads[p] < 4) player_mask |= 1u << pads[p];
   }
   const uint32_t mask = (REXCVAR_GET(pgr4_pause_on_pad_unplug) ? lost_mask : 0) |
-                        (REXCVAR_GET(pgr4_pause_on_guide_button) ? guide_mask : 0);
+                        (REXCVAR_GET(pgr4_pause_on_guide_button) ? guide_mask : friends ? 1 : 0);
   const bool on = mask != 0;
   const bool player = (mask & player_mask) != 0;
   const bool send = on && player && state == 2;
   REXLOG_INFO("PGR4 controller unplugged (slots mask {:X}), guide button pressed (slots mask {:X}): "
-              "game state {}, players' profiles {} {} pads {} {}, views {}; {}",
+              "game state {}, players' profiles {} {} pads {} {}, views {}; {}{}",
               lost_mask, guide_mask, state, profiles[0], profiles[1], pads[0], pads[1],
               Pgr4NumViewports(),
               send     ? "GUIDE_ENABLED posted (the race's pause)"
               : !on    ? "its switch off"
               : !player ? "not a player's controller"
-                        : "not in a race (state not 2)");
+                        : "not in a race (state not 2)",
+              friends ? "; the friends' window" : "");
   if (!send) return;
   const PPCContext saved = ctx;
   const double zero = double(BeF(base + 0x82258A0C));
@@ -820,12 +866,148 @@ REX_HOOK_RAW(sub_824C1F98) {
   ctx = saved;
 }
 
+// Local change (01/01/2027, Tazz: « on peut pas simplement les retirer ces petits sursauts ? »): the
+// cockpit view's small jolts softened. What the game gives that view raw at each picture:
+// - its tilt: the slope of the road under the car (sub_827DB550, two heights two metres apart, kept
+//   at +0x664), which jumps at each bump (three quarters of the view, the driver's head the rest);
+// - its place: the driver's head (+400), thrown from side to side by the same bumps.
+// Its chase view starts from the same orientation (sub_827DC090, sub_827DBE08) and follows it late,
+// in real time: time / (time + lag), at once after another view. The same here, with the same lag,
+// from where the game has it (Camera.Chase.Lag if it is not 0, or the chase view in the cars' list
+// of views, 0x82AB4764: 0.2 s). The place is followed in the car (+0x130 and +0x140: the car as it is
+// drawn), so the car's own way and its heading stay as they are, and the head still goes forward when
+// it brakes and to the side in a bend. Only the view one drives in (0x103), not the photo mode's, and
+// only the players' four cameras: each has another behind it (+8), at the place its car will be at
+// (sub_824BBE10, sub_824BB908), which is not drawn from and stays the game's.
+REXCVAR_DEFINE_BOOL(pgr4_cockpit_calm_view, true, "PGR4",
+                    "In the cockpit view, the small jolts of the bumps softened: the slope of the "
+                    "road and the driver's head followed as late as the game's chase view does");
+extern std::atomic<bool> g_pgr4_dev;  // pgr4-native draw.cpp: development only (the probes)
+namespace {
+uint32_t CameraWord(const uint8_t* p) {
+  return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | p[3];
+}
+struct CalmView {
+  float slope = 0.0f, raw_slope = 0.0f, place[3] = {};
+  uint64_t frame = 0;   // g_frame_no when last used
+  bool sloped = false;  // this picture had a slope
+};
+std::unordered_map<uint32_t, CalmView> g_calm_views;  // by camera
+uint32_t g_calming = 0;     // the camera in sub_827DA5C0 whose slope is followed
+bool g_calm_fresh = false;  // at once
+float g_calm_step = 0.0f;   // this picture's share of the way
+// The chase view's lag as sub_827DC090 takes it, for a car; 0: none found, nothing is followed.
+float CockpitLag(const uint8_t* base) {
+  const float set = BeF(base + 0x82C942DC);  // Camera.Chase.Lag
+  if (set != 0.0f) return set;
+  const uint32_t list = CameraWord(base + 0x82AB4764);  // the cars' views (sub_824BC168)
+  const uint32_t views = list ? CameraWord(base + list + 4) : 0;
+  if (!views) return 0.0f;
+  for (uint32_t i = 0; i < std::min<uint32_t>(CameraWord(base + list + 8), 16); ++i)
+    if (CameraWord(base + views + 0x20 * i + 4) == 0) return BeF(base + views + 0x20 * i + 0x14);
+  return 0.0f;
+}
+// Development: a line a second. What follows never goes past what it follows, the second before's
+// included: anything else is a FAULT.
+struct CalmProbe {
+  std::chrono::steady_clock::time_point since{};
+  int frames = 0, restarts = 0, bad = 0;
+  double seconds = 0.0;
+  float low[2][4], high[2][4];  // given, followed: the slope, the place (3)
+  float had_low[4], had_high[4];  // followed, at the last line
+  bool had = false;
+};
+std::unordered_map<uint32_t, CalmProbe> g_calm_probes;  // by camera
+void ProbeCalmView(uint32_t camera, const CalmView& v, const float (&given)[3], float lag, float seconds) {
+  CalmProbe& q = g_calm_probes[camera];
+  const auto t = std::chrono::steady_clock::now();
+  if (!q.frames) {
+    q.since = t, q.seconds = 0.0;
+    for (int f = 0; f < 2; ++f) std::fill(q.low[f], q.low[f] + 4, 1e9f), std::fill(q.high[f], q.high[f] + 4, -1e9f);
+  } else {
+    q.seconds += seconds;
+  }
+  ++q.frames, q.restarts += g_calm_fresh;
+  const float now[2][4] = {{v.raw_slope, given[0], given[1], given[2]}, {v.slope, v.place[0], v.place[1], v.place[2]}};
+  for (int f = 0; f < 2; ++f)
+    for (int k = 0; k < 4; ++k) {
+      q.low[f][k] = std::min(q.low[f][k], now[f][k]), q.high[f][k] = std::max(q.high[f][k], now[f][k]);
+      q.bad += !std::isfinite(now[f][k]);
+    }
+  const double passed = std::chrono::duration<double>(t - q.since).count();
+  if (passed < 1.0) return;
+  std::string faults;
+  if (q.bad) faults += fmt::format(" {} values not finite;", q.bad);
+  for (int k = 0; k < 4 && q.had && !q.restarts; ++k)
+    if (q.high[1][k] > std::max(q.high[0][k], q.had_high[k]) + 1e-4f ||
+        q.low[1][k] < std::min(q.low[0][k], q.had_low[k]) - 1e-4f)
+      faults += fmt::format(" {} past what it follows;", k ? "the place" : "the slope");
+  const auto wide = [&](int f, int k) { return (q.high[f][k] - q.low[f][k]) * 1000.0f; };
+  REXLOG_INFO("PGR4 cockpit view probe: {:08X}: {} frames in {:.2f} s (the camera's {:.2f}), lag {:.3f} s, begun again {}; "
+              "the road's slope moves by {:.1f} mrad, followed {:.1f}; the head's place by {:.1f} {:.1f} {:.1f} mm, followed "
+              "{:.1f} {:.1f} {:.1f}:{}",
+              camera, q.frames, passed, q.seconds, lag, q.restarts, wide(0, 0), wide(1, 0), wide(0, 1), wide(0, 2), wide(0, 3),
+              wide(1, 1), wide(1, 2), wide(1, 3), faults.empty() ? " OK" : " FAULT:" + faults);
+  for (int k = 0; k < 4; ++k) q.had_low[k] = q.had_high[k] = now[1][k];
+  q.had = true;
+  q.frames = q.restarts = q.bad = 0;
+}
+}  // namespace
+// The slope of the road (r3 the camera: +0x664), followed while the cockpit's camera is made.
+REX_EXTERN(__imp__sub_827DB550);
+REX_HOOK_RAW(sub_827DB550) {
+  const uint32_t camera = ctx.r3.u32;
+  __imp__sub_827DB550(ctx, base);
+  if (!camera || camera != g_calming) return;
+  CalmView& v = g_calm_views[camera];
+  v.raw_slope = BeF(base + camera + 0x664);
+  v.slope = g_calm_fresh ? v.raw_slope : v.slope + (v.raw_slope - v.slope) * g_calm_step;
+  v.sloped = true;
+  PutBeF(base + camera + 0x664, v.slope);
+}
+
 // The cockpit camera (sub_827DA5C0, r3: +16 the eye, +32 its orientation).
 REX_EXTERN(__imp__sub_827DA5C0);
 REX_HOOK_RAW(sub_827DA5C0) {
   const uint32_t camera = ctx.r3.u32;
+  const bool players = camera - 0x82C91D00u < 4 * 0x690;
+  const bool calm = players && REXCVAR_GET(pgr4_cockpit_calm_view) && CameraWord(base + camera + 496) == 0x103;
+  const float lag = calm ? CockpitLag(base) : 0.0f;
+  if (!(lag > 0.0f)) {
+    __imp__sub_827DA5C0(ctx, base);
+    Pgr4EyeFollowsBody(base, camera);
+    return;
+  }
+  CalmView& v = g_calm_views[camera];
+  // At once after another view, as the chase view (+500: the view before), or a picture without it.
+  const float seconds = std::max(0.0f, BeF(base + camera + 0x11C));
+  g_calm_fresh = CameraWord(base + camera + 500) != 0x103 || g_frame_no > v.frame + 1;
+  g_calm_step = seconds / (seconds + lag);
+  v.frame = g_frame_no;
+  v.sloped = false;
+  g_calming = camera;
   __imp__sub_827DA5C0(ctx, base);
+  g_calming = 0;
+  if (v.sloped) PutBeF(base + camera + 0x664, v.raw_slope);  // the game's own again
   Pgr4EyeFollowsBody(base, camera);
+  // The eye's place in the car, along the car's axes (+0x140, its orientation) from its middle (+0x130).
+  const float x = BeF(base + camera + 0x140), y = BeF(base + camera + 0x144), z = BeF(base + camera + 0x148),
+              w = BeF(base + camera + 0x14C);
+  const float axes[3][3] = {{1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)},
+                            {2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)},
+                            {2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)}};
+  float car[3], given[3];
+  for (int k = 0; k < 3; ++k) car[k] = BeF(base + camera + 0x130 + 4 * k);
+  for (int r = 0; r < 3; ++r) {
+    given[r] = 0.0f;
+    for (int k = 0; k < 3; ++k) given[r] += (BeF(base + camera + 16 + 4 * k) - car[k]) * axes[r][k];
+    v.place[r] = g_calm_fresh ? given[r] : v.place[r] + (given[r] - v.place[r]) * g_calm_step;
+  }
+  if (!g_calm_fresh)
+    for (int k = 0; k < 3; ++k)
+      PutBeF(base + camera + 16 + 4 * k,
+             car[k] + v.place[0] * axes[0][k] + v.place[1] * axes[1][k] + v.place[2] * axes[2][k]);
+  if (g_pgr4_dev.load(std::memory_order_relaxed)) ProbeCalmView(camera, v, given, lag, seconds);
 }
 
 // The cars' drawn body (sub_82416BA0: the vehicle record's drawn pose, +12560, from its pose at
@@ -1539,15 +1721,30 @@ REX_HOOK_RAW(sub_822B5A58) {
 REXCVAR_DEFINE_BOOL(pgr4_replay_controls_hold, true, "PGR4",
                     "Replays: the cars' controls (brake, steering) kept on frames without a physics "
                     "step instead of cleared (the brake lights flickered above 60 FPS)");
+// Tazz (31/12/2026), of the cockpit: « avant le feu vert les mains et le volant vibrent énormément ». +0x3C is set
+// through the countdown of a standing start too, and there sub_82303770 has just read the player's own controls: kept,
+// they were the player's on the frames without a step and zero on the others, one in three at 90 FPS. On the console every
+// frame is cleared. So a player's car is, as the game has it; a replay's controls are kept as before.
+REXCVAR_DEFINE_BOOL(pgr4_start_controls_clear, true, "PGR4",
+                    "Before the green light of a standing start, the player's car: its brake and steering cleared at every "
+                    "frame, as the game does (off: not on the frames without a physics step, as in a replay)");
+bool Pgr4HeldForTheStart(const uint8_t* base, uint32_t vehicle);  // src/pgr4_wheel_force.cpp
+void Pgr4WheelNotesClear(const uint8_t* base, uint32_t physics, bool steps, bool kept);  // src/pgr4_wheel.cpp
 REX_EXTERN(__imp__sub_822E5BF8);
 REX_HOOK_RAW(sub_822E5BF8) {
-  if (uint32_t(ctx.lr) == 0x823037FC && REXCVAR_GET(pgr4_replay_controls_hold)) {
+  if (uint32_t(ctx.lr) == 0x823037FC) {
     const uint8_t* np = base + 0x82A17644;
     const int32_t n =
         int32_t(uint32_t(np[0]) << 24 | uint32_t(np[1]) << 16 | uint32_t(np[2]) << 8 | np[3]);
     const double h = double(BeF(base + 0x82001170));
     const float due = float(double(int64_t(n - 1)) * h);  // as sub_824C6398 rounds it
-    if (!(due <= BeF(base + 0x82A81334) - BeF(base + 0x82A17640))) return;  // no step this frame
+    const uint32_t car = ctx.r3.u32;
+    const bool steps = due <= BeF(base + 0x82A81334) - BeF(base + 0x82A17640);
+    const bool starts = WheelBeU32(base + car + 0x14) == 0 && Pgr4HeldForTheStart(base, car);
+    const bool kept = !steps && REXCVAR_GET(pgr4_replay_controls_hold) &&
+                      !(starts && REXCVAR_GET(pgr4_start_controls_clear));
+    Pgr4WheelNotesClear(base, car, steps, kept);
+    if (kept) return;
   }
   if (REXCVAR_GET(pgr4_vehicle_lights_probe)) {
     static std::mutex m;
@@ -1638,9 +1835,12 @@ REX_HOOK_RAW(sub_823B3A78) {
 REX_EXTERN(__imp__sub_82445CB8);
 // The vehicle's physics and where it keeps its velocities (pgr4_character_accel_steps, below).
 void Pgr4NoteVehiclePhysics(const uint8_t* base, uint32_t pose, uint32_t physics);
+void Pgr4WheelNotesVehicle(const uint8_t* base, uint32_t vehicle, uint32_t physics);  // src/pgr4_wheel.cpp
+void Pgr4WheelNotesDriver(uint32_t body, uint32_t vehicle);
 REX_HOOK_RAW(sub_82445CB8) {
   const uint32_t pose = ctx.r3.u32;
   Pgr4NoteVehiclePhysics(base, pose, ctx.r4.u32);
+  Pgr4WheelNotesVehicle(base, pose - 736, ctx.r4.u32);
   // Its fraction, as it computes it (g_pose_time above). In the menus the update comes before the
   // frame's physics steps: the fraction is mostly below its range, the pose a step's.
   const float x = BeF(base + 0x82A17640), t = BeF(base + 0x82A8131C + 24),
@@ -1659,6 +1859,7 @@ REX_HOOK_RAW(sub_82445CB8) {
   const uint32_t physics = ctx.r4.u32;
   __imp__sub_82445CB8(ctx, base);
   t_pose_extend = false;
+  Pgr4WheelShowsGear(base, pose, physics);
   // Diagnostic (19/11/2026, Tazz: the brake and reverse lights flicker in replays): what
   // sub_82445CB8 based the lights on, each call: its mode (physics +20; 1: the brake through
   // sub_82446D78's average of its last calls, *(pose +944): ring at +0, count +8), the brake
@@ -2969,6 +3170,7 @@ REX_HOOK_RAW(sub_82437C18) {
 REX_EXTERN(__imp__sub_82484C60);
 REX_HOOK_RAW(sub_82484C60) {
   const uint32_t body = ctx.r4.u32, car = ctx.r5.u32;
+  Pgr4WheelNotesDriver(body, car);
   if (REXCVAR_GET(pgr4_character_accel_window) && REXCVAR_GET(pgr4_character_accel_steps) &&
       body >= 0x40000000 && car >= 0x40000000) {
     const double t = double(BeF(base + 0x82A8131C + 24));
@@ -6984,12 +7186,19 @@ void GearPressTaken(uint8_t* base, uint32_t at, const char* what, int gear_befor
 }
 }  // namespace
 
+void Pgr4WheelSteers(const uint8_t* base, uint32_t controls, uint32_t place);  // src/pgr4_wheel_steer.cpp
+// The wheels' gear lever, clutch and handbrake (src/pgr4_wheel_drive.h).
 REX_EXTERN(__imp__sub_822DC420);
 REX_HOOK_RAW(sub_822DC420) {
   const uint32_t controls = ctx.r3.u32, pad = ctx.r4.u32 & 0xFF;
   __imp__sub_822DC420(ctx, base);
   if (pad < 4 && controls) LatchGearPress(base, controls + 16);
+  if (pad < 4 && controls) Pgr4WheelSteers(base, controls, pad);
+  if (pad < 4 && controls) Pgr4WheelDrives(base, controls, pad);
 }
+
+// The wheels' force feedback made from the handling, after each of these steps (src/pgr4_wheel_force.h).
+#include "pgr4_wheel_force.h"
 
 REX_EXTERN(__imp__sub_822DE628);
 REX_HOOK_RAW(sub_822DE628) {
@@ -7000,16 +7209,34 @@ REX_HOOK_RAW(sub_822DE628) {
   const int gear = int8_t(base[gearbox + 30]);
   __imp__sub_822DE628(ctx, base);
   if (pressed) GearPressTaken(base, controls + 16, "car", gear, int8_t(base[gearbox + 30]));
+  Pgr4WheelShifted(base, gearbox, gear != int8_t(base[gearbox + 30]));
+  if (Pgr4WheelFeels()) Pgr4WheelFeelCar(base, car);
 }
 
+void Pgr4WheelBikeStep(const uint8_t* base, uint32_t bike, int32_t place);  // src/pgr4_wheel.cpp
 REX_EXTERN(__imp__sub_822F9D70);
 REX_HOOK_RAW(sub_822F9D70) {
   const uint32_t bike = ctx.r3.u32;
   const int32_t pad = bike ? int32_t(Be32(base, bike + 3904)) : -1;
+  const bool takes = (ctx.r4.u32 & 0xFF) != 0;  // its commands, this time
   __imp__sub_822F9D70(ctx, base);
   if (pad >= 0 && pad < 4) LatchGearPress(base, bike + 3230);
+  if (pad >= 0) Pgr4WheelBikeStep(base, bike, pad);
+  if (pad >= 0 && takes) Pgr4WheelDrivesBike(base, bike, uint32_t(pad));
 }
 
+// A bike's physics step ((the bike + 0x160)): its rear brake goes up or down in it by its command alone.
+REX_EXTERN(__imp__sub_822F5750);
+REX_HOOK_RAW(sub_822F5750) {
+  const uint32_t bike = ctx.r3.u32 - 0x160;
+  uint32_t was = 0;
+  const bool pulled = Pgr4WheelHandbrakesBike(base, bike, &was);
+  __imp__sub_822F5750(ctx, base);
+  if (pulled) Pgr4WheelHandbrakedBike(base, bike, was);
+}
+
+REX_EXTERN(sub_822FAEB8);  // (a bike's gearbox): its engine's speed, revolutions a minute; reads only
+REX_EXTERN(sub_822F1168);  // (a bike, 0 its front wheel or 1): how fast its suspension goes, m/s; reads only
 REX_EXTERN(__imp__sub_822FB680);
 REX_HOOK_RAW(sub_822FB680) {
   const uint32_t gearbox = ctx.r3.u32;
@@ -7018,6 +7245,24 @@ REX_HOOK_RAW(sub_822FB680) {
   const int gear = int32_t(Be32(base, gearbox + 12));
   __imp__sub_822FB680(ctx, base);
   if (pressed) GearPressTaken(base, bike + 3230, "bike", gear, int32_t(Be32(base, gearbox + 12)));
+  if (bike) Pgr4WheelDeclutchesBike(base, bike, gear != int32_t(Be32(base, gearbox + 12)));
+  if (bike && Pgr4WheelFeels()) {
+    float rpm = 0.0f, suspensions[2] = {};
+    if (Be32(base, gearbox + 4)) {  // as the bike's sounds and vibration ask it (src/pgr4_haptics.cpp)
+      PPCContext call = ctx;
+      call.r3.u64 = gearbox;
+      sub_822FAEB8(call, base);
+      rpm = float(call.f1.f64);
+    }
+    for (uint32_t i = 0; i < 2; ++i) {
+      if (!Be32(base, bike + 0x89C + i * 0x1E0)) continue;  // the wheel's own body
+      PPCContext call = ctx;
+      call.r3.u64 = bike, call.r4.u64 = i;
+      sub_822F1168(call, base);
+      suspensions[i] = float(call.f1.f64);
+    }
+    Pgr4WheelFeelBike(base, bike, gearbox, rpm, suspensions);
+  }
 }
 
 // Development (18/11/2026, the frame-rate audit: work/audit_complet/cadence_fonctions.tsv): the
@@ -7127,22 +7372,30 @@ PGR4_CADENCE(5, sub_822E1210)
 //   rearBrakeForce (+0x134), x 9.81 x car[+1056] x 0.25 x wheel[+300] x params[+40] x params[+52].
 // Computed here from the same fields before the call (the call itself untouched), whatever the
 // pedal (the haptics need F at every pedal position), and handed to the haptics
-// (pgr4_haptics::OnBrake) with the pedal's F, dated by the step under way.
+// (pgr4_haptics::OnBrake) with the pedal's F, dated by the step under way; and to a racing wheel's
+// force feedback (01/01/2027, src/pgr4_wheel_force.cpp) with what the game made of it.
 namespace {
-void GameBrakeNote(const uint8_t* base, uint32_t wheel) {
+struct GameBrake {
+  uint32_t car = 0;  // 0: none
+  int index = -1;
+  bool front = false, abs = false;
+  float used = 0, pedal = 0, slip = 0;
+  float turned = 1;  // what the steering leaves of `used` that is not in it yet
+};
+GameBrake GameBrakeLaw(const uint8_t* base, uint32_t wheel) {
   const auto f = [&](uint32_t a) { return BeF(GuestBytes(base, a)); };
   const auto u = [&](uint32_t a) { return WheelBeU32(GuestBytes(base, a)); };
   const uint32_t car = u(wheel + 272);
-  if (car < 0x40000000u) return;
+  if (car < 0x40000000u) return {};
   const uint32_t params = u(car + 804);
-  if (params < 0x40000000u) return;
+  if (params < 0x40000000u) return {};
   const float zero = f(0x82002B08u), one = f(0x82258A24u);
   const float v = f(car + 464);
   const float w8 = f(wheel + 8), w300 = f(wheel + 300);
   const float pedal_f = (w8 < zero ? f(params + 304) : f(params + 308)) * f(0x82002AF4u) *
                         f(car + 1056) * f(0x82258A68u) * w300 * f(params + 40) * f(params + 52);
   const bool abs = GuestBytes(base, params + 300)[0] == 1 && std::fabs(v) > one;
-  float used = pedal_f;
+  float used = pedal_f, turned = 1;
   if (abs) {
     const float b = (w8 < zero ? f(params + 68) : f(params + 72)) * f(params + 52) *
                     f(params + 40) * f(wheel + 224) * w300;
@@ -7152,11 +7405,13 @@ void GameBrakeNote(const uint8_t* base, uint32_t wheel) {
     const float r7 = k + one, r6 = one - f(params + 84);
     float abs_f = ((r7 / w300) * a - (r6 / w300) * a) * f(wheel + 288) * f(0x82002534u) + b;
     if (w8 < zero && f(wheel + 60) > zero) {
-      const uint32_t steer = u(car + 808);
-      if (steer >= 0x40000000u) {
+      // A player's commands are lower (0x018218D8): the pads' profiles were made and settled without that part of the law, and
+      // are given what they had; the wheel has the whole of it (`turned`).
+      if (const uint32_t steer = u(car + 808)) {
         const float sv = f(steer + 12), side = f(wheel + 0) * sv;
-        if (side < zero) abs_f *= one - std::fabs(sv) * f(params + 312);
-        else if (side > zero) abs_f *= std::fabs(sv) * (f(params + 312) - one) + one;
+        if (side < zero) turned = one - std::fabs(sv) * f(params + 312);
+        else if (side > zero) turned = std::fabs(sv) * (f(params + 312) - one) + one;
+        if (steer >= 0x40000000u) abs_f *= std::exchange(turned, 1.0f);
       }
     }
     used = abs_f;
@@ -7165,15 +7420,36 @@ void GameBrakeNote(const uint8_t* base, uint32_t wheel) {
   // haptics' probe of the ABS step by step.
   const uint32_t off = wheel - (car + 0x4B0u);
   const int index = off % 0x170u == 0 && off / 0x170u < 4 ? int(off / 0x170u) : -1;
-  pgr4_haptics::OnBrake(base, car, index, abs, used, pedal_f, f(wheel + 236));
+  return {car, index, w8 < zero, abs, used, pedal_f, f(wheel + 236), turned};
 }
 }  // namespace
 REX_EXTERN(__imp__sub_822E63C0);
 REX_HOOK_RAW(sub_822E63C0) {
   if (g_cadence_on.load(std::memory_order_relaxed))
     g_cadence_calls[6].fetch_add(1, std::memory_order_relaxed);
-  if (REXCVAR_GET(pgr4_haptics)) GameBrakeNote(base, ctx.r3.u32);
+  const uint32_t wheel = ctx.r3.u32;
+  const bool pads = REXCVAR_GET(pgr4_haptics), feels = Pgr4WheelFeels();
+  const GameBrake brake = pads || feels ? GameBrakeLaw(base, wheel) : GameBrake{};
+  if (pads && brake.car)
+    pgr4_haptics::OnBrake(base, brake.car, brake.index, brake.abs, brake.used, brake.pedal, brake.slip);
+  // (the wheel, the torque on it, the time of this part of the step): the brake's and the rolling's, against its turn.
+  const float torque = float(ctx.f1.f64), step = float(ctx.f2.f64);
+  const float turns = feels && brake.car ? BeF(GuestBytes(base, wheel + 36)) : 0.0f;
+  const Pgr4HandbrakeSwap handbrake = Pgr4WheelHandbrakes(base, wheel);
   __imp__sub_822E63C0(ctx, base);
+  Pgr4WheelHandbraked(base, handbrake);
+  if (!feels || !brake.front) return;
+  const float pressed = BeF(GuestBytes(base, brake.car + 2880)), part = pressed * pressed, top = BeF(GuestBytes(base, 0x82002B24u));
+  if (!(part > BeF(GuestBytes(base, 0x82258A4Cu)))) return;
+  Pgr4WheelBraked(base, {.car = brake.car,
+                         .wheel = wheel,
+                         .front = true,
+                         .abs = brake.abs,
+                         .asked = std::clamp(part * brake.pedal, 0.0f, top),
+                         .most = std::max(brake.used * brake.turned, 0.0f),
+                         .law = std::clamp(part * brake.used * brake.turned, 0.0f, top),
+                         .made = float(ctx.f1.f64),
+                         .stops = step > 0 ? std::fabs(torque + turns / step) : 0.0f});
 }
 PGR4_CADENCE(7, sub_822F7538)
 PGR4_CADENCE(8, sub_8246E8A8)
@@ -7193,7 +7469,13 @@ PGR4_CADENCE(21, sub_828BAFB8)
 PGR4_CADENCE(22, sub_828C9068)
 PGR4_CADENCE(23, sub_828C91A8)
 PGR4_CADENCE(24, sub_822DD238)
-PGR4_CADENCE(25, sub_822DE7F0)
+REX_EXTERN(__imp__sub_822DE7F0);  // (a car's gearbox): its step
+REX_HOOK_RAW(sub_822DE7F0) {
+  if (g_cadence_on.load(std::memory_order_relaxed)) g_cadence_calls[25].fetch_add(1, std::memory_order_relaxed);
+  const uint32_t gearbox = ctx.r3.u32;
+  __imp__sub_822DE7F0(ctx, base);
+  Pgr4WheelDeclutches(base, gearbox);
+}
 PGR4_CADENCE(26, sub_822DED00)
 PGR4_CADENCE(27, sub_822E0250)
 PGR4_CADENCE(28, sub_822E0E68)
@@ -8223,6 +8505,164 @@ void Pgr4VibrationOptionHook(PPCRegister& r11, PPCRegister& f1) {
 void Pgr4SaveMenuSwitch(const char* key, bool value) {
   WriteTomlSetting(key, value ? "true" : "false");
 }
+void Pgr4SaveMenuSetting(const char* key, const std::string& value) { WriteTomlSetting(key, value); }
+// Local change (30/12/2026, Tazz: « un choix pour afficher ce compteur en vue cockpit, désactivé par défaut », « que tu
+// affiches celui de la vue pare-chocs comme tachymètre, et plus petit que sa taille actuelle », « 65 % »). Each frame
+// sub_8245CBD0 picks what a car's gauge (the car's + 0x295C) is in a view, by the view's camera (+ 0x1F0, its virtual
+// 0x58): 256 (chase) and 258 (bonnet) the round one at the right (style 1), 257 (bumper) the wide one at the middle
+// (style 0; 1 in split screen), any other none (-1, and sub_8245CDA8 draws nothing), 259 (cockpit) among them. Here, at
+// its third question, the cockpit is answered as the bumper: the game's own way for the rest, the pause menu's SPEEDO
+// HUD and HUD still deciding whether there is one at all (HUD.lua). Set by the race pause's OPTIONS (pgr4_menu.cpp,
+// PauseOptionsLua), or by a wheel's own key (Pgr4ToggleCockpitGauge). There from the start on the test track a wheel is
+// set on, where START opens no OPTIONS.
+REXCVAR_DEFINE_BOOL(pgr4_cockpit_gauge, false, "PGR4",
+                    "The race's speed, revs and gear in the cockpit view too (the race pause's OPTIONS)");
+REXCVAR_DEFINE_DOUBLE(pgr4_cockpit_gauge_size, 0.65, "PGR4",
+                      "The cockpit's gauge: its size, 1 the bumper view's own (one view on the screen)");
+REXCVAR_DEFINE_BOOL(pgr4_cockpit_gauge_right, false, "PGR4",
+                    "The cockpit's gauge: at the bottom right of the interface (off: at the middle, as in the bumper view)");
+bool Pgr4WheelSetup();  // src/pgr4_wheel_setup.cpp
+namespace {
+std::atomic<uint32_t> g_cockpit_gauges[4];  // by view: the gauge its cockpit has, 0 without
+std::atomic<bool> g_cockpit_views[4];       // by view: it is the cockpit's
+std::atomic<bool> g_test_track_gauge{true}, g_cockpit_gauge_unsaved{false};
+bool g_cockpit_gauge_scaled = false;        // c45 is this file's, not the game's: from one hook to the next
+uint32_t g_cockpit_gauge_c45[4] = {};       // the game's
+constexpr uint32_t kDevice = 0x82A93860, kDeviceC45 = 0x780 + 45 * 16;
+// c45 has changed: its group of four, the one sub_8245CDA8 marks for c44 (li r12,1; rldicr r12,r12,52,63).
+void MarkC44ToC47(uint32_t device) { GuestStore32(device, GuestLoad32(device) | 1u << (52 - 32)); }
+}  // namespace
+void Pgr4CockpitGaugeHook(PPCRegister& r3, PPCRegister& r29, PPCRegister& r31) {
+  constexpr uint32_t kBumper = 257, kCockpit = 259;
+  const uint32_t camera = r3.u32, gauge = r31.u32;
+  const bool shown = camera == kCockpit && (Pgr4WheelSetup() ? g_test_track_gauge.load(std::memory_order_relaxed)
+                                                             : REXCVAR_GET(pgr4_cockpit_gauge));
+  g_cockpit_views[r29.u32 & 3].store(camera == kCockpit, std::memory_order_relaxed);
+  if (shown) r3.u64 = kBumper;
+  g_cockpit_gauges[r29.u32 & 3].store(shown ? gauge : 0, std::memory_order_relaxed);
+  static uint32_t last[4] = {};  // development: each view's camera and answer, as they change
+  const uint32_t view = r29.u32 & 3, now = camera << 1 | uint32_t(shown);
+  if (last[view] == now || REXCVAR_GET(pgr4_native_capture_dir).empty()) return;
+  last[view] = now;
+  REXLOG_INFO("PGR4 cockpit gauge probe: view {} camera {}{}", r29.u32, camera,
+              camera != kCockpit ? "" : shown ? ": the bumper's gauge" : ": no gauge, as the game");
+}
+// Its size: sub_8245CDA8 draws the gauge's parts, whose vertices hold the size the race was loaded with, all with
+// vsHUDDials (D0BDE97BD02A44A2): turned about their pivot (c83, c88.zw), moved to their place (c88.xy, c44), then
+// through c45, the interface's projection (x and y scales, x and y offsets), last. Just before its loop (r26 the gauge,
+// c44 written and marked) c45 is reduced about the middle of the gauge's lower edge, which stays where it is; the game's
+// is put back just after it. Only the wide gauge (style 0: never in split screen) of a view in its cockpit: else nothing
+// is written. Its place: the middle's x, the top's y, the width and the height at + 0x44..0x50 (sub_8245C2A8), in the
+// interface's 640x480. Or, as the player chooses (Tazz, the same day: « ajouter sa position, avec comme choix centre ou
+// droite, et centre par défaut »), at the lower right: the lower edge of its place on that of the round gauge's, the
+// chase view's (+ 0x54..0x60, sub_8245C310), and its own right edge, its farthest part's (0.48 to 0.89 of half its
+// place, by the car), on the interface's, where c45 puts x at 1.
+void Pgr4CockpitGaugeDrawHook(PPCRegister& r26) {
+  const uint32_t gauge = r26.u32;
+  if (GuestLoad32(gauge + 0x24) != 0) return;
+  if (std::none_of(std::begin(g_cockpit_gauges), std::end(g_cockpit_gauges),
+                   [&](const auto& one) { return one.load(std::memory_order_relaxed) == gauge; }))
+    return;
+  const double size = REXCVAR_GET(pgr4_cockpit_gauge_size);
+  const bool right = REXCVAR_GET(pgr4_cockpit_gauge_right);
+  if (!(size > 0.0 && size <= 1.0) || (size == 1.0 && !right)) return;
+  const uint32_t device = GuestLoad32(kDevice), c45 = device + kDeviceC45;
+  float was[4], now[4], place[4];
+  for (uint32_t k = 0; k < 4; ++k) {
+    g_cockpit_gauge_c45[k] = GuestLoad32(c45 + k * 4);
+    was[k] = std::bit_cast<float>(g_cockpit_gauge_c45[k]);
+    place[k] = std::bit_cast<float>(GuestLoad32(gauge + 0x44 + k * 4));
+  }
+  float about[2] = {place[0], place[1] + place[3]}, to[2] = {about[0], about[1]};
+  if (right) {
+    // Its parts (+ 0x8C, + 0x94 of them), those of this style (+ 0x18): the middle's x at + 0x20, half the width at
+    // + 0x30 (sub_8245C620, sub_8245C908, sub_8245D358).
+    const uint32_t parts = GuestLoad32(gauge + 0x8C), count = GuestLoad32(gauge + 0x94);
+    for (uint32_t k = 0; k < count; ++k)
+      if (const uint32_t part = GuestLoad32(parts + k * 4); part && GuestLoad32(part + 0x18) == 0)
+        about[0] = std::max(about[0], std::bit_cast<float>(GuestLoad32(part + 0x20)) +
+                                          std::bit_cast<float>(GuestLoad32(part + 0x30)));
+    to[0] = (1.0f - was[2]) / was[0];
+    if (Pgr4HudIsWhole()) to[0] = Pgr4HudWholeFrame().left + Pgr4HudWholeFrame().width;
+    to[1] = std::bit_cast<float>(GuestLoad32(gauge + 0x58)) + std::bit_cast<float>(GuestLoad32(gauge + 0x60));
+  }
+  for (uint32_t k = 0; k < 2; ++k) {
+    now[k] = float(was[k] * size);
+    now[k + 2] = float(was[k + 2] + (to[k] - size * about[k]) * was[k]);
+  }
+  for (uint32_t k = 0; k < 4; ++k) GuestStore32(c45 + k * 4, std::bit_cast<uint32_t>(now[k]));
+  MarkC44ToC47(device);
+  g_cockpit_gauge_scaled = true;
+  static double said[2] = {};  // development: the values, at each new size or place
+  if ((said[0] == size && said[1] == to[0]) || REXCVAR_GET(pgr4_native_capture_dir).empty()) return;
+  said[0] = size, said[1] = to[0];
+  REXLOG_INFO("PGR4 cockpit gauge probe: size {:.3f}, {:.1f} {:.1f} put at {:.1f} {:.1f} (its place {:.1f} {:.1f} {:.1f} {:.1f}, c44 "
+              "{:.2f} {:.2f}): c45 {:.7f} {:.7f} {:.4f} {:.4f} -> {:.7f} {:.7f} {:.4f} {:.4f}",
+              size, about[0], about[1], to[0], to[1], place[0], place[1], place[2], place[3],
+              std::bit_cast<float>(GuestLoad32(gauge + 0x6C)), std::bit_cast<float>(GuestLoad32(gauge + 0x70)),
+              was[0], was[1], was[2], was[3], now[0], now[1], now[2], now[3]);
+}
+void Pgr4CockpitGaugeDrawnHook() {
+  if (!g_cockpit_gauge_scaled) return;
+  g_cockpit_gauge_scaled = false;
+  const uint32_t device = GuestLoad32(kDevice);
+  for (uint32_t k = 0; k < 4; ++k) GuestStore32(device + kDeviceC45 + k * 4, g_cockpit_gauge_c45[k]);
+  MarkC44ToC47(device);
+}
+// A wheel's key for it (Tazz, 30/12/2026: « dans la config au volant tu vas ajouter une touche qui permet de l'afficher
+// ou non »): the OPTIONS' own setting, shown at once and written once the race is paused or over (Pgr4KeepCockpitGauge).
+// On the test track the key is only tried: the setting stays as it was. Nothing in another view, where it would not show.
+void Pgr4ToggleCockpitGauge() {
+  if (std::none_of(std::begin(g_cockpit_views), std::end(g_cockpit_views),
+                   [](const auto& one) { return one.load(std::memory_order_relaxed); })) {
+    REXLOG_INFO("PGR4 cockpit gauge: the wheel's key, not in the cockpit: nothing changed");
+    return;
+  }
+  bool on = false;
+  if (Pgr4WheelSetup()) {
+    on = !g_test_track_gauge.load(std::memory_order_relaxed);
+    g_test_track_gauge.store(on, std::memory_order_relaxed);
+  } else {
+    on = !REXCVAR_GET(pgr4_cockpit_gauge);
+    REXCVAR_SET(pgr4_cockpit_gauge, on);
+    g_cockpit_gauge_unsaved.store(true, std::memory_order_relaxed);
+  }
+  REXLOG_INFO("PGR4 cockpit gauge: {} by the wheel's key", on ? "shown" : "hidden");
+}
+void Pgr4KeepCockpitGauge() {
+  if (!g_cockpit_gauge_unsaved.exchange(false, std::memory_order_relaxed)) return;
+  const bool on = REXCVAR_GET(pgr4_cockpit_gauge);
+  Pgr4SaveMenuSwitch("pgr4_cockpit_gauge", on);
+  REXLOG_INFO("PGR4 cockpit gauge: pgr4_cockpit_gauge {} written to pgr4.toml", on);
+}
+int CockpitGaugePercent();  // src/pgr4_menu.cpp
+void Pgr4SetCockpitGaugeSize(int percent) {
+  const int was = CockpitGaugePercent();
+  if (percent != was) {
+    REXCVAR_SET(pgr4_cockpit_gauge_size, percent / 100.0);
+    WriteTomlSetting("pgr4_cockpit_gauge_size", std::format("{:.2f}", percent / 100.0));
+  }
+  REXLOG_INFO("PGR4 menu: the cockpit's gauge's size saved from the race pause's OPTIONS: {}% -> {}%{}", was, percent,
+              percent != was ? ", written to pgr4.toml" : ", unchanged");
+}
+void Pgr4SetCockpitGaugeRight(bool right) {
+  const bool was = REXCVAR_GET(pgr4_cockpit_gauge_right);
+  if (right != was) {
+    REXCVAR_SET(pgr4_cockpit_gauge_right, right);
+    Pgr4SaveMenuSwitch("pgr4_cockpit_gauge_right", right);
+  }
+  REXLOG_INFO("PGR4 menu: the cockpit's gauge's place saved from the race pause's OPTIONS: {} -> {}{}",
+              was ? "right" : "middle", right ? "right" : "middle", right != was ? ", written to pgr4.toml" : ", unchanged");
+}
+void Pgr4SetCockpitGauge(bool on) {
+  const bool was = REXCVAR_GET(pgr4_cockpit_gauge);
+  if (on != was) {
+    REXCVAR_SET(pgr4_cockpit_gauge, on);
+    Pgr4SaveMenuSwitch("pgr4_cockpit_gauge", on);
+  }
+  REXLOG_INFO("PGR4 menu: the cockpit's gauge saved from the race pause's OPTIONS: pgr4_cockpit_gauge {} -> {}{}", was, on,
+              on != was ? ", written to pgr4.toml" : ", unchanged");
+}
 // Local change (04/12/2026, Tazz: « une option sous vibration qui s'appelle gachette adaptative
 // avec le chois activé / desactivé (activé par defaut) »; 08/12/2026 15:57: « sur off il coupe tout
 // les effets lié a l'adapattif »): the menus' DUALSENSE EFFECTS saved as OFF (pgr4_menu.cpp,
@@ -8289,9 +8729,16 @@ bool VibrationEnhanced(uint8_t option) { return option != 0 && option != 2; }
 REXCVAR_DEFINE_BOOL(pgr4_haptics_before_start, true, "PGR4",
                     "VIBRATION ENHANCED: the pads' effects and the DualSense's triggers from the end of "
                     "the load in a rolling start, while the game drives to the line (false: from the line)");
+// Issue 66 (30/12/2026): the game's last call of a vehicle's mixer, as it ends (sub_822DF5D0, a bike's sub_822F9D18), was
+// taken for its drive to the line when a rolling start was left before it: the vehicle, linked again, was read at each
+// physics step after its memory was given back.
+REXCVAR_DEFINE_BOOL(pgr4_haptics_vehicle_end, true, "PGR4",
+                    "VIBRATION ENHANCED: a vehicle the game stops or destroys is let go at once, before the line of a "
+                    "rolling start too (false: as in 2.0)");
 extern std::atomic<bool> g_pgr4_dev;  // pgr4-native draw.cpp: development only
 extern bool g_pgr4_race_screen;       // pgr4-native draw.cpp
 namespace {
+thread_local bool t_vehicle_stops = false;  // inside sub_822DF5D0 or sub_822F9D18
 constexpr uint32_t kPadsManager = 0x82A90680, kRollingStart = 0x82B5E391;
 float BeFloatAt(const uint8_t* base, uint32_t a) {
   const uint32_t u = WheelBeU32(GuestBytes(base, a));
@@ -8319,17 +8766,25 @@ int PadOfVehicle(const uint8_t* base, uint32_t vehicle, bool bike) {
 bool PadEnhanced(const uint8_t* base, int pad) {
   return VibrationEnhanced(GuestBytes(base, kPadsManager + uint32_t(pad) * 0x760)[0x430]);
 }
-// The game drives this pad's vehicle to the line of a rolling start.
-bool DrivenToTheLine(const uint8_t* base, uint32_t vehicle, bool bike) {
+// The game drives this vehicle to the line of a rolling start.
+bool ToTheLine(const uint8_t* base, uint32_t vehicle) {
   if (!GuestBytes(base, kRollingStart)[0]) return false;
   if (WheelBeU32(GuestBytes(base, vehicle + 0x14)) != 1) return false;
   if (!GuestBytes(base, vehicle + 0x19)[0]) return false;  // stopped (sub_82303770)
-  const int pad = PadOfVehicle(base, vehicle, bike);
-  if (pad < 0 || pad > 3 || !PadEnhanced(base, pad)) return false;
-  if (!REXCVAR_GET(pgr4_haptics) || !REXCVAR_GET(pgr4_haptics_before_start)) return false;
   const int index = RaceIndexOf(base, vehicle);
   return index >= 0 && !RaceStartedOf(base, index);
 }
+// ... and its pad has its effects by then.
+bool DrivenToTheLine(const uint8_t* base, uint32_t vehicle, bool bike) {
+  if (!ToTheLine(base, vehicle)) return false;
+  const int pad = PadOfVehicle(base, vehicle, bike);
+  if (pad < 0 || pad > 3 || !PadEnhanced(base, pad)) return false;
+  return REXCVAR_GET(pgr4_haptics) && REXCVAR_GET(pgr4_haptics_before_start);
+}
+}  // namespace
+// The same for a racing wheel (src/pgr4_wheel_force.cpp).
+bool Pgr4DrivenToTheLine(const uint8_t* base, uint32_t vehicle) { return ToTheLine(base, vehicle); }
+namespace {
 // The probe's part of the mixers: their calls before the line by pad, the motors' largest.
 struct BeforeStart {
   uint32_t calls = 0;
@@ -8345,7 +8800,8 @@ void MixerHook(PPCContext& ctx, uint8_t* base, bool bike,
   const uint32_t state = ctx.r3.u32;
   uint64_t r4 = ctx.r4.u64;
   const uint32_t vehicle = state - (bike ? 0xDC0 : 0x32C);
-  const bool before_start = (r4 & 0xFF) == 0 && DrivenToTheLine(base, vehicle, bike);
+  const bool stops = t_vehicle_stops && REXCVAR_GET(pgr4_haptics_vehicle_end);
+  const bool before_start = (r4 & 0xFF) == 0 && !stops && DrivenToTheLine(base, vehicle, bike);
   if (before_start) r4 = 1;  // pgr4_haptics_before_start
   const bool active = (r4 & 0xFF) != 0;
   const int32_t n = StepCount(base);
@@ -8483,8 +8939,10 @@ void Pgr4HapticsStartProbe(const uint8_t* base) {
       ++p.lines;
       line("");
     }
-    const bool off =
-        enhanced && REXCVAR_GET(pgr4_haptics) && (!s.linked || (s.kind > 0 && !s.owned));
+    // Paused (0x82A235D8 + 0x3E, as src/pgr4_wheel.cpp's kNotPaused), the game stops its vehicles (sub_82303818):
+    // no haptics, as in any race's pause.
+    const bool off = GuestBytes(base, 0x82A235D8 + 0x3E)[0] != 0 && enhanced && REXCVAR_GET(pgr4_haptics) &&
+                     (!s.linked || (s.kind > 0 && !s.owned));
     if (!off) {
       p.off_since = -1.0;
     } else if (p.off_since < 0.0) {
@@ -8528,7 +8986,9 @@ REX_EXTERN(sub_822DCA98);
 REX_EXTERN(__imp__sub_822E2880);
 REX_HOOK_RAW(sub_822E2880) {
   const uint32_t car = ctx.r3.u32;
+  Pgr4WheelUpdates(car);
   __imp__sub_822E2880(ctx, base);
+  Pgr4WheelUpdates(0);
   if (!car || !DrivenToTheLine(base, car, false)) return;
   const uint32_t state = car + 0x32C;
   ctx.r3.u64 = state;
@@ -8548,6 +9008,30 @@ REX_EXTERN(__imp__sub_822F79D8);
 REX_HOOK_RAW(sub_822F79D8) {
   Pgr4CadenceCount(41);  // the cadence probe's count (pgr4_cadence_probe): the game's calls
   MixerHook(ctx, base, true, __imp__sub_822F79D8);
+}
+// A vehicle's stop, by its method 0x64: its mixer with r4 0, then zeros to its pad (a car: and to its wheel).
+REX_EXTERN(__imp__sub_822DF5D0);
+REX_HOOK_RAW(sub_822DF5D0) {
+  const bool was = std::exchange(t_vehicle_stops, true);
+  __imp__sub_822DF5D0(ctx, base);
+  t_vehicle_stops = was;
+}
+REX_EXTERN(__imp__sub_822F9D18);
+REX_HOOK_RAW(sub_822F9D18) {
+  const bool was = std::exchange(t_vehicle_stops, true);
+  __imp__sub_822F9D18(ctx, base);
+  t_vehicle_stops = was;
+}
+// A car's end (r3 the car), a bike's (its method 0, r3 the bike): before anything of it is given back.
+REX_EXTERN(__imp__sub_822E59E0);
+REX_HOOK_RAW(sub_822E59E0) {
+  pgr4_haptics::OnVehicleGone(ctx.r3.u32, REXCVAR_GET(pgr4_haptics_vehicle_end));
+  __imp__sub_822E59E0(ctx, base);
+}
+REX_EXTERN(__imp__sub_8231EB60);
+REX_HOOK_RAW(sub_8231EB60) {
+  pgr4_haptics::OnVehicleGone(ctx.r3.u32, REXCVAR_GET(pgr4_haptics_vehicle_end));
+  __imp__sub_8231EB60(ctx, base);
 }
 // sub_822DCA98 (the pads' vibration; r3 the pads' manager 0x82A90680, r4 the pad, r5 r6 the motors
 // as 0-65535, read in full 04/12/2026): it keeps the motors only while (mgr+0x1D95 & 0x40) and not
@@ -9641,4 +10125,57 @@ REX_HOOK_RAW(sub_82421D60) {
   const uint32_t model = ctx.r3.u32;
   __imp__sub_82421D60(ctx, base);
   FitMirrors(base, model);
+}
+
+// Local change (01/01/2027): a rare stop while the menus load, "Call to invalid or unregistered function at guest
+// address 0xF800009C" (once in 392 loads on the bench). Each of the engine's threads (sub_828A0588) puts its handle in
+// a slot of its own (KeTlsSetValue), whose number is got once by the first of them to come (sub_828A04E8). But that
+// function raises its flag (0x82CAAE44) before the number is there (0x82CAAE40): a second thread that comes in between
+// reads 0, the slot of the C library, where the address of a function belongs (sub_828E1380). At that thread's first
+// rand() the C library calls what it finds there (sub_828E1440): the thread's handle. The game starts two threads in a
+// row (sub_82312558), which the console kept on the core of the one that made them; here they really run together.
+// The game's own function is called before the first of them starts, when nothing else can be in it.
+REXCVAR_DEFINE_BOOL(pgr4_engine_thread_slot_first, true, "PGR4",
+                    "Have the slot of the engine's threads before the first of them starts: two that started together "
+                    "could take the C library's, and the game stopped while its menus loaded (read as they start)");
+REX_EXTERN(sub_828A04E8);
+REX_EXTERN(__imp__sub_828A0650);
+REX_HOOK_RAW(sub_828A0650) {  // r3 the thread, r4 its stack, r5 its priority
+  const uint32_t thread = ctx.r3.u32, from = uint32_t(ctx.lr);
+  const bool had = Be32(base, 0x82CAAE44) & 1;
+  if (REXCVAR_GET(pgr4_engine_thread_slot_first)) {
+    const auto r3 = ctx.r3, r4 = ctx.r4, r5 = ctx.r5;
+    const auto lr = ctx.lr;
+    sub_828A04E8(ctx, base);
+    ctx.r3 = r3, ctx.r4 = r4, ctx.r5 = r5, ctx.lr = lr;
+  }
+  const uint32_t slot = Be32(base, 0x82CAAE40);
+  __imp__sub_828A0650(ctx, base);
+  if (!REXCVAR_GET(pgr4_native_capture_dir).empty())
+    REXLOG_INFO("PGR4 engine thread: {:08X} started from {:08X}, handle {:08X}, runs {:08X}; the slot {} then ({})", thread,
+                from, Be32(base, thread + 4), Be32(base, Be32(base, thread) + 4), slot,
+                had ? "had before" : REXCVAR_GET(pgr4_engine_thread_slot_first) ? "got now" : "left to the threads");
+}
+// Its probe, on the thread itself just after its handle is put away (sub_828A0588's own next call, the only one): the
+// C library's slot (0x82A7EECC) holds nothing yet, or the function it puts there (0x82CAC258). In a release, only a fault.
+REX_EXTERN(__imp__KeTlsGetValue);
+REX_EXTERN(__imp__sub_828A0468);
+REX_HOOK_RAW(sub_828A0468) {
+  const auto r3 = ctx.r3, r4 = ctx.r4;
+  const auto lr = ctx.lr;
+  const auto held = [&](uint32_t slot) {
+    ctx.r3.u64 = slot;
+    __imp__KeTlsGetValue(ctx, base);
+    return ctx.r3.u32;
+  };
+  const uint32_t slot = Be32(base, 0x82CAAE40), library = Be32(base, 0x82A7EECC);
+  const uint32_t handle = held(slot), function = held(library);
+  if (function && function != Be32(base, 0x82CAC258))
+    REXLOG_WARN("PGR4 engine thread: FAULT: the C library's slot {} holds {:08X}, this thread's slot {} {:08X}", library,
+                function, slot, handle);
+  else if (!REXCVAR_GET(pgr4_native_capture_dir).empty())
+    REXLOG_INFO("PGR4 engine thread: handle {:08X} in slot {}, the C library's slot {} holds {:08X}: OK", handle, slot,
+                library, function);
+  ctx.r3 = r3, ctx.r4 = r4, ctx.lr = lr;
+  __imp__sub_828A0468(ctx, base);
 }

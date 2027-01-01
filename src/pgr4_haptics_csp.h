@@ -60,11 +60,14 @@ int SlotOf(int pad);
 // the coils get it; read only while SetMotorTap is on (the coils' ring is not fed by it).
 // The roads' rolling (pgr4_haptics_motor_road, 08/12/2026): a wheel's Asphalt_, Concrete_, Tarmac_,
 // Sandy_, Snow_, MetalPlate_ and Spray_Road_Sound, on both motors.
-enum Mo : int { kMoCrash, kMoScrape, kMoLanding, kMoSurface, kMoSkidFront, kMoSkidRear, kMoPop, kMoRough, kMoStrip, kMoRoad, kMos };
+enum Mo : int { kMoCrash, kMoScrape, kMoLanding, kMoSurface, kMoSkidFront, kMoSkidRear, kMoPop, kMoRough, kMoStrip, kMoRoad, kMos,
+                // Past the pads' own classes, a racing wheel's (31/12/2026): the cobbles of kMoRough by themselves (its grass and
+                // gravel are felt there by the game's wave for them). They stay in kMoRough too: a pad's levels are as they were.
+                kMoCobbles = kMos, kMoHeard };
 void SetMotorTap(bool on);
 // The sounds' slots (SlotOf): one per pad.
 constexpr int kSlots = 4;
-// A slot's classes' largest |sample| since the last call and the time rendered (false when nothing
+// A slot's classes' (kMoHeard of them) largest |sample| since the last call and the time rendered (false when nothing
 // was rendered since, or the motors' tap is off).
 bool TakeMotors(int slot, float* peak, double& span_s);
 

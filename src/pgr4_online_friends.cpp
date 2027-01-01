@@ -21,15 +21,20 @@
 #include <rex/system/kernel_state.h>
 #include <rex/system/xmemory.h>
 
+#include <rex/input/input_system.h>
+
 #include "online/account.h"
 #include "online/friends.h"
 #include "online/letters.h"
 #include "online/levels.h"
 #include "pgr4_achievement_notice.h"
+#include "pgr4_device_signs.h"
 #include "pgr4_notice_sound.h"
 #include "pgr4_online.h"
 #include "pgr4_online_friends_text.h"
 #include "pgr4_online_sessions.h"
+#include "pgr4_wheel.h"
+#include "pgr4_wheel_setup.h"  // its test track from the options
 
 REX_EXTERN(sub_82505EE0);  // (Lua state, index): the number there
 REX_EXTERN(sub_82309188);  // (a text, its name): its identifier
@@ -50,6 +55,14 @@ REXCVAR_DEFINE_BOOL(pgr4_online_notice_race_top, true, "PGR4",
 REXCVAR_DEFINE_BOOL(pgr4_online_notice_window, true, "PGR4",
                     "The friends' notices are small windows of the game's own, with its sticker; off: a plain "
                     "black box (read when the game starts)");
+// Tazz, 29/12/2026: « devrait simplement pas y avoir de condition pour les notifs, elles devraient toujours
+// s'afficher, sauf en chargement ».
+REXCVAR_DEFINE_BOOL(pgr4_online_notice_always, true, "PGR4",
+                    "The notices are shown over whatever is on the screen, the game's windows, its saves, the "
+                    "photo mode and the title screen too: only a loading hides them (off: they wait)");
+REXCVAR_DEFINE_BOOL(pgr4_online_notice_missed, true, "PGR4",
+                    "A friend request accepted while the game was closed or its connection was down is told "
+                    "too (read when the game starts)");
 // The console showed its own notices for a time of its own, which no file of the game says: Windows' "short"
 // length for a toast. Its "long" one, 25 s, was the invitations' until 27/12/2026 (Tazz: "far too long").
 REXCVAR_DEFINE_DOUBLE(pgr4_online_notice_seconds, 7, "PGR4",
@@ -60,6 +73,13 @@ REXCVAR_DEFINE_BOOL(pgr4_online_friends_join, true, "PGR4",
 REXCVAR_DEFINE_BOOL(pgr4_online_friends_main_menu, true, "PGR4",
                     "Y opens the FRIENDS window in the main menu too, with an account connected (read as that "
                     "menu opens)");
+// Tazz, 01/01/2027: « tu vas aussi mapper la touche guide qui permet d'ouvrir ce menu partout ».
+// Tazz, 01/01/2027: « il faut toujours la bloquer en chargement », the wheel's, the controllers' and the keyboard's.
+REXCVAR_DEFINE_BOOL(pgr4_guide_not_loading, true, "PGR4",
+                    "The Guide button does nothing while the game is loading: nothing opens then, nor once it is over");
+REXCVAR_DEFINE_BOOL(pgr4_online_guide_friends, true, "PGR4",
+                    "Player 1's Xbox or PS button opens the FRIENDS window on any screen, with an account connected; "
+                    "in a race, over its pause menu");
 REXCVAR_DEFINE_BOOL(pgr4_online_friends, true, "PGR4",
                     "The online mode's friends: the FRIENDS window, notices, invitations and presence");
 // Tazz, 29/12/2026: « cette touche déjà doit être inviter des amis ».
@@ -77,7 +97,32 @@ REXCVAR_DEFINE_BOOL(pgr4_online_invite_anywhere, true, "PGR4",
 REXCVAR_DEFINE_BOOL(pgr4_online_hide_player_review, true, "PGR4",
                     "The results of an online race no longer offer to submit a player review: that window was "
                     "the console's");
+// Tazz, 01/01/2027: « il faudrait un autre onglet qui affiche tous les joueurs en ligne avec leur statut », « à droite
+// ajouter mon statut : public / amis / invisible ».
+REXCVAR_DEFINE_BOOL(pgr4_online_players, true, "PGR4",
+                    "Everybody online in the friends' window, in its second tab, with each player's card, the "
+                    "invitations of those who are not friends, and this player's own status; off: the friends alone, as "
+                    "before (read when the game starts)");
+REXCVAR_DEFINE_STRING(pgr4_online_status, "public", "PGR4",
+                      "To whom this player is shown online: public, friends or invisible (its tab in the friends' window)");
+// Tazz: « ajouter une icône pour dire si les joueurs jouent manette, volant, clavier ».
+REXCVAR_DEFINE_BOOL(pgr4_online_device_signs, true, "PGR4",
+                    "A sign before each player's nickname, in the friends' window and the online lobbies: a controller, "
+                    "a wheel or a keyboard");
+// Tazz: « je crois que ça écrit partie personnalisée quand on crée dans le online ou dans le 1 joueur ».
+REXCVAR_DEFINE_BOOL(pgr4_online_custom_words, true, "PGR4",
+                    "A custom race of the online mode is told as one, apart from those of a PC or a local network");
+// Tazz: « Y amis au menu principal doit maintenant s'appeler online menu, et pareil pour le amis de jeu en ligne ».
+REXCVAR_DEFINE_BOOL(pgr4_online_menu_name, true, "PGR4",
+                    "The lines that open the friends' window, in the main menu and the online page, say ONLINE MENU "
+                    "(off: FRIENDS)");
+// Tazz: « on va devoir utiliser petite gâchette gauche/droite du coup, faut revoir les inputs pour ce menu ».
+REXCVAR_DEFINE_BOOL(pgr4_online_shoulder_tabs, true, "PGR4",
+                    "LB and RB turn the tabs of the friends' window, this player's status is the third, and X asks "
+                    "whether to remove or to block (off: the d-pad turns two tabs, LB is the status and RB blocks; "
+                    "read as the game starts)");
 bool Pgr4P2Probe();  // src/pgr4_profile.cpp: development, pgr4_native_capture_dir set
+void Pgr4SaveMenuSetting(const char* key, const std::string& value);  // src/pgr4_hooks.cpp: in pgr4.toml
 
 namespace {
 
@@ -96,6 +141,7 @@ constexpr uint32_t kFirstUser = 0x82BFE2C0;    // player 1's copy of its user's 
 // The race's players (sub_8265B2E8): +0 made, +1 joined, +0xC 1 once its host has sent this PC out.
 constexpr uint32_t kRaceSession = 0x82A42AF8;
 constexpr uint32_t kScreenState = 0x82CA6EB8;  // sub_82882AC8: 2 while a screen lives
+constexpr uint32_t kPopupThere = 0x82CAA7A8;   // UIScreen.IsPopupActive's byte (sub_82892EE8)
 
 constexpr int kRows = 8, kColumns = 10, kLines = 4;
 enum Slot : uint32_t {
@@ -118,25 +164,51 @@ enum Slot : uint32_t {
   kOut,
   kMenuLine,  // the main menu's, at its right
   kTeamLine,  // a race's lobby: the game's own line that changes the team, at the left
+  kTab,       // the second tab's name
+  kCross,     // what turns them: LB before the first, or the d-pad between two
+  kStatus,    // this player's own
+  kCount,     // the row chosen, of how many
+  kPlayerName,  // the card of a player of that tab: who,
+  kPlayerDoing,  // what they are doing,
+  kPlayerSays,   // what they are to this player, or what became of what was asked,
+  kPlayerLine,   // and what can be done: two lines over "back"
+  kThird = kPlayerLine + 3,  // the third tab's name
+  kTurnRight,                // RB after the last
   kSlots
 };
 constexpr size_t kSlotChars = 224;
 
 // Pgr4FriendsCall's `what`, and the buttons of kButton.
-enum What { kOpen = 1, kPoll, kButton, kClosed, kNotice, kLeaveAnswer, kNoticePlace, kOutRead, kMenuLineOn };
-enum Button { kA = 1, kB, kX, kY, kRb, kStart, kUp, kDown, kLeft, kRight };
+enum What {
+  kOpen = 1, kPoll, kButton, kClosed, kNotice, kLeaveAnswer, kNoticePlace, kOutRead, kMenuLineOn,
+  kView,   // the window as it is: the tab shown, how they turn, kViewSigns
+  kSigns,  // the rows' signs: four values a row, 0 none, 1 + Device
+  kLobbySigns,  // the same, of the lobby's lines
+  kLoading,     // the game is loading, or no more
+};
+enum Button { kA = 1, kB, kX, kY, kRb, kStart, kUp, kDown, kLeft, kRight, kLb };
+// Beside the tab shown: two with the d-pad between them, or two or three between LB and RB; the rows' signs.
+enum : int { kViewCross = 4, kViewTwo = 8, kViewThree = 12, kViewSigns = 16 };
+enum : int { kFriendsTab, kPlayersTab, kStatusTab };
 // kButton's answer.
 enum Sound { kSilent, kMove, kNext, kBack };
 // kNotice's `a`, and its answer: 0 nothing, 1 a notice, 2 to 3 an invitation and how long the button has
 // been held, or these.
-enum : uint32_t { kInRace = 1, kPopup = 2, kIdle = 4 };
-constexpr double kPause = -1, kAskLeave = -2, kShowCard = -3, kLeaveParty = -4, kSayOut = -5;
+enum : uint32_t { kInRace = 1, kPopup = 2, kIdle = 4, kLoaded = 8 };
+constexpr double kPause = -1, kAskLeave = -2, kShowCard = -3, kLeaveParty = -4, kSayOut = -5, kPhotoBack = -6,
+                 kOpenWindow = -7;
 
 enum Page { kOnlinePage, kPartyLobby, kRaceLobby, kCardPage };
-enum class Mode { kList, kConfirm, kLetters, kCard };
+enum class Mode { kList, kConfirm, kLetters, kCard, kPlayer };  // kCard: the game's own screens'; kPlayer: the second tab's
 
 std::mutex g_mutex;  // everything below
 std::shared_ptr<Friends> g_friends;
+bool g_everybody = false;  // pgr4_online_players as the game started
+bool g_shoulders = false;  // pgr4_online_shoulder_tabs, with everybody's tab, as the game started
+int g_doing = 0;           // what the game says this player is doing
+int g_device = -1;         // what they play with, as last told
+bool g_status_kept = true;  // in pgr4.toml
+std::chrono::steady_clock::time_point g_status_at;  // when it changed
 bool g_stopped = false;
 std::string g_number, g_screen;
 int g_language = 2;
@@ -151,8 +223,17 @@ struct Window {
   Mode mode = Mode::kList;
   std::string selected;  // its number
   size_t row = 0, top = 0;
+  int tab = kFriendsTab;
+  struct Place {
+    std::string selected;
+    size_t row = 0, top = 0;
+  } places[3];    // where each tab was left
+  bool watches = false;  // everybody online is being read
+  Friend player;  // Mode::kPlayer: as last seen
+  bool player_gone = false;
   FriendAsk confirm = FriendAsk::kRemove;
   bool confirm_join = false;  // into their game, instead of `confirm`
+  bool confirm_which = false;  // A for `confirm`, or Y to block them
   std::string confirm_number, confirm_name;
   std::string typed;
   size_t line = 1, column = 0;
@@ -197,6 +278,8 @@ uint32_t g_shown_as = 0;               // another each time a notice comes
 std::vector<std::string> g_accepting;  // nicknames of requests accepted from their notice, not answered yet
 Clock::time_point g_tick;
 bool g_visible = false;
+double g_draw = 0;  // what the script draws: kNotice's answer from 0 on
+int g_popup_was = -1;  // a notice being made: the game's byte before; -1: none
 
 struct Hold {
   bool down = false, ours = false, done = false;
@@ -210,9 +293,10 @@ struct Join {
   std::string number, name;
   RoomId room = 0;
   bool invited = false;  // the invitation ends with it
+  bool stranger = false;  // not a friend, and uninvited: the places open to all only
   uint64_t ticket = 0;
   bool asked = false;  // kAsking: the popup seen
-  double waited = 0;   // kGiven
+  double waited = 0;   // kGiven; in the photo mode, until the next B
   bool fault = false;
 } g_join;
 
@@ -291,9 +375,14 @@ std::u16string AtRight(std::initializer_list<text::Text> which);
 void ComposeFixed(uint8_t* base) {
   Set(base, kCardBack, AtRight({text::kBtBack}));
   Set(base, kOut, Say(text::kSentOut));
-  Set(base, kEntry, Say(text::kTitle));
-  Set(base, kEntryHelp, Say(text::kEntryHelp));
-  Set(base, kMenuLine, Say(text::kTitle) + u" ~~{Y}~~");  // as the game's own IDS_CHANGE_USERS there
+  const bool menu = REXCVAR_GET(pgr4_online_menu_name);
+  const std::u16string name = Say(menu ? text::kOnlineMenu : text::kTitle);
+  Set(base, kEntry, name);
+  Set(base, kEntryHelp, Say(menu && g_everybody ? text::kOnlineMenuHelp : text::kEntryHelp));
+  Set(base, kMenuLine, name + u" ~~{Y}~~");  // as the game's own IDS_CHANGE_USERS there
+  Set(base, kTab, Say(text::kPlayers));
+  Set(base, kThird, Say(text::kStatusTab));
+  Set(base, kTurnRight, u"~~{RB}~~");
 }
 
 const Friend* Selected() {
@@ -307,18 +396,25 @@ const Pgr4Room* RoomToInvite() {
   return nullptr;
 }
 
-// A friend's game this player can enter, from the online page: the one they invite to, or the one they are
-// in when the game itself leaves it open to its players' friends.
+// A player's game this one can enter, from the online page: the one they invite to, or the one they are in when
+// the game itself leaves it open: to its players' friends, or to everybody for who is not one (friends.h).
 RoomId GameOf(const Friend& one, bool& party) {
-  if (one.tie != Tie::kFriend) return 0;
+  if (one.tie == Tie::kBlocked || (one.tie != Tie::kFriend && !g_everybody)) return 0;
   party = one.room ? one.party : one.playing_party;
   if (one.room) return one.room;
   if (std::find(g_out_of.begin(), g_out_of.end(), one.playing) != g_out_of.end()) return 0;
   return REXCVAR_GET(pgr4_online_friends_join) ? one.playing : 0;
 }
 
+constexpr int kCustom = 6;  // UIEnums.Presence.CUSTOM: the same one for FREE TIME, a local network and online
+std::u16string DoingOf(const Friend& one) {
+  if (!one.here) return Say(text::kAway);
+  if (one.doing == kCustom && one.net && REXCVAR_GET(pgr4_online_custom_words)) return Say(text::kCustomOnline);
+  return Say(text::Text(text::kDoing0 + std::clamp(one.doing, 0, kDoingMost)));
+}
+
 std::u16string StateOf(const Friend& one) {
-  switch (one.tie) {
+  if (!g_window.tab) switch (one.tie) {  // everybody's tab says what each one is doing, whatever they are
     case Tie::kAsksMe:
       return Say(text::kAsksMe);
     case Tie::kAsked:
@@ -326,12 +422,12 @@ std::u16string StateOf(const Friend& one) {
     case Tie::kBlocked:
       return Say(text::kBlocked);
     case Tie::kFriend:
+    case Tie::kStranger:
       break;
   }
   if (one.room) return Say(one.party ? text::kInvitesParty : text::kInvitesRace);
   if (one.invited_by_me) return Say(text::kInvited);
-  if (!one.here) return Say(text::kAway);
-  return Say(text::Text(text::kDoing0 + std::clamp(one.doing, 0, kDoingMost)));
+  return DoingOf(one);
 }
 
 std::u16string Buttons(std::initializer_list<text::Text> which) {
@@ -355,6 +451,13 @@ std::u16string ButtonAt(std::u16string line, bool last) {
   while (!line.empty() && line.front() == u' ') line.erase(0, 1);
   while (!line.empty() && line.back() == u' ') line.pop_back();
   return last ? line + u" " + button : button + u" " + line;
+}
+// The same line on another button.
+std::u16string On(std::u16string line, std::u16string_view button) {
+  const size_t from = line.find(u"~~{"), to = line.find(u"}~~");
+  if (from != std::u16string::npos && to != std::u16string::npos && from < to)
+    line.replace(from + 3, to - from - 3, button);
+  return line;
 }
 std::u16string AtRight(std::initializer_list<text::Text> which) {
   std::u16string s;
@@ -406,6 +509,8 @@ void ComposeCard(uint8_t* base) {
         message = Say(text::kBlockedByMe, w.card);
         next = AtRight({text::kBtUnblock});
         break;
+      case Tie::kStranger:  // not in the friends' list
+        break;
     }
   } else {
     message = Say(text::kNotFriend);
@@ -425,9 +530,77 @@ void ComposeCard(uint8_t* base) {
   Set(base, kCardBack, AtRight({w.asking_out ? text::kBtNo : text::kBtBack}));
 }
 
+// The card of a player of everybody's tab. A line's button is A for their game, or the invitation to this player's,
+// Y and X for what they are to this player.
+struct PlayerCan {
+  bool add = false, answer = false, cancel = false, join = false, invite = false;
+};
+PlayerCan CanWith(const Friend& one) {
+  PlayerCan can;
+  if (!g_friends) return can;
+  const bool waits = g_friends->Asking();  // no button is taken until the answer
+  if (g_friends->state() == FriendsState::kThere && !waits) {
+    can.add = one.tie == Tie::kStranger;
+    can.answer = one.tie == Tie::kAsksMe;
+    can.cancel = one.tie == Tie::kAsked;
+  }
+  if (Inviting()) {
+    const std::vector<std::string>& with = g_window.with;
+    const bool there = std::any_of(with.begin(), with.end(), [&](const std::string& n) { return SameName(n, one.name); });
+    can.invite = one.here && !there && !waits && RoomToInvite();
+  } else {
+    bool party;
+    can.join = g_join.step == Join::kNone && GameOf(one, party);
+  }
+  return can;
+}
+
+void ComposePlayer(uint8_t* base) {
+  const Window& w = g_window;
+  const Friend& one = w.player;
+  std::u16string says = w.message;
+  if (says.empty()) switch (one.tie) {
+    case Tie::kAsksMe:
+      says = Say(text::kNoticeRequest, one.name);
+      break;
+    case Tie::kFriend:
+      says = Say(text::kIsFriend);
+      break;
+    case Tie::kAsked:
+      says = Say(text::kSentTo, one.name);
+      break;
+    case Tie::kBlocked:
+    case Tie::kStranger:
+      says = Say(text::kNotFriend);
+      break;
+  }
+  const PlayerCan can = CanWith(one);
+  const auto by_y = [](text::Text what) { return On(ButtonAt(Say(what), true), u"Y"); };  // A is their game's
+  std::u16string what, game;
+  if (can.add) what = by_y(text::kBtAddFriend);
+  if (can.answer) what = by_y(text::kBtAccept) + u"    " + AtRight({text::kBtRefuse});
+  if (can.cancel) what = AtRight({text::kBtCancel});
+  if (can.join) game = AtRight({text::kBtJoin});
+  if (can.invite) game = AtRight({text::kBtInvite});
+  Set(base, kPlayerName, Wide(one.name));
+  Set(base, kPlayerDoing, one.room ? StateOf(one) : one.invited_by_me ? Say(text::kInvited) : DoingOf(one));
+  Set(base, kPlayerSays, says);
+  // "Back" always last (Tazz, 27/12/2026), the others right above it.
+  const bool both = !what.empty() && !game.empty();
+  Set(base, kPlayerLine, both ? what : u"");
+  Set(base, kPlayerLine + 1, both ? game : what + game);
+  Set(base, kPlayerLine + 2, AtRight({text::kBtBack}));
+}
+
+bool AsksMe(const std::string& number) {
+  return std::any_of(g_list.begin(), g_list.end(),
+                     [&](const Friend& one) { return one.number == number && one.tie == Tie::kAsksMe; });
+}
+
 void ComposeWindow(uint8_t* base) {
   if (g_window.mode == Mode::kCard) return ComposeCard(base);
   Window& w = g_window;
+  if (w.mode == Mode::kPlayer) ComposePlayer(base);
   const bool letters = w.mode == Mode::kLetters;
   std::u16string title = Say(text::kTitle);
   if (Inviting()) {  // the words of the line that opened it, without its button: "INVITE FRIENDS"
@@ -438,15 +611,26 @@ void ComposeWindow(uint8_t* base) {
     while (!line.empty() && line.back() == u' ') line.pop_back();
     if (!line.empty()) title = line;
   }
+  std::u16string count;
   if (!letters && g_list.size() > kRows)
-    title += u"  " + Wide(std::to_string(w.row + 1) + "/" + std::to_string(g_list.size()));
+    count = Wide(std::to_string(w.row + 1) + "/" + std::to_string(g_list.size()));
+  if (!g_everybody && !count.empty()) title += u"  " + std::exchange(count, {});
   Set(base, kTitle, title);
+  Set(base, kCount, count);
+  Set(base, kCross, g_shoulders ? u"~~{LB}~~" : u"~~{DP}~~");
+  const bool status = g_everybody && !g_shoulders && g_friends && !Inviting();  // without a tab of its own
+  Set(base, kStatus, status ? Say(text::Text(text::kStanding0 + int(g_friends->standing()))) : u"");
   for (int i = 0; i < kRows; ++i) {
     const size_t at = w.top + size_t(i);
     const bool there = !letters && at < g_list.size();
     Set(base, kName + i, there ? Wide(g_list[at].name) : u"");
     Set(base, kState + i, there ? StateOf(g_list[at]) : u"");
   }
+  if (w.tab == kStatusTab && g_friends)
+    for (int i = 0; i < 3; ++i) {
+      Set(base, kName + i, Say(text::Text(text::kStandingName0 + i)));
+      if (i == int(g_friends->standing())) Set(base, kState + i, Say(text::kCurrent));
+    }
   const std::vector<std::wstring> lines = Letters();
   for (int line = 0; line < kLines; ++line)
     for (int column = 0; column < kColumns; ++column) {
@@ -457,6 +641,8 @@ void ComposeWindow(uint8_t* base) {
   std::u16string message = w.message;
   if (letters) {
     Set(base, kName, Say(text::kEnterName) + u" " + Wide(w.typed) + u"_");
+  } else if (w.mode == Mode::kConfirm && w.confirm_which) {
+    message = Say(AsksMe(w.confirm_number) ? text::kAskWhichRequest : text::kAskWhich, w.confirm_name);
   } else if (w.mode == Mode::kConfirm) {
     bool party = false;
     const auto one = std::find_if(g_list.begin(), g_list.end(),
@@ -466,6 +652,26 @@ void ComposeWindow(uint8_t* base) {
                   : w.confirm == FriendAsk::kBlock ? text::kAskBlock
                                                    : text::kAskRemove,
                   w.confirm_name);
+  } else if (w.mode == Mode::kPlayer) {
+    message.clear();  // on the card
+  } else if (message.empty() && w.tab == kStatusTab) {
+    message = Say(text::Text(text::kStandingSays0 + int(w.row)));
+  } else if (message.empty() && w.tab) {
+    switch (g_friends ? g_friends->players_state() : FriendsState::kOff) {
+      case FriendsState::kOpening:
+        message = Say(text::kPlayersOpening);
+        break;
+      case FriendsState::kThere:
+        if (g_list.empty()) message = Say(text::kPlayersEmpty);
+        break;
+      case FriendsState::kOff:
+      case FriendsState::kUnreachable:
+        message = Say(text::kPlayersUnreachable);
+        break;
+      case FriendsState::kRefused:
+        message = Say(text::kPlayersRefused);
+        break;
+    }
   } else if (message.empty()) {
     switch (g_friends ? g_friends->state() : FriendsState::kOff) {
       case FriendsState::kOpening:
@@ -488,28 +694,44 @@ void ComposeWindow(uint8_t* base) {
   if (letters) {
     first = Buttons({text::kBtLetter, text::kBtErase});
     second = Buttons({text::kBtSend, text::kBtBack});
+  } else if (w.mode == Mode::kConfirm && w.confirm_which) {
+    first = On(Say(AsksMe(w.confirm_number) ? text::kBtRefuse : text::kBtRemove), u"A") + u"    " +
+            On(Say(text::kBtBlock), u"Y");
+    second = Say(text::kBtBack);
   } else if (w.mode == Mode::kConfirm) {
     first = Buttons({text::kBtYes, text::kBtNo});
     second.clear();
+  } else if (w.tab == kStatusTab) {
+    const bool other = g_friends && int(w.row) != int(g_friends->standing());
+    second = other ? Buttons({text::kBtLetter, text::kBtBack}) : Say(text::kBtBack);
+  } else if (w.tab) {
+    second = Selected() ? Buttons({text::kBtCard, text::kBtBack}) : Say(text::kBtBack);
   } else if (Inviting()) {
     second = Selected() && RoomToInvite() ? Buttons({text::kBtInvite, text::kBtBack}) : Say(text::kBtBack);
   } else if (const Friend* one = Selected()) {
     bool party;
+    std::u16string block = Say(text::kBtBlock);  // on its own button, or asked after X: "REMOVE / BLOCK"
+    if (const size_t at = block.find(u"}~~"); g_shoulders && at != std::u16string::npos)
+      block = u" /" + block.substr(at + 3);
+    else
+      block = u"    " + block;
     switch (one->tie) {
       case Tie::kAsksMe:
-        first = Buttons({text::kBtAccept, text::kBtRefuse, text::kBtBlock});
+        first = Buttons({text::kBtAccept, text::kBtRefuse}) + block;
         break;
       case Tie::kFriend:
         if (GameOf(*one, party))
-          first = Buttons({text::kBtJoin, text::kBtRemove, text::kBtBlock});
+          first = Buttons({text::kBtJoin, text::kBtRemove}) + block;
         else
-          first = Buttons({text::kBtRemove, text::kBtBlock});
+          first = Say(text::kBtRemove) + block;
         break;
       case Tie::kAsked:
         first = Buttons({text::kBtCancel});
         break;
       case Tie::kBlocked:
         first = Buttons({text::kBtUnblock});
+        break;
+      case Tie::kStranger:  // everybody's tab alone
         break;
     }
   }
@@ -519,22 +741,27 @@ void ComposeWindow(uint8_t* base) {
 
 // ---- The list, the same player kept selected when it changes.
 
+size_t Rows() { return g_window.tab == kStatusTab ? 3 : g_list.size(); }
+
 void Select(size_t row) {
   Window& w = g_window;
-  w.row = g_list.empty() ? 0 : std::min(row, g_list.size() - 1);
-  w.selected = g_list.empty() ? "" : g_list[w.row].number;
+  const size_t count = Rows();
+  w.row = count ? std::min(row, count - 1) : 0;
+  w.selected = w.row < g_list.size() ? g_list[w.row].number : "";
   if (w.row < w.top) w.top = w.row;
   if (w.row >= w.top + kRows) w.top = w.row - kRows + 1;
-  if (w.top + kRows > g_list.size()) w.top = g_list.size() > kRows ? g_list.size() - kRows : 0;
+  if (w.top + kRows > count) w.top = count > kRows ? count - kRows : 0;
 }
 
 void ReadList() {
-  g_list = g_friends ? g_friends->List() : std::vector<Friend>{};
+  const bool everybody = g_window.tab == kPlayersTab;
+  g_list.clear();
+  if (g_friends && g_window.tab != kStatusTab) g_list = everybody ? g_friends->Players() : g_friends->List();
   if (Inviting()) {
     const std::vector<std::string>& with = g_window.with;
     const size_t left_out = std::erase_if(g_list, [&](const Friend& one) {
       const auto there = [&](const std::string& name) { return SameName(name, one.name); };
-      return one.tie != Tie::kFriend || !one.here || std::any_of(with.begin(), with.end(), there);
+      return (!everybody && one.tie != Tie::kFriend) || !one.here || std::any_of(with.begin(), with.end(), there);
     });
     static size_t last = ~size_t(0);
     if (const size_t now = g_list.size() * 1000 + left_out; std::exchange(last, now) != now && Pgr4P2Probe())
@@ -547,10 +774,14 @@ void ReadList() {
   Select(row);
 }
 
+// As they are known best: who is online, with the invitations of those who are not friends, then the friends' list.
 std::optional<Friend> Find(const std::string& number) {
-  if (g_friends)
-    for (Friend& one : g_friends->List())
+  if (!g_friends) return {};
+  if (g_everybody)
+    for (Friend& one : g_friends->Players())
       if (one.number == number) return std::move(one);
+  for (Friend& one : g_friends->List())
+    if (one.number == number) return std::move(one);
   return {};
 }
 
@@ -563,13 +794,14 @@ bool QuestionOver() {
 
 // ---- The room of an invitation.
 
-// The question's answer, whatever became of who asked.
-void Looked(uint64_t ticket, bool there, bool answered, int places) {
+// The question's answer, whatever became of who asked. `open`: of the places left, those for anybody.
+void Looked(uint64_t ticket, bool there, bool answered, int places, int open) {
   std::lock_guard lock(g_mutex);
   if (g_join.step == Join::kLooking && g_join.ticket == ticket) {
     if (Pgr4P2Probe())
-      REXLOG_INFO("PGR4 online friends probe: their game: answered {}, there {}, {} places left, invited {}",
-                  answered, there, places, g_join.invited);
+      REXLOG_INFO("PGR4 online friends probe: their game: answered {}, there {}, {} places left ({} for anybody), "
+                  "invited {}, a stranger's {}",
+                  answered, there, places, open, g_join.invited, g_join.stranger);
     if (!answered) {
       g_window.message = Say(text::kNoAnswer);
       g_join = {};
@@ -577,7 +809,7 @@ void Looked(uint64_t ticket, bool there, bool answered, int places) {
       g_window.message = Say(text::kGone);
       if (g_friends && g_join.invited) g_friends->Ask(FriendAsk::kAnswerInvite, g_join.number);
       g_join = {};
-    } else if (places == 0) {
+    } else if (places == 0 || (g_join.stranger && open <= 0)) {
       g_window.message = Say(text::kNoPlace);
       g_join = {};
     } else {
@@ -609,8 +841,8 @@ void Looked(uint64_t ticket, bool there, bool answered, int places) {
 // The ticket, or 0: nobody to ask yet.
 uint64_t Look(RoomId room) {
   const uint64_t ticket = g_ticket++;
-  return Pgr4OnlineFindRoom(room, [ticket](bool there, bool answered, int places) {
-    Looked(ticket, there, answered, places);
+  return Pgr4OnlineFindRoom(room, [ticket](bool there, bool answered, int places, int open) {
+    Looked(ticket, there, answered, places, open);
   })
              ? ticket
              : 0;
@@ -629,7 +861,7 @@ void Ask(FriendAsk ask, const std::string& who, RoomId room = 0, bool party = fa
 void Confirm(FriendAsk ask, const Friend& one) {
   g_window.mode = Mode::kConfirm;
   g_window.confirm = ask;
-  g_window.confirm_join = false;
+  g_window.confirm_join = g_window.confirm_which = false;
   g_window.confirm_number = one.number;
   g_window.confirm_name = one.name;
 }
@@ -660,6 +892,7 @@ void StartJoin(const std::string& number) {
   g_join.name = one->name;
   g_join.room = room;
   g_join.invited = invited;
+  g_join.stranger = !invited && one->tie != Tie::kFriend;
   g_join.ticket = Look(room);
   if (!g_join.ticket) {
     g_join = {};
@@ -667,9 +900,117 @@ void StartJoin(const std::string& number) {
   }
 }
 
+constexpr const char* kStandings[] = {"public", "friends", "invisible"};  // pgr4_online_status
+Standing StandingKept() {
+  for (int i = 0; i < 3; ++i)
+    if (REXCVAR_GET(pgr4_online_status) == kStandings[i]) return Standing(i);
+  return Standing::kEverybody;
+}
+// Once the button rests: each press would write the file again.
+void KeepStatus(bool now) {
+  if (g_status_kept || (!now && Since(g_status_at) < 1)) return;
+  g_status_kept = true;
+  Pgr4SaveMenuSetting("pgr4_online_status", "\"" + REXCVAR_GET(pgr4_online_status) + "\"");
+  REXLOG_INFO("PGR4 online: this player's status: {}, written to pgr4.toml", REXCVAR_GET(pgr4_online_status));
+}
+
+// Another tab: each one's own row kept, and everybody's read once it is on the screen.
+Sound Turn(int tab) {
+  Window& w = g_window;
+  if (!g_everybody || w.tab == tab) return kSilent;
+  w.places[w.tab] = {w.selected, w.row, w.top};
+  w.tab = tab;
+  w.selected = w.places[tab].selected;
+  w.row = tab == kStatusTab && g_friends ? size_t(g_friends->standing()) : w.places[tab].row;  // the one in force
+  w.top = w.places[tab].top;
+  if (tab == kPlayersTab && g_friends && !std::exchange(w.watches, true))
+    g_friends->Watch(true);  // until the window closes
+  ReadList();
+  if (Pgr4P2Probe())
+    REXLOG_INFO("PGR4 online friends probe: tab {}: {} listed, state {}", tab, g_list.size(),
+                g_friends ? int(g_friends->players_state()) : -1);
+  return kMove;
+}
+
+// Around, as the game's own leaderboards turn their three lists with the same two buttons (HallOfFame.lua).
+Sound TurnBy(int by) {
+  const int tabs = Inviting() ? 2 : 3;  // in a lobby the window only invites: no status there
+  return Turn((g_window.tab + by + tabs) % tabs);
+}
+
+void TakeStanding(int which) {
+  g_friends->SetStanding(Standing(which));
+  REXCVAR_SET(pgr4_online_status, kStandings[which]);
+  g_status_kept = false;
+  g_status_at = Clock::now();
+}
+Sound NextStanding() {
+  if (!g_everybody || !g_friends || Inviting()) return kSilent;
+  const int next = (int(g_friends->standing()) + 1) % 3;
+  TakeStanding(next);
+  g_window.message = Say(text::Text(text::kStandingSays0 + next));
+  return kNext;
+}
+
+Sound PlayerButton(int button) {
+  Window& w = g_window;
+  if (button == kB) {
+    w.mode = Mode::kList;
+    return kBack;
+  }
+  const Friend one = w.player;
+  const PlayerCan can = CanWith(one);
+  if (button == kA && can.join) {
+    StartJoin(one.number);
+    return kNext;
+  }
+  if (button == kA && can.invite) {
+    const Pgr4Room* room = RoomToInvite();
+    Pgr4OnlineLetBack(one.name);
+    Ask(FriendAsk::kInvite, one.number, room->id, room->party);
+    return kNext;
+  }
+  if (button == kY && (can.add || can.answer)) {
+    if (can.add)
+      Ask(FriendAsk::kAdd, one.name);
+    else
+      Ask(FriendAsk::kAccept, one.number);
+    return kNext;
+  }
+  if (button == kX && (can.answer || can.cancel)) {
+    Ask(FriendAsk::kRemove, one.number);  // refused or withdrawn
+    return kNext;
+  }
+  return kSilent;
+}
+
+// The card's player, as known now. Gone: as they were, but away, with nothing more to enter nor to invite them to.
+void ReadPlayer() {
+  Window& w = g_window;
+  if (w.mode != Mode::kPlayer) return;
+  const std::optional<Friend> now = Find(w.player.number);
+  const bool gone = !now || (!now->here && !now->room);
+  if (std::exchange(w.player_gone, gone) != gone && Pgr4P2Probe())
+    REXLOG_INFO("PGR4 online friends probe: the card's player {}", gone ? "gone" : "there again");
+  if (now) {
+    if (now->tie != w.player.tie) w.message.clear();  // the answer said how it was before
+    w.player = *now;
+  } else {
+    w.player.here = w.player.invited_by_me = false;
+    w.player.room = w.player.playing = 0;
+    if (w.player.tie == Tie::kFriend || w.player.tie == Tie::kAsksMe || w.player.tie == Tie::kAsked)
+      w.player.tie = Tie::kStranger;  // in no list any more
+  }
+}
+
 Sound ListButton(int button) {
   Window& w = g_window;
-  const size_t count = g_list.size();
+  const size_t count = Rows();
+  // The d-pad too, for a wheel without the two others.
+  if (g_shoulders && (button == kLb || button == kLeft)) return TurnBy(-1);
+  if (g_shoulders && (button == kRb || button == kRight)) return TurnBy(1);
+  if (button == kLeft || button == kRight) return Turn(button == kRight);
+  if (button == kLb) return NextStanding();
   if (button == kUp || button == kDown) {
     if (count < 2) return kSilent;
     Select(button == kUp ? (w.row + count - 1) % count : (w.row + 1) % count);
@@ -678,6 +1019,19 @@ Sound ListButton(int button) {
   if (button == kB) {
     w.closing = true;
     return kBack;
+  }
+  if (w.tab == kStatusTab) {
+    if (button != kA || !g_friends || int(w.row) == int(g_friends->standing())) return kSilent;
+    TakeStanding(int(w.row));
+    return kNext;
+  }
+  if (w.tab) {
+    const Friend* one = Selected();
+    if (button != kA || !one) return kSilent;
+    w.player = *one;
+    w.player_gone = false;
+    w.mode = Mode::kPlayer;
+    return kNext;
   }
   if (Inviting() && button != kA) return kSilent;
   if (button == kY) {
@@ -694,10 +1048,12 @@ Sound ListButton(int button) {
     return kNext;
   }
   if (button == kX) {
-    if (one->tie == Tie::kFriend)
+    if (one->tie == Tie::kFriend || (g_shoulders && one->tie == Tie::kAsksMe)) {
       Confirm(FriendAsk::kRemove, *one);
-    else
-      Ask(FriendAsk::kRemove, one->number);  // refused, withdrawn or no longer blocked
+      w.confirm_which = g_shoulders;
+      return kNext;
+    }
+    Ask(FriendAsk::kRemove, one->number);  // refused, withdrawn or no longer blocked
     return kNext;
   }
   if (button != kA) return kSilent;
@@ -809,16 +1165,21 @@ Sound ButtonPressed(uint8_t* base, int button) {
       return LettersButton(button);
     case Mode::kCard:
       return CardButton(base, button);
-    case Mode::kConfirm:
-      if (button != kA && button != kB) return kSilent;
+    case Mode::kPlayer:
+      ReadPlayer();
+      return PlayerButton(button);
+    case Mode::kConfirm: {
+      // Never the button that asked: pressed twice, it blocks nobody.
+      const bool block = button == kY && w.confirm_which;
+      if (button != kA && button != kB && !block) return kSilent;
       w.mode = Mode::kList;
-      if (button == kA) {
-        if (w.confirm_join)
-          StartJoin(w.confirm_number);
-        else
-          Ask(w.confirm, w.confirm_number);
-      }
-      return button == kA ? kNext : kBack;
+      if (button == kB) return kBack;
+      if (w.confirm_join)
+        StartJoin(w.confirm_number);
+      else
+        Ask(block ? FriendAsk::kBlock : w.confirm, w.confirm_number);
+      return kNext;
+    }
   }
   return kSilent;
 }
@@ -865,7 +1226,23 @@ std::u16string AnswerSays(const FriendAnswer& answer) {
   return s;
 }
 
-// What the script draws: -1 to close, else where the bar is: a row, 100 none, 200 on a letter.
+bool Always() { return REXCVAR_GET(pgr4_online_notice_always); }
+
+// The answer to a request accepted from its notice, told by another. False: it is of something else.
+bool TellAccepted(const FriendAnswer& answer) {
+  if (answer.ask != FriendAsk::kAccept ||
+      !std::erase_if(g_accepting, [&](const std::string& name) { return SameName(name, answer.name); }))
+    return false;
+  Notice notice;
+  notice.news.kind = FriendNews::kAccepted;
+  notice.news.name = answer.name;
+  notice.said = AnswerSays(answer);
+  if (!notice.said.empty()) g_notices.push_front(std::move(notice));
+  return true;
+}
+
+// What the script draws: -1 to close, else where the bar is: a row, 100 none, 200 on a letter; 300 more with the
+// card of a player over it.
 double Poll(uint8_t* base) {
   Window& w = g_window;
   if (!w.open) return -1;
@@ -880,7 +1257,9 @@ double Poll(uint8_t* base) {
     if (Pgr4P2Probe()) REXLOG_INFO("PGR4 online friends probe: the question over, its friend gone");
   }
   if (g_friends)
-    while (const auto answer = g_friends->Answer()) w.message = AnswerSays(*answer);
+    while (const auto answer = g_friends->Answer())
+      if (!Always() || !TellAccepted(*answer)) w.message = AnswerSays(*answer);
+  ReadPlayer();
   if (w.mode == Mode::kCard) {
     const bool can = !w.own && !g_in_race && Pgr4OnlineCanSendOut(base, w.card_id);
     if (std::exchange(w.can_send_out, can) != can && Pgr4P2Probe())
@@ -899,12 +1278,28 @@ double Poll(uint8_t* base) {
   if (w.closing) return -1;
   if (w.mode == Mode::kCard) return 0;
   if (w.mode == Mode::kLetters) return double(200 + w.line * kColumns + w.column);
-  return g_list.empty() ? 100 : double(w.row - w.top);
+  const double bar = Rows() ? double(w.row - w.top) : 100;
+  return w.mode == Mode::kPlayer ? 300 + bar : bar;
+}
+
+// The signs before the nicknames on the screen (kSigns).
+double Signs() {
+  double all = 0;
+  const Window& w = g_window;
+  if (!REXCVAR_GET(pgr4_online_device_signs) || w.mode == Mode::kLetters || w.mode == Mode::kCard) return 0;
+  for (int i = kRows - 1; i >= 0; --i) {
+    const size_t at = w.top + size_t(i);
+    const bool there = at < g_list.size() && g_list[at].here;
+    all = all * 4 + (there ? std::clamp(g_list[at].device, -1, int(kKeyboard)) + 1 : 0);
+  }
+  return all;
 }
 
 void CloseWindow() {
   if (!g_window.open) return;
+  if (g_window.watches && g_friends) g_friends->Watch(false);
   g_window = {};
+  KeepStatus(true);
   if (g_join.step == Join::kLooking) g_join = {};  // closed before the answer: no longer wanted
   if (Pgr4P2Probe()) REXLOG_INFO("PGR4 online friends probe: window closed");
 }
@@ -926,8 +1321,9 @@ bool PausesItself() {
     if (EndsWith(g_screen, one)) return true;
   return false;
 }
-// A photo being framed or kept: a notice would be on it, and BACK is the photo mode's. Not the lists of the
-// photos already taken.
+// A photo being framed or kept, where the notices waited (pgr4_online_notice_always off). Not the lists of the
+// photos already taken. The photo itself never has a notice on it: its shutter draws the scene again for it,
+// without anything of the screens (sub_824B86F8).
 bool PhotoScreen() {
   if (g_screen.find("PhotoMode\\") == std::string::npos) return false;
   if (!REXCVAR_GET(pgr4_online_invite_anywhere)) return true;
@@ -1005,8 +1401,13 @@ double StepOut(uint8_t* base, uint32_t flags, double since) {
   return std::nan("");
 }
 
+// The photo mode's two pages where a photo is being framed. Not those of a photo taken: theirs to keep first.
+bool FramesPhoto() {
+  return EndsWith(g_screen, "PhotoMode\\PhotoMode.lua") || EndsWith(g_screen, "PhotoMode\\PhotoEffects.lua");
+}
+
 // The invitation accepted: a race paused and the question asked, then given to the game. NaN: nothing
-// for the script to do.
+// for the script to do. A message of the game on the screen is theirs to answer first.
 double StepJoin(uint8_t* base, uint32_t flags, double since) {
   Join& j = g_join;
   const bool idle = (flags & kIdle) && !(flags & kPopup) && !g_window.open;
@@ -1016,6 +1417,11 @@ double StepJoin(uint8_t* base, uint32_t flags, double since) {
       break;
     case Join::kPausing:
       if (!idle) break;
+      if (PhotoScreen()) {  // out of it first, by B as they would
+        if (!FramesPhoto() || (j.waited -= since) > 0) break;
+        j.waited = 0.5;
+        return kPhotoBack;
+      }
       if (!(flags & kInRace)) {
         j.step = Join::kReady;
         break;
@@ -1057,9 +1463,44 @@ double StepJoin(uint8_t* base, uint32_t flags, double since) {
   return std::nan("");
 }
 
+// The Guide button, pressed: the window over the screen there is, where the console's own list of friends came; and
+// away when pressed again, as that one went. In a race its pause comes first, which the button makes by itself
+// (GUIDE_ENABLED, src/pgr4_hooks.cpp), then its menu, for the race not to go on under the window. A question of the
+// game's, a photo being framed: theirs first, the press is left.
+struct Guide {
+  bool asked = false;
+  double waited = 0;
+};
+Guide g_guide;
+std::atomic<bool> g_loading{false};  // as the game's scripts have it (UIGlobals.IsLoading)
+constexpr double kGuideMost = 3;  // s: no pause by then, and there will be none (a race just finished)
+
+double StepGuide(uint32_t flags, double since) {
+  if (!g_guide.asked) return std::nan("");
+  const auto over = [](const char* how) {
+    if (Pgr4P2Probe()) REXLOG_INFO("PGR4 online friends probe: the Guide button: {}, at {}", how, g_screen);
+    g_guide = {};
+  };
+  if (Pgr4GuideWaitsForLoading()) {  // pressed just before it
+    over("left, a loading");
+  } else if (g_window.open) {
+    g_window.closing = true;
+    over("the window away");
+  } else if ((flags & kPopup) || PhotoScreen() || g_join.step > Join::kLooking || g_out.step != SentOut::kNone) {
+    over("left, something else first");
+  } else if (!(flags & kIdle) || PausesItself()) {
+    // The countdown pauses once it is over.
+    if (!EndsWith(g_screen, "InGame\\321Go.lua") && (g_guide.waited += since) > kGuideMost) over("left, no pause");
+  } else {
+    over("the window opens");
+    return kOpenWindow;
+  }
+  return std::nan("");
+}
+
 bool StillInvites(const FriendNews& news) {
   const std::optional<Friend> one = Find(news.number);
-  return one && one->tie == Tie::kFriend && one->room == news.room;
+  return one && (one->tie == Tie::kFriend || (g_everybody && one->tie != Tie::kBlocked)) && one->room == news.room;
 }
 
 // One request, told by its notice; several together have no name (friends.cpp).
@@ -1096,6 +1537,7 @@ void TakeAchievements() {
 
 // The window open says it already: the online page's lists everybody, a card is of one player.
 bool OnScreen(const FriendNews& news) {
+  if (Always()) return false;  // told all the same
   if (!g_window.open || news.kind == FriendNews::kInvite || Inviting()) return false;
   return g_window.page == kOnlinePage || SameName(news.name, g_window.card);
 }
@@ -1134,26 +1576,14 @@ void TakeNews() {
   });
 }
 
-// The answer to a request accepted from its notice, told by another. The window empties the answers as it
-// opens, and shows those that come after.
+// The window empties the answers as it opens, and shows those that come after: it tells those of the notices.
 void TakeAccepted() {
   if (g_accepting.empty() || !g_friends) return;
   if (g_window.open) {
-    g_accepting.clear();
+    if (!Always()) g_accepting.clear();
     return;
   }
-  while (const auto answer = g_friends->Answer()) {
-    std::u16string said = AnswerSays(*answer);
-    if (answer->ask != FriendAsk::kAccept ||
-        !std::erase_if(g_accepting, [&](const std::string& name) { return SameName(name, answer->name); }) ||
-        said.empty())
-      continue;
-    Notice notice;
-    notice.news.kind = FriendNews::kAccepted;
-    notice.news.name = answer->name;
-    notice.said = std::move(said);
-    g_notices.push_front(std::move(notice));
-  }
+  while (const auto answer = g_friends->Answer()) TellAccepted(*answer);
 }
 
 // Where the top of a notice goes, of 480: above the game's own windows, which start at 51 in the lobbies (the
@@ -1171,6 +1601,7 @@ double NoticePlace(uint8_t* base) {
 
 void ComposeNotice(uint8_t* base) {
   const FriendNews& news = g_shown->news;
+  const text::Text where = REXCVAR_GET(pgr4_online_menu_name) ? text::kNoticeWhereMenu : text::kNoticeWhere;
   std::u16string first, second;
   if (g_shown->achievement) {
     uint32_t image = 0;
@@ -1181,7 +1612,7 @@ void ComposeNotice(uint8_t* base) {
     return;
   }
   // A notice of one line would leave half the window empty: it says where the friends are, as the requests' does.
-  if (REXCVAR_GET(pgr4_online_notice_window)) second = Say(text::kNoticeWhere);
+  if (REXCVAR_GET(pgr4_online_notice_window)) second = Say(where);
   if (!g_shown->said.empty()) {
     Set(base, kNote, g_shown->said);
     Set(base, kNote + 1, second);
@@ -1191,7 +1622,7 @@ void ComposeNotice(uint8_t* base) {
     case FriendNews::kRequests:
       first = news.count == 1 ? Say(text::kNoticeRequest, news.name)
                               : Say(text::kNoticeRequests, std::to_string(news.count));
-      second = Say(CanHold(*g_shown) ? text::kNoticeHold : text::kNoticeWhere);
+      second = Say(CanHold(*g_shown) ? text::kNoticeHold : where);
       break;
     case FriendNews::kAccepted:
       first = Say(text::kNowFriends, news.name);
@@ -1209,6 +1640,10 @@ double Tick(uint8_t* base, uint32_t flags) {
   const Clock::time_point now = Clock::now();
   const bool card = std::exchange(g_card.asked, false);
   const double since = std::chrono::duration<double>(now - std::exchange(g_tick, now)).count();
+  if (g_popup_was >= 0) {  // the script did not come to its end
+    REXLOG_WARN("PGR4 online: FAULT: a notice not made to its end, at {}", g_screen);
+    base[kPopupThere] = uint8_t(std::exchange(g_popup_was, -1));
+  }
   if (rex::memory::load_and_swap<uint32_t>(base + kScreenState) != 2) {
     g_visible = false;
     return 0;
@@ -1233,7 +1668,10 @@ double Tick(uint8_t* base, uint32_t flags) {
     }
     g_friends->SetRooms(rooms);
     const bool enter = playing && playing->friends_enter && REXCVAR_GET(pgr4_online_friends_join);
-    g_friends->SetPlaying(enter ? playing->id : 0, enter && playing->party);
+    g_friends->SetPlaying(enter ? playing->id : 0, enter && playing->party, enter && playing->open);
+    // The game goes online before it says the custom race, or after: as it is now.
+    g_friends->SetDoing(g_doing, g_doing == kCustom && Pgr4Online());
+    KeepStatus(false);
   }
   TakeNews();
   TakeAccepted();
@@ -1243,33 +1681,49 @@ double Tick(uint8_t* base, uint32_t flags) {
     std::erase_if(g_notices, [](const Notice& one) { return OnScreen(one); });
     if (g_shown && OnScreen(*g_shown)) g_shown.reset();
   }
+  double step = 0;  // something for the script to do
   if (g_friends) {
-    if (const double step = StepOut(base, flags, since); !std::isnan(step)) {
-      g_visible = false;
-      return step;
-    }
-    if (const double step = StepJoin(base, flags, since); !std::isnan(step)) {
+    step = StepOut(base, flags, since);
+    if (std::isnan(step)) step = StepJoin(base, flags, since);
+    if (std::isnan(step)) step = StepGuide(flags, since);
+    if (std::isnan(step)) step = 0;
+    if (step && !Always()) {
       g_visible = false;
       return step;
     }
   }
+  // The wheel's test track from the options (01/01/2027): its keys are its own, none accepts an invitation. They wait, as for a
+  // loading.
+  const bool track = Pgr4WheelTrack();
+  if (track) flags &= ~(kIdle | kLoaded);
   const bool can = (flags & kIdle) && !(flags & kPopup) && !g_window.open && !PhotoScreen() &&
                    g_join.step == Join::kNone && g_out.step == SentOut::kNone;
+  const bool show = Always() ? (flags & kLoaded) != 0 : can;
   if (Pgr4P2Probe() && (!g_notices.empty() || g_shown)) {  // why a notice waits, each time it changes
     static uint32_t last = ~0u;
     const uint32_t now_is = flags | uint32_t(g_window.open) << 4 | uint32_t(PhotoScreen()) << 5 |
-                            uint32_t(g_join.step) << 6 | uint32_t(can) << 10;
+                            uint32_t(g_join.step) << 6 | uint32_t(can) << 10 | uint32_t(show) << 11;
     if (std::exchange(last, now_is) != now_is)
-      REXLOG_INFO("PGR4 online friends probe: {} waiting, shown {}, can {}: flags {}, window {}, join {}, at {}",
-                  g_notices.size(), g_shown.has_value(), can, flags, g_window.open, int(g_join.step), g_screen);
+      REXLOG_INFO("PGR4 online friends probe: {} waiting, shown {}, can {}, show {}: flags {}, window {}, join {}, "
+                  "at {}",
+                  g_notices.size(), g_shown.has_value(), can, show, flags, g_window.open, int(g_join.step), g_screen);
+    static double hidden = 0;  // no loading is that long
+    if (show || track || !Always()) {
+      hidden = 0;
+    } else if (hidden < 60 && (hidden += since) >= 60) {
+      REXLOG_WARN("PGR4 online friends probe: FAULT: a notice waits for a loading of 60 s, at {}", g_screen);
+    }
   }
   if (card) {
     if (Pgr4P2Probe())
       REXLOG_INFO("PGR4 online friends probe: card {}: flags {}, window {}, join {}, at {}",
                   can ? "opens" : "left out", flags, g_window.open, int(g_join.step), g_screen);
-    if (can) {
-      g_visible = false;
-      return kShowCard;
+    if (can && !step) {
+      if (!Always()) {
+        g_visible = false;
+        return kShowCard;
+      }
+      step = kShowCard;
     }
   }
   const bool held = std::exchange(g_hold.done, false) && g_hold.of == g_shown_as;
@@ -1285,6 +1739,7 @@ double Tick(uint8_t* base, uint32_t flags) {
   }
   if (g_shown && g_shown->news.kind == FriendNews::kInvite) {
     if (held) {
+      if (g_window.open) g_window.closing = true;  // the friends' window, for them to leave
       g_join = {};
       g_join.step = Join::kPausing;
       g_join.number = g_shown->news.number;
@@ -1300,7 +1755,7 @@ double Tick(uint8_t* base, uint32_t flags) {
     }
   }
   if (g_shown) {
-    if (g_visible && can) g_shown_for += since;
+    if (g_visible && show) g_shown_for += since;
     const double most = g_shown->achievement ? Pgr4AchievementNoticeSeconds()
                                              : std::max(1.0, REXCVAR_GET(pgr4_online_notice_seconds));
     if (g_shown_for >= most && !Holding()) {  // never taken from under the finger
@@ -1310,9 +1765,11 @@ double Tick(uint8_t* base, uint32_t flags) {
       g_shown.reset();
     }
   }
-  if (!g_shown && can) {
+  if (!g_shown && show) {
     const auto next = std::find_if(g_notices.begin(), g_notices.end(), [](const Notice& one) {
-      return one.news.kind != FriendNews::kInvite || one.looked;
+      if (one.achievement || one.news.kind != FriendNews::kInvite) return true;
+      // Not while the player is on their way to another game.
+      return one.looked && g_join.step == Join::kNone && g_out.step == SentOut::kNone;
     });
     if (next != g_notices.end()) {
       g_shown = std::move(*next);
@@ -1322,15 +1779,31 @@ double Tick(uint8_t* base, uint32_t flags) {
       if (g_shown->achievement) Pgr4WantAchievementPicture(g_shown->achievement);
       ComposeNotice(base);
       Pgr4NoticeSound();
+      REXLOG_INFO("PGR4: a notice, of {}, at {}{}",
+                  g_shown->achievement                             ? "an achievement"
+                  : g_shown->news.kind == FriendNews::kRequests ? "friend requests"
+                  : g_shown->news.kind == FriendNews::kAccepted ? "a new friend"
+                                                                   : "an invitation",
+                  g_screen, flags & kPopup ? ", over a window" : "");
       if (Pgr4P2Probe())
         REXLOG_INFO("PGR4 online friends probe: notice {} (achievement {}) at {}, its top at {:.1f} of 480",
                     int(g_shown->news.kind), g_shown->achievement, g_screen, NoticePlace(base));
     }
   }
-  g_visible = g_shown && can;
-  if (!g_visible) return 0;
-  if (!CanHold(*g_shown)) return 1;
-  return 2 + (Holding() ? std::min(Since(g_hold.since) / kHoldTime, 1.0) : 0.0);
+  g_visible = g_shown && show;
+  g_draw = 0;
+  if (g_visible) g_draw = CanHold(*g_shown) ? 2 + (Holding() ? std::min(Since(g_hold.since) / kHoldTime, 1.0) : 0.0) : 1;
+  return step ? step : g_draw;
+}
+
+// The notice's pieces are the screen's, never the popup's over it. UIButtons.AddButton gives a popup what is
+// made while there is one (sub_82896ED8): it then slides in and out with it and goes away with it (sub_828899E8,
+// sub_82885790). The screen's are found and moved all the same meanwhile (sub_828857F8 looks there first).
+void MakeNotice(uint8_t* base, bool begins) {
+  if (begins && g_popup_was < 0)
+    g_popup_was = std::exchange(base[kPopupThere], uint8_t(0));
+  else if (!begins && g_popup_was >= 0)
+    base[kPopupThere] = uint8_t(std::exchange(g_popup_was, -1));
 }
 
 std::string Id(uint32_t slot) { return std::to_string(kFriendsText + slot); }
@@ -1372,15 +1845,23 @@ void Pgr4FriendsStart(const StoreServer& server, std::function<void()> renew, do
   setup.server = server;
   setup.renew = std::move(renew);
   setup.haste = haste;
+  setup.accepted_away = REXCVAR_GET(pgr4_online_notice_missed);
+  setup.everybody = REXCVAR_GET(pgr4_online_players);
+  setup.standing = StandingKept();
+  REXLOG_INFO("PGR4 online: everybody online {}, this player's status {}", setup.everybody ? "listed" : "left out",
+              kStandings[int(setup.standing)]);
   setup.log = [](const std::string& line, bool error) {
     if (error)
       REXLOG_WARN("PGR4 online: {}", line);
     else
       REXLOG_INFO("PGR4 online: {}", line);
   };
+  const bool everybody = setup.everybody;
   auto friends = std::make_shared<Friends>(std::move(setup));
   std::lock_guard lock(g_mutex);
   g_friends = std::move(friends);
+  g_everybody = everybody;
+  g_shoulders = everybody && REXCVAR_GET(pgr4_online_shoulder_tabs);
 }
 
 void Pgr4FriendsAccount(const std::string& number, const std::string& name, const std::string& proof) {
@@ -1409,12 +1890,21 @@ void Pgr4FriendsStop() {
     std::lock_guard lock(g_mutex);
     g_stopped = true;
     friends = std::move(g_friends);
+    // The new friends whose notice was never on the screen: the next session tells them.
+    KeepStatus(true);
+    const auto not_told = [&](const Notice& one) {
+      if (friends && !one.achievement && one.news.kind == FriendNews::kAccepted && !one.news.number.empty())
+        friends->NotTold(one.news.number);
+    };
+    for (const Notice& one : g_notices) not_told(one);
+    if (g_shown && !g_shown_for) not_told(*g_shown);
   }
 }  // it says goodbye here, outside the lock
 
 void Pgr4FriendsDoing(int doing) {
   std::lock_guard lock(g_mutex);
-  if (g_friends) g_friends->SetDoing(doing);
+  g_doing = doing;
+  if (g_friends) g_friends->SetDoing(doing, doing == kCustom && Pgr4Online());
 }
 
 bool Pgr4FriendsOn() {
@@ -1446,6 +1936,18 @@ void Pgr4FriendsScreen(const std::string& name) {
     return;
   std::lock_guard lock(g_mutex);
   g_screen = name;
+}
+
+bool Pgr4GuideWaitsForLoading() {
+  return g_loading.load(std::memory_order_relaxed) && REXCVAR_GET(pgr4_guide_not_loading);
+}
+
+bool Pgr4FriendsGuide(const uint8_t* base) {
+  if (!REXCVAR_GET(pgr4_online_guide_friends) || !Pgr4OnlineReady(base)) return false;  // before the lock: see MenuLine
+  std::lock_guard lock(g_mutex);
+  if (!g_friends) return false;
+  g_guide = {true, 0};
+  return true;
 }
 
 bool Pgr4FriendsJoining(const uint8_t* base) {
@@ -1495,6 +1997,11 @@ uint32_t Pgr4FriendsText(uint8_t* base, uint32_t id, int language) {
 
 double Pgr4FriendsCall(uint8_t* base, double what, double a) {
   if (what == double(kMenuLineOn)) return MenuLine(base, a);  // before the lock: it asks the account's
+  if (what == double(kLoading)) {
+    g_loading.store(a == 1, std::memory_order_relaxed);
+    if (Pgr4P2Probe()) REXLOG_INFO("PGR4 online friends probe: {}", a == 1 ? "the game is loading" : "the loading is over");
+    return 0;
+  }
   std::lock_guard lock(g_mutex);
   const int asked = std::isnan(what) ? 0 : int(what), with = std::isnan(a) ? 0 : int(a);
   // Without the friends, the notices of the achievements only.
@@ -1513,8 +2020,9 @@ double Pgr4FriendsCall(uint8_t* base, double what, double a) {
         g_window.card_tie = -1;
       }
       g_list.clear();
-      while (g_friends->Answer()) {
-      }
+      if (REXCVAR_GET(pgr4_online_device_signs)) Pgr4WantDeviceSigns();
+      while (const auto answer = g_friends->Answer())
+        if (Always()) TellAccepted(*answer);
       if (Pgr4P2Probe())
         REXLOG_INFO("PGR4 online friends probe: window {} open, {} listed, state {}, to invite {}",
                     int(g_window.page), g_friends->List().size(), int(g_friends->state()),
@@ -1530,12 +2038,24 @@ double Pgr4FriendsCall(uint8_t* base, double what, double a) {
       ComposeWindow(base);
       return sound;
     }
+    case kView:
+      return g_window.tab | (!g_everybody ? 0 : !g_shoulders ? kViewCross : Inviting() ? kViewTwo : kViewThree) |
+             (REXCVAR_GET(pgr4_online_device_signs) && Pgr4DeviceSignsReady() ? kViewSigns : 0);
+    case kSigns:
+      return Signs();
+    case kLobbySigns:
+      return Pgr4LobbySigns();
     case kClosed:
       CloseWindow();
       return 0;
     case kNotice:
       return Tick(base, uint32_t(with));
     case kNoticePlace:  // 1: which notice this is, and at its last bit whether a race or a party is offered
+      if (with == 3) return g_visible ? g_draw : 0;  // what is drawn while the script does something else
+      if (with == 4 || with == 5) {
+        MakeNotice(base, with == 4);
+        return 0;
+      }
       if (with == 2)  // whether it is an achievement's, its picture ready
         return g_shown && Pgr4AchievementPictureReady(g_shown->achievement) ? 1 : 0;
       if (with != 1) return NoticePlace(base);
@@ -1562,6 +2082,8 @@ double Pgr4FriendsCall(uint8_t* base, double what, double a) {
 void Pgr4FriendsPad(uint8_t* base, uint32_t state) {
   std::lock_guard lock(g_mutex);
   if (!g_friends) return;
+  if (const int device = Pgr4PlayerDevice(0); device >= 0 && std::exchange(g_device, device) != device)
+    g_friends->SetDevice(device);
   const uint16_t buttons = uint16_t(base[state + 4] << 8 | base[state + 5]);
   constexpr uint16_t kStartBit = 0x0010, kBackBit = 0x0020;
   const bool down = (buttons & kBackBit) && !(buttons & kStartBit);
@@ -1809,8 +2331,13 @@ std::string Pgr4FriendsWindowLua() {
 local pgr4_rows, pgr4_state, pgr4_line, pgr4_help, pgr4_cells = )lua" +
          std::to_string(kName) + ", " + std::to_string(kState) + ", " + std::to_string(kMessage) + ", " +
          std::to_string(kHelp) + ", " + std::to_string(kCell) + R"lua(
+local pgr4_tab, pgr4_cross, pgr4_status, pgr4_count, pgr4_player, pgr4_signs_name, pgr4_third, pgr4_turn_right = )lua" +
+         std::to_string(kTab) + ", " + std::to_string(kCross) + ", " + std::to_string(kStatus) + ", " +
+         std::to_string(kCount) + ", " + std::to_string(kPlayerName) + ", " + std::to_string(kDeviceSigns) + ", " +
+         std::to_string(kThird) + ", " + std::to_string(kTurnRight) + R"lua(
 local pgr4_buttons = { BUTTON_NEXT = 1, BUTTON_BACK = 2, BUTTON_MENU2 = 3, BUTTON_MENU1 = 4,
-  BUTTON_SB_RIGHT = 5, BUTTON_START = 6, BUTTON_UP = 7, BUTTON_DOWN = 8, BUTTON_LEFT = 9, BUTTON_RIGHT = 10 }
+  BUTTON_SB_RIGHT = 5, BUTTON_START = 6, BUTTON_UP = 7, BUTTON_DOWN = 8, BUTTON_LEFT = 9, BUTTON_RIGHT = 10,
+  BUTTON_SB_LEFT = 11 }
 local pgr4_bar, pgr4_small, pgr4_shown, pgr4_closing = {}, {}, nil, false
 local pgr4_left, pgr4_top, pgr4_row = 116, 110, 26
 local pgr4_cell_left, pgr4_cell_top, pgr4_cell_wide, pgr4_cell_row = 140, 162, 36, 32
@@ -1834,16 +2361,159 @@ end
 local function pgr4_put_bar(pieces, x, y)
   for i = 1, table.getn(pieces) do UIButtons.ChangePosition(pieces[i][1], pieces[i][2] + x, y) end
 end
-local function pgr4_add_text(slot, x, y, width, justify)
+local function pgr4_add_text(slot, x, y, width, justify, layer, style)
   return UIButtons.AddButton({
     type = UIEnums.ButtonTypes.TEXT,
-    layer = UIEnums.Layer.LAYER_4,
+    layer = layer or UIEnums.Layer.LAYER_4,
     x = x, y = y, width = width, height = UIGlobals.font_size.info_text,
     colour = UIEnums.colour.bright_white,
     justify = justify,
-    style = UIGlobals.font_style.blob_black_and_grey,
+    style = style or UIGlobals.font_style.blob_black_and_grey,
     text = pgr4_text + slot,
   })
+end
+local function pgr4_box(x, y, width, height, colour, layer)
+  return UIButtons.AddButton({
+    type = UIEnums.ButtonTypes.GRAPHIC,
+    layer = layer, x = x, y = y, width = width, height = height, colour = colour,
+    textures = { { name = UITexture.Textures.null, u = 0, v = 0, usize = 1, vsize = 1 } },
+  })
+end
+-- What is off the screen waits a screen and more under it.
+local pgr4_off = 1000
+-- A nickname of any length (15 W beside "PARTIE PERSONNALISÉE EN LIGNE"): narrower when it does not fit, its start in place.
+-- Measured each frame by the font alone: a whole style (sub_82891FB0) stays set for the next text the game draws.
+local function pgr4_fit(one, text, style, high, room)
+  local wide = UISystem.GetStringLength(text, style.font, high)
+  local scale = wide > room and room / wide or 1
+  if one.scale ~= scale then
+    one.scale = scale
+    UIButtons.ChangeScalePivots(one.id, 0, 0)  -- from the text's own start; its place on the screen by default
+    UIButtons.ChangeScale(one.id, scale, 1)
+  end
+end
+local pgr4_names, pgr4_card_name = {}, {}
+-- The heading's tabs: the one shown as the game's own title, the others as a line of text. LB and RB at its two ends
+-- and the tabs in the middle between them (Tazz, 01/01/2027), or the d-pad between two of them.
+local pgr4_tabs, pgr4_turn, pgr4_tab_left, pgr4_tab_right, pgr4_tab_top, pgr4_tab_low = nil, nil, 110, 522, 70, 75
+local function pgr4_make_tabs(count, ends)
+  pgr4_tabs = {}
+  local left, slots = UIEnums.Justify.JUSTIFY_LEFT, { 0, pgr4_tab, pgr4_third }
+  for i = 1, count do
+    local slot = slots[i]
+    pgr4_tabs[i] = { pgr4_text + slot,
+      SetupFrameTitle(pgr4_tab_left - 12, pgr4_tab_top - 10 + pgr4_off, left, pgr4_text + slot, UIEnums.Layer.LAYER_4),
+      pgr4_add_text(slot, pgr4_tab_left, pgr4_off, 300, left) }
+  end
+  if ends then
+    pgr4_add_text(pgr4_cross, pgr4_tab_left, pgr4_tab_low, 40, left)
+    pgr4_add_text(pgr4_turn_right, pgr4_tab_right, pgr4_tab_low, 40, UIEnums.Justify.JUSTIFY_RIGHT)
+  else
+    pgr4_turn = pgr4_add_text(pgr4_cross, 0, pgr4_off, 40, left)
+  end
+end
+local function pgr4_put_tabs(tab)
+  local move, long = UIButtons.ChangePosition, UISystem.GetStringLength
+  local small, high = UIGlobals.font_style.blob_black_and_grey.font, UIGlobals.font_size.info_text
+  local count, wide, all = table.getn(pgr4_tabs), {}, 0
+  for i = 1, count do
+    wide[i] = tab == i - 1 and long(pgr4_tabs[i][1], GUIBank.frame_title_text.style.font, 28) or
+              long(pgr4_tabs[i][1], small, high)
+    all = all + wide[i]
+  end
+  local x, sign = pgr4_tab_left, long(pgr4_text + pgr4_cross, small, high)
+  local gap = 9 + sign
+  if pgr4_turn == nil then
+    local room = pgr4_tab_right - pgr4_tab_left - sign - long(pgr4_text + pgr4_turn_right, small, high)
+    gap = math.min(17, (room - all) / (count + 1))
+    x = x + sign + (room - all - gap * (count - 1)) * 0.5
+  end
+  for i = 1, count do
+    local one, on = pgr4_tabs[i], tab == i - 1
+    move(one[2], x, on and pgr4_tab_top or pgr4_off)
+    move(one[3], x, on and pgr4_off or pgr4_tab_low)
+    x = x + wide[i]
+    if pgr4_turn ~= nil and i == 1 then move(pgr4_turn, x + 5, pgr4_tab_low) end
+    x = x + gap
+  end
+end
+-- The card of a player, over the list: the size of the game's own popup (Popups\\TheCustomPopup.lua, 280 x 170).
+local pgr4_card, pgr4_card_there = {}, false
+local function pgr4_make_card()
+  local layer, left, right = UIEnums.Layer.TOP, UIEnums.Justify.JUSTIFY_LEFT, UIEnums.Justify.JUSTIFY_RIGHT
+  local function add(id, x, y) pgr4_card[table.getn(pgr4_card) + 1] = { id, x, y } end
+  local function box(x, y, width, height, colour) add(pgr4_box(x, y + pgr4_off, width, height, colour, layer), x, y) end
+  local make = UIButtons.AddButton
+  UIButtons.AddButton = function(button, ...)
+    local id = make(button, ...)
+    add(id, button.x or 0, button.y or 0)
+    return id
+  end
+  local fade = SetupFadedBackground(layer)
+  UIButtons.AddButton = make
+  local x, y = 170, 109
+  -- Behind the frame's mesh, as the notices have it: its heading red, the rest black.
+  box(x + 10, y + 4, 280, 7, "255 104 16 10")
+  box(x + 4, y + 11, 292, 33, "255 104 16 10")
+  box(x + 4, y + 44, 292, 131, "255 0 0 0")
+  box(x + 10, y + 175, 280, 7, "255 0 0 0")
+  local frame = GetDefaultFrame(x, y + pgr4_off, 312, 202, GUIBank.df_alternate_style_pu)
+  frame.foreground_shader = UIEnums.ShaderIndex.FrameForeground_Muck
+  frame.background_layer = layer
+  frame.layer = layer
+  frame.foreground_layer = layer
+  add(UIButtons.AddButton(frame), x, y)
+  pgr4_card_name.id = SetupFrameTitle(x, y + pgr4_off, left, pgr4_text + pgr4_player, layer)
+  add(pgr4_card_name.id, x + 12, y + 10)
+  add(pgr4_add_text(pgr4_player + 1, 320, pgr4_off, 280, UIEnums.Justify.JUSTIFY_CENTRE, layer,
+                    UIGlobals.font_style.blob_black_and_white), 320, 163)
+  add(UIButtons.AddButton({
+    type = UIEnums.ButtonTypes.TEXT,
+    layer = layer,
+    x = 320, y = pgr4_off, width = 268, height = UIGlobals.font_size.info_text,
+    colour = UIEnums.colour.bright_white,
+    justify = UIEnums.Justify.MIDDLE_CENTRE,
+    do_wrapping = true,
+    style = GUIBank.popup_message_text.style,
+    text = pgr4_text + pgr4_player + 2,
+  }), 320, 206)
+  local high = UIGlobals.font_size.info_text
+  for i = 0, 2 do
+    add(pgr4_add_text(pgr4_player + 3 + i, 448, pgr4_off, 290, right, layer), 448, 295 - high - high * 0.9 * (2.5 - i))
+  end
+end
+local function pgr4_put_card(there)
+  for i = 1, table.getn(pgr4_card) do
+    local one = pgr4_card[i]
+    UIButtons.ChangePosition(one[1], one[2], one[3] + (there and 0 or pgr4_off))
+  end
+end
+-- What each player plays with, before their nickname.
+local pgr4_sign, pgr4_signs, pgr4_sign_side = nil, 0, 17
+local function pgr4_make_signs()
+  pgr4_sign = {}
+  for i = 1, 8 do
+    local quarter = { name = pgr4_signs_name, u = 0, v = 0, usize = 0.5, vsize = 0.5 }
+    pgr4_sign[i] = { UIButtons.AddButton({
+      type = UIEnums.ButtonTypes.GRAPHIC,
+      layer = UIEnums.Layer.LAYER_4,
+      x = pgr4_left + 4.5, y = pgr4_off, width = pgr4_sign_side, height = pgr4_sign_side,
+      colour = UIEnums.colour.bright_white,
+      textures = { quarter },
+    }), quarter }
+  end
+end
+local function pgr4_put_signs(signs)
+  for i = 1, 8 do
+    local rest = math.floor(signs / 4)
+    local which, one = signs - 4 * rest, pgr4_sign[i]
+    signs = rest
+    if which > 0 then
+      one[2].u, one[2].v = which == 2 and 0.5 or 0, which == 3 and 0.5 or 0
+      UIButtons.ChangeTexture(one[2], 0, one[1])
+    end
+    UIButtons.ChangePosition(one[1], pgr4_left + 4.5, which > 0 and pgr4_top + pgr4_row * (i - 1) + 4 or pgr4_off)
+  end
 end
 function PopupInit()
   UIScreen.SetPopupTimers(0, 0)
@@ -1867,14 +2537,20 @@ function PopupInit()
   frame.layer = UIEnums.Layer.TOP
   frame.foreground_layer = UIEnums.Layer.TOP
   UIButtons.AddButton(frame)
-  SetupFrameTitle(frame.x, frame.y, UIEnums.Justify.JUSTIFY_LEFT, pgr4_text, UIEnums.Layer.LAYER_4)
+  local view = pgr4_ask(10)
+  local signs, tabs = view >= 16, math.floor(view / 4) - 4 * math.floor(view / 16)
+  if tabs > 0 then
+    pgr4_make_tabs(tabs == 3 and 3 or 2, tabs > 1)
+  else
+    SetupFrameTitle(frame.x, frame.y, UIEnums.Justify.JUSTIFY_LEFT, pgr4_text, UIEnums.Layer.LAYER_4)
+  end
   pgr4_make_bar(pgr4_bar, 408)
   pgr4_make_bar(pgr4_small, 30)
   local left, right = UIEnums.Justify.JUSTIFY_LEFT, UIEnums.Justify.JUSTIFY_RIGHT
   local centre = UIEnums.Justify.JUSTIFY_CENTRE
   for i = 0, 7 do
     local y = pgr4_top + pgr4_row * i + 4
-    pgr4_add_text(pgr4_rows + i, pgr4_left + 8, y, 408, left)
+    pgr4_names[i + 1] = { id = pgr4_add_text(pgr4_rows + i, pgr4_left + (signs and 25.5 or 8), y, 408, left) }
     -- As far from the bar's slanted end as the nickname from its start (Tazz, 27/12/2026: against its edge).
     pgr4_add_text(pgr4_state + i, pgr4_left + 392, y, 408, right)
   end
@@ -1895,6 +2571,12 @@ function PopupInit()
   })
   pgr4_add_text(pgr4_help, 320, 366, wide, centre)
   pgr4_add_text(pgr4_help + 1, 320, last, wide, centre)
+  if signs then pgr4_make_signs() end
+  if tabs > 0 then
+    pgr4_add_text(pgr4_status, 522, pgr4_tab_low, 300, right, nil, UIGlobals.font_style.blob_black_and_white)
+    pgr4_add_text(pgr4_count, pgr4_left + 8, last, 100, left)
+    pgr4_make_card()
+  end
 end
 function PopupStartLoop() return true end
 function PopupMessageUpdate(message, pad)
@@ -1903,7 +2585,7 @@ function PopupMessageUpdate(message, pad)
   local sound = pgr4_ask(3, button)
   if sound == 1 then PlayMenuMove() elseif sound == 2 then PlayMenuNext() elseif sound == 3 then PlayMenuBack() end
 end
-local pgr4_placed = nil
+local pgr4_placed, pgr4_tab_shown = nil, nil
 function PopupFrameUpdate()
   if pgr4_closing then return end
   local shown = pgr4_ask(2)
@@ -1911,6 +2593,39 @@ function PopupFrameUpdate()
     pgr4_closing = true
     UIScreen.CancelPopup()
     return
+  end
+  if pgr4_tabs ~= nil then
+    local view = pgr4_ask(10)
+    local tab = view - 4 * math.floor(view / 4)
+    if tab ~= pgr4_tab_shown then
+      pgr4_tab_shown = tab
+      pgr4_put_tabs(tab)
+      for i = 1, 8 do  -- no sign before a status
+        UIButtons.ChangePosition(pgr4_names[i].id, pgr4_left + (pgr4_sign and tab < 2 and 25.5 or 8),
+                                 pgr4_top + pgr4_row * (i - 1) + 4)
+      end
+    end
+  end
+  if pgr4_sign ~= nil then
+    local signs = pgr4_ask(11)
+    if signs ~= pgr4_signs then
+      pgr4_signs = signs
+      pgr4_put_signs(signs)
+    end
+  end
+  local small, high = UIGlobals.font_style.blob_black_and_grey, UIGlobals.font_size.info_text
+  for i = 1, 8 do  -- 8 from the state, as from the bar's start
+    pgr4_fit(pgr4_names[i], pgr4_text + pgr4_rows + i - 1, small, high, 392 - (pgr4_sign and 25.5 or 8) - 8 -
+             UISystem.GetStringLength(pgr4_text + pgr4_state + i - 1, small.font, high))
+  end
+  local over = shown >= 300
+  if over then
+    shown = shown - 300
+    pgr4_fit(pgr4_card_name, pgr4_text + pgr4_player, GUIBank.frame_title_text.style, 28, 276)  -- 8 from each edge
+  end
+  if over ~= pgr4_card_there then
+    pgr4_card_there = over
+    pgr4_put_card(over)
   end
   if shown == pgr4_placed then return end
   pgr4_placed = shown
@@ -2041,12 +2756,29 @@ end
 )lua";
 }
 
+// With or without the friends: the pause the Guide button makes of a race is to wait too. The game says it is loading from its
+// loading screens' start to their end, and already as a race is started again (PauseMenu.lua, RaceLoad.lua, UILoad.lua...).
+std::string Pgr4LoadingLua() {
+  return "local pgr4_kind, pgr4_ask = " + std::to_string(int(kFriendsKind)) + ", " + std::to_string(int(kLoading)) + R"lua(
+local pgr4_loading_update, pgr4_loading = GlobalUpdate, nil
+function GlobalUpdate(...)
+  local now = UIGlobals.IsLoading == true
+  if now ~= pgr4_loading then
+    pgr4_loading = now
+    PhotoMode.EnumeratePhotos(pgr4_ask, pgr4_kind, now and 1 or 0, 0)
+  end
+  return pgr4_loading_update(...)
+end
+)lua";
+}
+
 std::string Pgr4FriendsNoticeLua() {
   if (!Pgr4FriendsOn() && !Pgr4AchievementNotices()) return {};
   return "local pgr4_note, pgr4_leave, pgr4_card, pgr4_out_text, pgr4_kind = " + Id(kNote) + ", " + Id(kLeave) +
          ", " + Id(kCardTitle) + ", " + Id(kOut) + ", " + std::to_string(int(kFriendsKind)) + "\nlocal pgr4_windowed = " +
          (REXCVAR_GET(pgr4_online_notice_window) ? "true" : "false") + "\nlocal pgr4_picture = " +
-         std::to_string(kAchievementPicture) + R"lua(
+         std::to_string(kAchievementPicture) + "\nlocal pgr4_guide_page, pgr4_guide_script = " +
+         std::to_string(int(kOnlinePage)) + ", \"" + kFriendsScript + "\"" + R"lua(
 local pgr4_friends_update = GlobalUpdate
 local pgr4_items, pgr4_screen, pgr4_out, pgr4_held = nil, nil, false, 0
 local pgr4_x, pgr4_y, pgr4_wide, pgr4_which = 120, 0, 400, nil
@@ -2178,7 +2910,8 @@ end
 local function pgr4_friends_ask()
   CustomPopup.Data["PGR4_LEAVE_RACE"] = {
     darken = true,
-    title_text_ID = UIText.IDS_LEAVE_SESSION,
+    -- As the pause menu's own questions: IDS_LEAVE_SESSION is one of the menus' texts, none in a race.
+    title_text_ID = UIText.IDS_ARE_YOU_SURE,
     message_text_ID = pgr4_leave,
     next_text_ID = UIText.IDS_NO_B,  -- last, as on the card
     back_text_ID = UIText.IDS_YES_A,
@@ -2186,6 +2919,13 @@ local function pgr4_friends_ask()
     back_CB = function() PhotoMode.EnumeratePhotos(6, pgr4_kind, 0, 0) end,
   }
   SetupCustomPopup("PGR4_LEAVE_RACE")
+end
+-- The Guide button. A screen on its way out takes its popups with it.
+local function pgr4_friends_guide()
+  if GUI ~= nil and GUI.finished == true then return end
+  pgr4_friends_page = pgr4_guide_page
+  PlayMenuNext()
+  UIScreen.AddPopup(pgr4_guide_script)
 end
 -- The card of a player: the game's popup as it is, whose texts change under it.
 local function pgr4_friends_card()
@@ -2260,6 +3000,7 @@ local function pgr4_friends_notice()
      UIGlobals.ProfilesLoaded == true and UIGlobals.ProcessingGameInvite == false then
     flags = flags + 4
   end
+  if UIGlobals.IsLoading == false then flags = flags + 8 end
   local now = PhotoMode.EnumeratePhotos(5, pgr4_kind, flags, 0)
   -- Another screen: what was drawn went with the one before.
   if pgr4_screen ~= Init then
@@ -2272,13 +3013,20 @@ local function pgr4_friends_notice()
     if UIGlobals.IsInGame ~= true then NetRaceCore.Close() end
     NetParty.Close()
   end
+  if now == -6 then  -- B: one of the photo mode's pages hears it by one name, one by the other
+    UIScreen.AddMessage("BUTTON_B", 0, 0, 0, 0)
+    UIScreen.AddMessage("BUTTON_BACK", 0, 0, 0, 0)
+  end
   if now == -5 then pgr4_friends_out() end
+  if now == -7 then pgr4_friends_guide() end
+  if now < 0 then now = PhotoMode.EnumeratePhotos(7, pgr4_kind, 3, 0) end
   if now <= 0 then
     if pgr4_out then pgr4_out = false pgr4_place(1000) end
     return
   end
   if not pgr4_out then pgr4_y = PhotoMode.EnumeratePhotos(7, pgr4_kind, 0, 0) end
   if pgr4_items == nil then
+    PhotoMode.EnumeratePhotos(7, pgr4_kind, 4, 0)
     if pgr4_windowed then
       pgr4_items = pgr4_window()
     else
@@ -2291,6 +3039,7 @@ local function pgr4_friends_notice()
       }
       pgr4_items.bar = pgr4_items[2]
     end
+    PhotoMode.EnumeratePhotos(7, pgr4_kind, 5, 0)
     pgr4_out, pgr4_held = true, -1
   elseif not pgr4_out then
     pgr4_out = true

@@ -19,6 +19,8 @@
 #include <rex/system/xmemory.h>
 #include <rex/ui/image_decode.h>
 
+#include "pgr4_device_signs.h"
+
 bool Pgr4P2Probe();  // src/pgr4_profile.cpp
 
 REX_EXTERN(sub_822B3238);  // (width, height, levels, format): a texture's bytes
@@ -59,15 +61,17 @@ std::vector<uint8_t> Picture(uint32_t image) {
   return all;
 }
 
+}  // namespace
+
 // Made once, as the game makes the photos' (sub_824B8200, 0x824B8268 to 0x824B82E0: the same calls and
-// format), of the pictures' size. Its fetch constant reads the alpha as one, for photos: here the texels'
+// format). Its fetch constant reads the alpha as one, for photos: here the texels'
 // (src/pgr4_menu.cpp, SetPhotoTextureAlpha).
-uint32_t MakeTexture(PPCContext& ctx, uint8_t* base) {
+uint32_t Pgr4MakePicture(PPCContext& ctx, uint8_t* base, uint32_t side) {
   constexpr uint32_t kFormat = 0x28280106, kWord3 = 0x1C + 12, kAlphaMask = 7u << 10;
   constexpr uint32_t kOne = 5u << 10, kTexels = 3u << 10;
   const PPCContext saved = ctx;
-  ctx.r3.u64 = kSide;
-  ctx.r4.u64 = kSide;
+  ctx.r3.u64 = side;
+  ctx.r4.u64 = side;
   ctx.r5.u64 = 1;
   ctx.r6.u64 = kFormat;
   sub_822B3238(ctx, base);
@@ -80,11 +84,11 @@ uint32_t MakeTexture(PPCContext& ctx, uint8_t* base) {
   const uint32_t memory = ctx.r3.u32;
   ctx = saved;
   if (!memory) {
-    REXLOG_WARN("PGR4 achievements: no memory for a notice's picture ({} bytes)", bytes);
+    REXLOG_WARN("PGR4 pictures: no memory for a picture ({} bytes)", bytes);
     return 0;
   }
-  ctx.r3.u64 = kSide;
-  ctx.r4.u64 = kSide;
+  ctx.r3.u64 = side;
+  ctx.r4.u64 = side;
   ctx.r5.u64 = 1;
   ctx.r6.u64 = 0;
   ctx.r7.u64 = kFormat;
@@ -97,11 +101,11 @@ uint32_t MakeTexture(PPCContext& ctx, uint8_t* base) {
   if ((found & kAlphaMask) == kOne)
     rex::memory::store_and_swap<uint32_t>(base + texture + kWord3, (found & ~kAlphaMask) | kTexels);
   else
-    REXLOG_WARN("PGR4 achievements: the picture's fetch word 3 is {:08X}: its corners stay black", found);
+    REXLOG_WARN("PGR4 pictures: the texture's fetch word 3 is {:08X}: its corners stay black", found);
   if (Pgr4P2Probe())
-    REXLOG_INFO("PGR4 achievements probe: the notices' picture made: texture {:08X}, {} bytes at {:08X}, fetch "
+    REXLOG_INFO("PGR4 achievements probe: a picture's texture made: {:08X}, {} x {}, {} bytes at {:08X}, fetch "
                 "{:08X} {:08X}, word 3 {:08X} -> {:08X}",
-                texture, bytes, memory, rex::memory::load_and_swap<uint32_t>(base + texture + 0x1C),
+                texture, side, side, bytes, memory, rex::memory::load_and_swap<uint32_t>(base + texture + 0x1C),
                 rex::memory::load_and_swap<uint32_t>(base + texture + 0x20), found,
                 rex::memory::load_and_swap<uint32_t>(base + texture + kWord3));
   return texture;
@@ -109,7 +113,8 @@ uint32_t MakeTexture(PPCContext& ctx, uint8_t* base) {
 
 // As the achievements' screen writes its own (WriteAchievementAtlas): locked by the game's function, for the
 // renderer to know that it changes.
-bool Write(PPCContext& ctx, uint8_t* base, uint32_t texture, const std::vector<uint8_t>& picture) {
+bool Pgr4WritePicture(PPCContext& ctx, uint8_t* base, uint32_t texture, uint32_t side,
+                      const std::vector<uint8_t>& picture) {
   static uint32_t rect = 0;  // the lock's answer: the pitch, then the texels
   if (!rect) rect = rex::system::kernel_memory()->SystemHeapAlloc(16);
   if (!rect) return false;
@@ -130,10 +135,10 @@ bool Write(PPCContext& ctx, uint8_t* base, uint32_t texture, const std::vector<u
   const uint32_t texels = rex::memory::load_and_swap<uint32_t>(base + rect + 4);
   if (texels) {
     uint8_t* const to = rex::memory::GuestPtr(base, texels);
-    for (uint32_t y = 0; y < kSide; ++y)
-      for (uint32_t x = 0; x < kSide; ++x) {
-        const uint8_t* from = picture.data() + (size_t(y) * kSide + x) * 4;
-        uint8_t* one = to + Pgr4PictureTexel(x, y, kSide);
+    for (uint32_t y = 0; y < side; ++y)
+      for (uint32_t x = 0; x < side; ++x) {
+        const uint8_t* from = picture.data() + (size_t(y) * side + x) * 4;
+        uint8_t* one = to + Pgr4PictureTexel(x, y, side);
         one[0] = from[2];
         one[1] = from[1];
         one[2] = from[0];
@@ -148,8 +153,6 @@ bool Write(PPCContext& ctx, uint8_t* base, uint32_t texture, const std::vector<u
   ctx = saved;
   return texels != 0;
 }
-
-}  // namespace
 
 bool Pgr4AchievementNotices() {
   static const bool on = REXCVAR_GET(pgr4_achievement_notice);
@@ -185,8 +188,8 @@ void Pgr4DrawAchievementPicture(PPCContext& ctx, uint8_t* base) {
   std::vector<uint8_t> picture;
   if (Pgr4AchievementOf(id, 0, name, image)) picture = Picture(image);
   uint32_t texture = g_texture;
-  if (!picture.empty() && !texture) texture = MakeTexture(ctx, base);
-  if (picture.empty() || !texture || !Write(ctx, base, texture, picture)) {
+  if (!picture.empty() && !texture) texture = Pgr4MakePicture(ctx, base, kSide);
+  if (picture.empty() || !texture || !Pgr4WritePicture(ctx, base, texture, kSide, picture)) {
     REXLOG_WARN("PGR4 achievements: the notice of {} is without its picture ({}, {} bytes, texture {:08X})", id,
                 image, picture.size(), texture);
     g_failed = id;
@@ -216,6 +219,11 @@ REX_EXTERN(__imp__sub_82881EE0);
 REX_HOOK_RAW(sub_82881EE0) {
   if (ctx.r4.s32 == kAchievementPicture)
     if (const uint32_t texture = g_texture) {
+      ctx.r3.u64 = texture;
+      return;
+    }
+  if (ctx.r4.s32 == kDeviceSigns)
+    if (const uint32_t texture = Pgr4DeviceSignsTexture()) {
       ctx.r3.u64 = texture;
       return;
     }

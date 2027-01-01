@@ -60,6 +60,7 @@
 
 #include "hd_pack.h"  // local change (28/12/2026)
 #include "radio_files.h"  // local change (28/12/2026): MY RADIOS
+#include "wheel_input.h"  // local change (30/12/2026): the racing wheels, as the game reads them
 #include "../../pgr4-native/src/native/mfg_unlock/dlssg_provider_policy.h"
 #include "../../pgr4-native/src/native/mfg_unlock/universal_wrapper_profile.h"
 #include "online/account.h"   // local change (27/12/2026): the online account
@@ -363,6 +364,16 @@ enum Str {
   kPcTestFailed,
   kApply,
   kPcTestApplied,
+  // Local change (30/12/2026, Tazz: « lancer une course (piste Michelin) dans le launcher [...] pour configurer
+  // les touches et le volant »): the WHEEL row, its help, a wheel waiting to be set; the question before the track,
+  // the one at PLAY for a wheel not set, their A; the refusal.
+  kWheel,
+  kWheelHelp,
+  kWheelToSet,
+  kWheelAsk,
+  kWheelAskPlay,
+  kWheelSet,
+  kWheelGameRuns,
   kStrCount
 };
 
@@ -619,6 +630,13 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"The test could not finish: nothing was changed.",
         L"APPLY",
         L"The proposed settings are applied.",
+        L"STEERING WHEEL",
+        L"Set up your steering wheel on the Michelin track: its steering, its pedals and its buttons. Kept for this model.",
+        L"To set up",
+        L"Open the Michelin track to set up your steering wheel?",
+        L"Your steering wheel is not set up yet. Set it up before playing?",
+        L"SET UP",
+        L"Close the game before setting up your steering wheel.",
     },
     {  // fr
         L"JOUER",
@@ -872,6 +890,13 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Le test n'a pas pu aller au bout : rien n'a été changé.",
         L"APPLIQUER",
         L"Les réglages proposés sont appliqués.",
+        L"VOLANT",
+        L"Réglez votre volant sur la piste Michelin : la direction, les pédales et les touches. Le réglage est gardé pour ce modèle de volant.",
+        L"À régler",
+        L"Lancer la piste Michelin pour régler votre volant ?",
+        L"Votre volant n'est pas encore réglé. Le régler avant de jouer ?",
+        L"RÉGLER",
+        L"Fermez le jeu avant de régler votre volant.",
     },
     {  // de
         L"SPIELEN",
@@ -1125,6 +1150,13 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Der Test konnte nicht beendet werden: Es wurde nichts geändert.",
         L"ÜBERNEHMEN",
         L"Die vorgeschlagenen Einstellungen sind übernommen.",
+        L"LENKRAD",
+        L"Richte dein Lenkrad auf der Michelin-Strecke ein: Lenkung, Pedale und Tasten. Die Einstellung bleibt für dieses Lenkradmodell gespeichert.",
+        L"Einzurichten",
+        L"Die Michelin-Strecke starten, um dein Lenkrad einzurichten?",
+        L"Dein Lenkrad ist noch nicht eingerichtet. Vor dem Spielen einrichten?",
+        L"EINRICHTEN",
+        L"Schließe das Spiel, bevor du dein Lenkrad einrichtest.",
     },
     {  // es
         L"JUGAR",
@@ -1378,6 +1410,13 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"La prueba no ha podido terminar: no se ha cambiado nada.",
         L"APLICAR",
         L"Los ajustes propuestos se han aplicado.",
+        L"VOLANTE",
+        L"Configura tu volante en la pista Michelin: la dirección, los pedales y los botones. El ajuste se guarda para este modelo de volante.",
+        L"Por configurar",
+        L"¿Abrir la pista Michelin para configurar tu volante?",
+        L"Tu volante aún no está configurado. ¿Configurarlo antes de jugar?",
+        L"CONFIGURAR",
+        L"Cierra el juego antes de configurar tu volante.",
     },
     {  // it
         L"GIOCA",
@@ -1631,6 +1670,13 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"La prova non è arrivata alla fine: non è stato cambiato nulla.",
         L"APPLICA",
         L"Le impostazioni proposte sono state applicate.",
+        L"VOLANTE",
+        L"Configura il tuo volante sulla pista Michelin: lo sterzo, i pedali e i tasti. L'impostazione resta salvata per questo modello di volante.",
+        L"Da configurare",
+        L"Avviare la pista Michelin per configurare il volante?",
+        L"Il volante non è ancora configurato. Configurarlo prima di giocare?",
+        L"CONFIGURA",
+        L"Chiudi il gioco prima di configurare il volante.",
     },
     {  // cz
         L"HRÁT",
@@ -1884,6 +1930,13 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Test se nepodařilo dokončit: nic se nezměnilo.",
         L"POUŽÍT",
         L"Navržené nastavení bylo použito.",
+        L"VOLANT",
+        L"Nastavte svůj volant na trati Michelin: řízení, pedály a tlačítka. Nastavení se uloží pro tento model volantu.",
+        L"K nastavení",
+        L"Spustit trať Michelin a nastavit volant?",
+        L"Váš volant ještě není nastaven. Nastavit ho před hraním?",
+        L"NASTAVIT",
+        L"Před nastavením volantu ukončete hru.",
     },
     {  // hu
         L"JÁTÉK",
@@ -2137,6 +2190,13 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"A teszt nem fejeződött be: semmi sem változott.",
         L"ALKALMAZ",
         L"A javasolt beállítások érvénybe léptek.",
+        L"KORMÁNY",
+        L"Állítsd be a kormányodat a Michelin pályán: a kormányzást, a pedálokat és a gombokat. A beállítás ehhez a kormánytípushoz mentve marad.",
+        L"Beállítandó",
+        L"Elindítod a Michelin pályát a kormány beállításához?",
+        L"A kormányod még nincs beállítva. Beállítod játék előtt?",
+        L"BEÁLLÍTÁS",
+        L"A kormány beállítása előtt zárd be a játékot.",
     },
     {  // pl
         L"GRAJ",
@@ -2390,6 +2450,13 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Testu nie udało się dokończyć: nic nie zostało zmienione.",
         L"ZASTOSUJ",
         L"Proponowane ustawienia zostały zastosowane.",
+        L"KIEROWNICA",
+        L"Ustaw swoją kierownicę na torze Michelin: skręt, pedały i przyciski. Ustawienie zostaje zapisane dla tego modelu kierownicy.",
+        L"Do ustawienia",
+        L"Uruchomić tor Michelin, aby ustawić kierownicę?",
+        L"Twoja kierownica nie jest jeszcze ustawiona. Ustawić ją przed grą?",
+        L"USTAW",
+        L"Zamknij grę przed ustawieniem kierownicy.",
     },
     {  // ru
         L"ИГРАТЬ",
@@ -2643,6 +2710,13 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"Проверку не удалось завершить: ничего не изменено.",
         L"ПРИМЕНИТЬ",
         L"Предложенные настройки применены.",
+        L"РУЛЬ",
+        L"Настройте свой руль на трассе Michelin: рулевое управление, педали и кнопки. Настройка сохраняется для этой модели руля.",
+        L"Нужна настройка",
+        L"Запустить трассу Michelin, чтобы настроить руль?",
+        L"Ваш руль ещё не настроен. Настроить его перед игрой?",
+        L"НАСТРОИТЬ",
+        L"Закройте игру, прежде чем настраивать руль.",
     },
     {  // ja
         L"プレイ",
@@ -2896,6 +2970,13 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"テストを最後まで行えませんでした。何も変更されていません。",
         L"適用",
         L"提案の設定を適用しました。",
+        L"ハンドル",
+        L"ミシュランのコースでハンドルを設定します（ステアリング、ペダル、ボタン）。設定はこのハンドルの機種用に保存されます。",
+        L"未設定",
+        L"ミシュランのコースを起動してハンドルを設定しますか？",
+        L"ハンドルがまだ設定されていません。プレイの前に設定しますか？",
+        L"設定する",
+        L"ハンドルを設定する前にゲームを終了してください。",
     },
     {  // ko
         L"플레이",
@@ -3149,6 +3230,13 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"테스트를 끝내지 못했습니다. 아무것도 바뀌지 않았습니다.",
         L"적용",
         L"제안된 설정을 적용했습니다.",
+        L"휠",
+        L"미쉐린 트랙에서 휠을 설정합니다: 조향, 페달, 버튼. 설정은 이 휠 모델에 저장됩니다.",
+        L"설정 필요",
+        L"미쉐린 트랙을 실행하여 휠을 설정할까요?",
+        L"휠이 아직 설정되지 않았습니다. 플레이하기 전에 설정할까요?",
+        L"설정",
+        L"휠을 설정하기 전에 게임을 종료하세요.",
     },
     {  // tc
         L"開始遊戲",
@@ -3402,6 +3490,13 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"測試未能完成：沒有任何變更。",
         L"套用",
         L"已套用建議的設定。",
+        L"方向盤",
+        L"在米其林賽道上設定方向盤：轉向、踏板與按鍵。設定會為此型號的方向盤保留。",
+        L"待設定",
+        L"要啟動米其林賽道來設定方向盤嗎？",
+        L"您的方向盤尚未設定。要在遊戲前先設定嗎？",
+        L"設定",
+        L"設定方向盤前請先關閉遊戲。",
     },
     {  // sc
         L"开始游戏",
@@ -3655,6 +3750,13 @@ const wchar_t* const kTexts[][kStrCount] = {
         L"测试未能完成：没有任何更改。",
         L"应用",
         L"已应用建议的设置。",
+        L"方向盘",
+        L"在米其林赛道上设置方向盘：转向、踏板和按键。设置会为此型号的方向盘保留。",
+        L"待设置",
+        L"要启动米其林赛道来设置方向盘吗？",
+        L"您的方向盘尚未设置。要在游戏前先设置吗？",
+        L"设置",
+        L"设置方向盘前请先关闭游戏。",
     },
 };
 
@@ -5592,7 +5694,7 @@ void PollUpdate(HWND hwnd) {
 // ---------------------------------------------------------------------------------------------
 // The menu.
 
-enum class Row { kPlay, kVcRedist, kName, kGameDir, kUpdate, kDlc, kLanguage, kNetwork, kOptions, kVolumetric, kMultithread, kRadios, kKeyboard, kQuit, kNewVersion };
+enum class Row { kPlay, kVcRedist, kName, kGameDir, kUpdate, kDlc, kLanguage, kNetwork, kOptions, kVolumetric, kMultithread, kRadios, kKeyboard, kWheel, kQuit, kNewVersion };
 
 std::vector<Row> g_rows;
 int g_selected = 0;
@@ -5604,6 +5706,8 @@ bool g_menu_none = false;
 bool g_options_said = false;  // local change (29/12/2026): the OPTIONS page's message says a thing done, not a refusal
 bool g_options_offered = true;  // local change (28/12/2026): pgr4_launcher_options, the OPTIONS page
 bool g_radios_offered = false;  // local change (28/12/2026): pgr4_custom_radios, the MY RADIOS page
+bool g_wheel_offered = false;  // local change (30/12/2026): pgr4_launcher_wheel, the WHEEL row
+bool g_wheel_plugged = false;  // a wheel is there: the row shows (CheckWheel)
 
 // Local change (10/12/2026, Tazz, the controller check: « du coup ce check n'a plus lieu d'être »,
 // the keyboard playing in place of a controller): PLAY no longer waits for a controller.
@@ -5638,6 +5742,9 @@ void BuildRows() {
   }
   if (g_radios_offered) g_rows.push_back(Row::kRadios);  // local change (28/12/2026)
   g_rows.push_back(Row::kKeyboard);  // local change (10/12/2026)
+  // Local change (30/12/2026, Tazz: « le menu wheel ne doit s'afficher que quand un volant est détecté »): the last
+  // row, so that none moves as it comes and goes.
+  if (g_wheel_offered && g_wheel_plugged) g_rows.push_back(Row::kWheel);
   // Local change (28/12/2026, Tazz: « le quitter n'a pas besoin d'être dans la liste, on l'a déjà en
   // bas »): with the hints' QUIT (B, Escape, a click), no row of its own.
   if (!g_options_offered) g_rows.push_back(Row::kQuit);
@@ -5961,6 +6068,10 @@ std::unordered_set<uint64_t> RecordedPipelines() {
 size_t g_precompile_done = 0, g_precompile_total = 0;
 
 bool Launch(bool precompile);
+extern std::unique_ptr<pgr4::wheel::Wheels> g_wheels;  // the wheels plugged (InitWheels)
+extern bool g_sdl;  // SDL started (InitPads)
+bool OwnGameRunning();
+fs::path AccountFolder();
 
 bool StartPrecompile() {
   std::error_code ec;
@@ -5995,6 +6106,162 @@ void PollPrecompile(HWND hwnd) {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Local change (30/12/2026, Tazz: « lancer une course (piste Michelin) dans le launcher et [...] un overlay pour
+// configurer les touches et le volant »): the WHEEL row. The game itself, on the Michelin track, asks for each of the
+// wheel's controls (pgr4.exe --pgr4_wheel_setup, src/pgr4_wheel_setup.cpp) and keeps them in wheels.toml beside it.
+// The player's own settings and shaders, so that it is the game as they play it; its user folder apart (wheel_setup in
+// the player's, gone afterwards): neither the saves nor the account are touched. The launcher hides meanwhile and
+// comes back. Off: pgr4_launcher_wheel = false.
+//
+// No shader prepared before (Tazz, 30/12/2026: « faut procéder pour les shaders comme avec le tester mon PC »): the
+// game starts at once and makes each as it is first drawn (pgr4_native_prewarm). PLAY still prepares its own.
+HANDLE g_wheel_game = nullptr;
+
+fs::path WheelFolder() { return AccountFolder() / "wheel_setup"; }
+
+// Its command line, after pgr4.exe's own. The keyboard plays for nobody there: the wheel alone.
+std::wstring WheelArguments() {
+  const auto arg = [](const wchar_t* name, std::wstring value) {
+    while (!value.empty() && (value.back() == L'\\' || value.back() == L'/')) value.pop_back();
+    return value.empty() ? std::wstring() : std::wstring(L" --") + name + L"=\"" + value + L"\"";
+  };
+  return arg(L"game_data_root", g.game_dir) + arg(L"update_data_root", g.update_dir) +
+         arg(L"user_data_root", WheelFolder().wstring()) + arg(L"cache_root", CacheDir().wstring()) +
+         L" --pgr4_launcher=true --pgr4_wheel_setup=true --mnk_mode=false --pgr4_native_prewarm=false";
+}
+
+void Activate(HWND hwnd, Row row);
+
+void WheelTrack(HWND hwnd) {
+  const fs::path exe = g_dir / "pgr4.exe";
+  std::error_code ec;
+  fs::remove_all(WheelFolder(), ec);
+  fs::create_directories(WheelFolder(), ec);
+  std::wstring command = L"\"" + exe.wstring() + L"\"" + WheelArguments();
+  STARTUPINFOW si = {sizeof(si)};
+  PROCESS_INFORMATION pi = {};
+  if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, g_dir.c_str(), &si, &pi)) {
+    Log(Fmt("wheel: the game does not start: error %lu", GetLastError()));
+    g.message = T(kLaunchFail);
+    return;
+  }
+  AllowSetForegroundWindow(pi.dwProcessId);
+  CloseHandle(pi.hThread);
+  g_wheel_game = pi.hProcess;
+  Log("wheel: the Michelin track started");
+  ShowWindow(hwnd, SW_HIDE);
+}
+
+// Each timer tick: the game gone, however it went, the launcher back with what was kept.
+void PollWheelTrack(HWND hwnd) {
+  if (!g_wheel_game || WaitForSingleObject(g_wheel_game, 0) != WAIT_OBJECT_0) return;
+  DWORD code = 0;
+  GetExitCodeProcess(g_wheel_game, &code);
+  CloseHandle(g_wheel_game);
+  g_wheel_game = nullptr;
+  Log(Fmt("wheel: the game is gone (%lu)", code));
+  std::error_code ec;
+  fs::remove_all(WheelFolder(), ec);
+  if (g_wheels) g_wheels->ReadAgain();
+  ShowWindow(hwnd, SW_SHOW);
+  SetForegroundWindow(hwnd);
+}
+
+// Whether SDL has a device and takes it for nothing it knows: no gamepad (its mappings), no flight or arcade stick, no
+// throttle (its lists). Not listed yet: no, it may be a gamepad.
+bool SdlKnowsNot(uint16_t vendor, uint16_t product) {
+  if (!g_sdl) return false;
+  int count = 0;
+  bool seen = false, known = false;
+  SDL_JoystickID* const ids = SDL_GetJoysticks(&count);
+  for (int i = 0; ids && i < count; ++i) {
+    if (SDL_GetJoystickVendorForID(ids[i]) != vendor || SDL_GetJoystickProductForID(ids[i]) != product) continue;
+    seen = true;
+    known |= SDL_IsGamepad(ids[i]) || SDL_GetJoystickTypeForID(ids[i]) != SDL_JOYSTICK_TYPE_UNKNOWN;
+  }
+  SDL_free(ids);
+  return seen && !known;
+}
+
+// The wheel plugged, the one that is set first, and whether it is: by the setting the row's questions made, not by what
+// its driver says of it. Without any, a device that nothing says is a wheel, and that nothing says is something else:
+// its row is there for the player to set it (Tazz, 30/12/2026: « oui, corrige » the wheels the launcher does not
+// recognise), but PLAY does not ask about it (WheelFirst).
+std::pair<pgr4::wheel::WheelPtr, bool> WheelPlugged() {
+  if (!g_wheels) return {};
+  const auto plugged = g_wheels->Plugged();
+  for (const auto& w : plugged)
+    if (pgr4::wheel::Whole(g_wheels->Kept(*w))) return {w, true};
+  if (!plugged.empty()) return {plugged.front(), false};
+  for (const auto& w : g_wheels->Others())
+    if (SdlKnowsNot(w->vendor, w->product)) return {w, false};
+  return {};
+}
+
+// Local change (30/12/2026, Tazz: « quand on valide dessus faut que le launcher demande une confirmation avant de
+// lancer le circuit de test », « si un volant est détecté mais pas configuré, quand on fait jouer, avant toute chose
+// on doit proposer de le configurer »): a question alone in the middle, as the shaders' step. A sets the wheel, B
+// gives up; at PLAY, Y plays without setting it.
+enum class WheelAsk { kNone, kTrack, kPlay };
+WheelAsk g_wheel_ask = WheelAsk::kNone;
+uint32_t g_wheel_told = 0;      // the model PLAY was asked about and answered to go without
+bool g_wheel_play_asks = true;  // not for --autostart: the game itself starts again
+
+void OpenWheel() {
+  g.message.clear();
+  if (g_precompile || g_wheel_game || !WheelPlugged().first) return;
+  if (!Ready()) {
+    g.message = T(kPlayBlocked);
+  } else if (OwnGameRunning()) {
+    g.message = T(kWheelGameRuns);
+  } else {
+    g_wheel_ask = WheelAsk::kTrack;
+  }
+}
+
+// PLAY, before anything else: whether it waits for an answer.
+bool WheelFirst() {
+  if (!g_wheel_offered || !g_wheel_play_asks || g_wheel_game) return false;
+  const auto [wheel, set] = WheelPlugged();
+  if (!wheel || set || wheel->unknown || wheel->Model() == g_wheel_told) return false;
+  Log("wheel: PLAY asks first: not set: " + wheel->name);
+  g_wheel_ask = WheelAsk::kPlay;
+  return true;
+}
+
+void WheelAnswer(HWND hwnd, wchar_t letter) {
+  const WheelAsk asked = g_wheel_ask;
+  if (letter != L'A' && letter != L'B' && (letter != L'Y' || asked != WheelAsk::kPlay)) return;
+  g_wheel_ask = WheelAsk::kNone;
+  const auto wheel = WheelPlugged().first;
+  if (letter == L'B' || !wheel) return;
+  if (letter == L'Y') {
+    g_wheel_told = wheel->Model();
+    Log("wheel: played without setting it");
+    Activate(hwnd, Row::kPlay);
+  } else if (OwnGameRunning()) {
+    g.message = T(kWheelGameRuns);
+  } else {
+    WheelTrack(hwnd);
+  }
+}
+
+// Each timer tick: a wheel plugged or taken away: its row, and the question about it.
+void CheckWheel() {
+  const bool there = g_wheel_offered && WheelPlugged().first;
+  if (!there) g_wheel_ask = WheelAsk::kNone;
+  if (there == g_wheel_plugged) return;
+  g_wheel_plugged = there;
+  BuildRows();
+}
+
+std::wstring WheelValue() {
+  const auto [wheel, set] = WheelPlugged();
+  if (!wheel) return {};
+  return (set ? std::wstring() : std::wstring(T(kWheelToSet)) + L" - ") + Widen(wheel->name);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Local change (10/12/2026, Tazz: « un onglet keyboard input dans le launcher où on peut remapper
 // les touches, et bien sûr activer le clavier en release »): the KEYBOARD page.
 //
@@ -6013,9 +6280,10 @@ struct KeyButton {
   const char* key;       // keybind_<key>
   const char* defaults;  // the SDK's default (mnk_input_driver.cpp, its REXCVAR_DEFINE_STRING)
 };
-// Two columns of 12: the buttons, then the sticks and the d-pad. The guide button left out
-// (keybind_guide, empty in the SDK: the console's own button).
-constexpr int kKeyButtonCount = 24;
+// Two columns: the 13 buttons, then the sticks and the d-pad. Local change (01/01/2027, Tazz: « il manque
+// guide pour le clavier dans le launcher »): the guide button, which opens the game's ONLINE MENU; empty in
+// the SDK, its key is the game's own (src/pgr4_profile.cpp, Pgr4LogKeyboard; pressed: src/pgr4_wheel_menus.cpp).
+constexpr int kKeyButtonCount = 25, kKeyRows = 13, kKeyGuide = 10;
 constexpr KeyButton kKeyButtons[kKeyButtonCount] = {
     {"a", "Semicolon,Space"},
     {"b", "Quote,Backspace"},
@@ -6027,6 +6295,7 @@ constexpr KeyButton kKeyButtons[kKeyButtonCount] = {
     {"right_trigger", "E,O"},
     {"back", "Z,Tab"},
     {"start", "X,Return"},
+    {"guide", "G"},
     {"lstick_press", "F"},
     {"rstick_press", "K"},
     {"lstick_up", "W"},
@@ -6084,8 +6353,8 @@ constexpr const char* kScanNames[256] = {
 };
 
 bool g_keys_page = false;
-// The selected item: row 0 the keyboard (columns 0-1) and the default keys (2-3); rows 1 to 12 a
-// button's two keys, on the left (columns 0-1: kKeyButtons 0-11) and on the right (2-3: 12-23).
+// The selected item: row 0 the keyboard (columns 0-1) and the default keys (2-3); rows 1 to 13 a
+// button's two keys, on the left (columns 0-1: kKeyButtons 0-12) and on the right (2-3: 13-24, the last row none).
 int g_key_row = 0, g_key_col = 0;
 bool g_key_capture = false;  // the selected key awaits the new one
 // Local change (10/12/2026, Tazz: « aller sur les boutons en bas garde le hover dans les touches à
@@ -6098,7 +6367,10 @@ bool g_key_none = false;
 bool g_defaults_confirm = false;
 std::string g_keys[kKeyButtonCount][2];  // each button's keys, as keybind_ writes them
 
-int KeyButtonOf(int row, int col) { return row < 1 ? -1 : row - 1 + (col >= 2 ? 12 : 0); }
+int KeyButtonOf(int row, int col) {
+  const int i = row < 1 ? -1 : row - 1 + (col >= 2 ? kKeyRows : 0);
+  return i < kKeyButtonCount ? i : -1;
+}
 
 // The first two keys of a keybind_ value.
 void ParseKeys(const std::string& value, std::string (&keys)[2]) {
@@ -6125,6 +6397,12 @@ void LoadKeys() {
       value = kKeyButtons[i].defaults;  // as the game, without the line
     ParseKeys(value, g_keys[i]);
   }
+  // Local change (01/01/2027): a pgr4.toml from before the guide's key: none when the player gave its default to
+  // another button, as the game has it.
+  if (std::string value; !FindSetting(std::string("keybind_") + kKeyButtons[kKeyGuide].key, value))
+    for (int i = 0; i < kKeyButtonCount; ++i)
+      for (const std::string& key : g_keys[i])
+        if (i != kKeyGuide && key == kKeyButtons[kKeyGuide].defaults) g_keys[kKeyGuide][0].clear();
 }
 
 void SaveKeys(int i) {
@@ -6251,11 +6529,16 @@ void KeysMove(int rows, int cols) {
     KeyboardStep(cols > 0 ? 1 : -1);
     return;
   }
-  g_key_row = (g_key_row + rows + 13) % 13;
+  g_key_row = (g_key_row + rows + kKeyRows + 1) % (kKeyRows + 1);
   if (g_key_row == 0 && cols) {
     g_key_col = cols > 0 ? 2 : 0;  // two items on the first row
   } else {
     g_key_col = std::clamp(g_key_col + cols, 0, 3);
+  }
+  // Local change (01/01/2027): nothing at the right of the left column's last row.
+  if (g_key_row > 0 && KeyButtonOf(g_key_row, g_key_col) < 0) {
+    if (cols) g_key_col = 1;
+    else g_key_row = rows > 0 ? 0 : g_key_row - 1;
   }
 }
 
@@ -8380,6 +8663,8 @@ void Activate(HWND hwnd, Row row) {
         break;  // already preparing the shaders
       } else if (!Ready()) {
         g.message = T(kPlayBlocked);
+      } else if (WheelFirst()) {
+        break;  // local change (30/12/2026): then here again (WheelAnswer)
       } else if (RadiosFirst()) {
         break;  // local change (28/12/2026): the radios' songs looked for, then here again (PollRadios)
       } else if (!RecordedPipelines().empty() && StartPrecompile()) {
@@ -8462,6 +8747,9 @@ void Activate(HWND hwnd, Row row) {
       break;
     case Row::kKeyboard:
       OpenKeys();  // local change (10/12/2026): its page
+      break;
+    case Row::kWheel:
+      OpenWheel();  // local change (30/12/2026): its question first
       break;
     case Row::kQuit:
       DestroyWindow(hwnd);
@@ -8647,11 +8935,11 @@ D2D1_RECT_F RowRect(int i) {
   return {kMenuLeft, top, kMenuRight, top + height};
 }
 
-// Local change (10/12/2026): the KEYBOARD page's 13 rows from the menu's top, its help under them;
+// Local change (10/12/2026): the KEYBOARD page's 14 rows from the menu's top, its help under them;
 // on a row a button's name, then its two keys, on the left half and on the right one.
-constexpr float kKeysRow = 30, kKeysHalf = 464, kKeysRight = 536, kKeysName = 164, kKeysCell = 146;
+constexpr float kKeysRow = 28, kKeysHalf = 464, kKeysRight = 536, kKeysName = 164, kKeysCell = 146;
 
-float KeysHelpTop() { return kMenuTop + 13 * kKeysRow + 8; }
+float KeysHelpTop() { return kMenuTop + (kKeyRows + 1) * kKeysRow + 6; }
 
 D2D1_RECT_F KeyItemRect(int row, int col) {
   const float top = kMenuTop + row * kKeysRow, bottom = top + kKeysRow - 4;
@@ -8682,6 +8970,7 @@ std::wstring RowLabel(Row row) {
     case Row::kMultithread: return T(kMultithread);
     case Row::kRadios: return T(kRadios);
     case Row::kKeyboard: return T(kKeyboard);
+    case Row::kWheel: return T(kWheel);
     case Row::kQuit: return T(kQuit);
     case Row::kNewVersion: return T(kNewVersion);
   }
@@ -8703,6 +8992,7 @@ std::wstring RowHelp(Row row) {
     case Row::kMultithread: return T(kMultithreadHelp);
     case Row::kRadios: return T(kRadiosHelp);
     case Row::kKeyboard: return T(kKeyboardHelp);
+    case Row::kWheel: return T(kWheelHelp);
     case Row::kQuit: return T(kQuitHelp);
     case Row::kNewVersion:
       return g_dev_build || CurrentRelease().zip_url.empty() ? T(kNewVersionPageHelp)
@@ -8732,6 +9022,7 @@ std::wstring RowValue(Row row) {
     case Row::kRadios:
       return g_radios.stations.empty() ? std::wstring() : Counted(kStations, int(g_radios.stations.size()));
     case Row::kKeyboard: return KeyboardValue();
+    case Row::kWheel: return WheelValue();
     case Row::kNewVersion:
       return L"V" + Widen(g_version) + L"  →  V" + Widen(CurrentRelease().version);
     default: return {};
@@ -8773,7 +9064,8 @@ void FitLayout() {
   // same height on both pages.
   const float top = std::max({498.0f, KeysHelpTop(), CardBottom() + 8,
                               RowRect(int(g_rows.size()) - 1).bottom + 8 +
-                                  (play ? 0 : kPlayHeight + 8)});
+                                  (play ? 0 : kPlayHeight + 8) +
+                                  (g_wheel_offered && !g_wheel_plugged ? kRowHeight : 0)});  // 30/12/2026
   float help = 50;
   const wchar_t* const* texts = g_texts;
   const bool playstation = g_playstation;
@@ -8786,6 +9078,8 @@ void FitLayout() {
       for (Str s : {kKeyboardUseHelp, kDefaultKeysHelp, kBindHelp, kPressKey, kKeyTaken,
                     kKeyUnusable, kDefaultKeysAsk})  // local change (10/12/2026)
         help = std::max(help, HelpHeight(T(s)));
+      if (g_wheel_offered)  // local change (30/12/2026)
+        for (Str s : {kWheelHelp, kWheelGameRuns}) help = std::max(help, HelpHeight(T(s)));
       if (g_options_offered) {  // local change (28/12/2026): the OPTIONS page's
         for (int i = 0; i < kOptionCount; ++i)
           help = std::max(help, HelpHeight(T(OptionHelp(Option(i)))));
@@ -9237,6 +9531,40 @@ void DrawPrecompile() {
   }
 }
 
+// Local change (30/12/2026): the wheel's question alone, as the precompile step: the row's name, the wheel's, what is
+// asked, and its buttons where every page has them.
+struct HintHit {
+  D2D1_RECT_F rect;
+  wchar_t letter;
+};
+std::vector<HintHit> g_hint_hits;
+
+void DrawWheelAsk() {
+  const float mid = (166 + g_height) / 2;
+  const auto wheel = WheelPlugged().first;
+  Text(T(kWheel), g_menu_big.Get(), {0, mid - 84, kWidth, mid - 34}, kInk, DWRITE_TEXT_ALIGNMENT_CENTER);
+  if (wheel)
+    Text(Widen(wheel->name), g_name.Get(), {0, mid - 30, kWidth, mid - 4}, kGrey, DWRITE_TEXT_ALIGNMENT_CENTER);
+  Text(T(g_wheel_ask == WheelAsk::kPlay ? kWheelAskPlay : kWheelAsk), g_menu_small.Get(),
+       {60, mid + 12, kWidth - 60, mid + 44}, kInk, DWRITE_TEXT_ALIGNMENT_CENTER);
+  struct Hint {
+    const wchar_t* letter;
+    D2D1_COLOR_F color;
+    Str label;
+  };
+  std::vector<Hint> hints = {{L"A", kGreen, kWheelSet}};
+  if (g_wheel_ask == WheelAsk::kPlay) hints.push_back({L"Y", kYellow, kLaunchHint});
+  hints.push_back({L"B", kRed, kCancel});
+  float x = kHelpRight;
+  for (int i = int(hints.size()) - 1; i >= 0; --i) {
+    const float width = HintWidth(T(hints[i].label));
+    x -= width;
+    DrawButtonHint(x, g_hints_y, hints[i].letter, hints[i].color, T(hints[i].label));
+    g_hint_hits.push_back({HintRect(x, g_hints_y, width), hints[i].letter[0]});
+    x -= HintGap();
+  }
+}
+
 // Local change (05/12/2026): the update's download or install alone, as the precompile step: its
 // name and version, the bar, the megabytes or the files; B cancels the download.
 void DrawUpdate() {
@@ -9564,6 +9892,7 @@ void AutoShowChangelog() {
   if (g_precompile || g_show_precompile) return;
   if (g_form != Form::kNone) return;  // local change (27/12/2026)
   if (PcTestShown()) return;  // local change (29/12/2026)
+  if (g_wheel_ask != WheelAsk::kNone) return;  // local change (30/12/2026)
   g_changelog_auto = false;
   Log("update: a newer version offered: its changelog shown on its own");
   ShowChangelog();
@@ -9571,12 +9900,7 @@ void AutoShowChangelog() {
 
 // Local change (10/12/2026, Tazz: « on peut pas interagir avec la souris dans le launcher pour faire
 // retour »): the button hints drawn this frame (DrawFooter, DrawKeysFooter), each clicked as its
-// button (PressHint).
-struct HintHit {
-  D2D1_RECT_F rect;
-  wchar_t letter;
-};
-std::vector<HintHit> g_hint_hits;
+// button (PressHint): HintHit and g_hint_hits, above DrawWheelAsk.
 
 // Local change (28/12/2026, Tazz: « ici le texte doit partir du bas et pas du haut »): a page's help from
 // the bottom: its last line at the same place over the hints on every page, the others above it. The box
@@ -9630,11 +9954,12 @@ std::wstring KeyButtonName(int i) {
   static const wchar_t* const kPlayStation[] = {L"L1", L"R1", L"L2", L"R2", L"CREATE", L"OPTIONS"};
   static const wchar_t* const kArrows[] = {L" ↑", L" ↓", L" ←", L" →"};
   if (i >= 4 && i < 10) return (g_playstation ? kPlayStation : kXbox)[i - 4];
-  if (i == 10) return g_playstation ? L"L3" : std::wstring(L"LS ") + T(kStickClick);
-  if (i == 11) return g_playstation ? L"R3" : std::wstring(L"RS ") + T(kStickClick);
-  if (i >= 12 && i < 16) return L"LS" + std::wstring(kArrows[i - 12]);
-  if (i >= 16 && i < 20) return L"RS" + std::wstring(kArrows[i - 16]);
-  if (i >= 20) return T(kDpad) + std::wstring(kArrows[i - 20]);
+  if (i == kKeyGuide) return g_playstation ? L"PS" : L"GUIDE";
+  if (i == 11) return g_playstation ? L"L3" : std::wstring(L"LS ") + T(kStickClick);
+  if (i == 12) return g_playstation ? L"R3" : std::wstring(L"RS ") + T(kStickClick);
+  if (i >= 13 && i < 17) return L"LS" + std::wstring(kArrows[i - 13]);
+  if (i >= 17 && i < 21) return L"RS" + std::wstring(kArrows[i - 17]);
+  if (i >= 21) return T(kDpad) + std::wstring(kArrows[i - 21]);
   return {};
 }
 
@@ -9674,9 +9999,10 @@ void DrawKeys() {
   }
   static const wchar_t* const kFace[] = {L"A", L"B", L"X", L"Y"};
   const D2D1_COLOR_F face[] = {kGreen, kRed, D2D1::ColorF(0.10f, 0.40f, 0.85f), kYellow};
-  for (int row = 1; row < 13; ++row) {
+  for (int row = 1; row <= kKeyRows; ++row) {
     for (int half = 0; half < 2; ++half) {
-      const int i = row - 1 + half * 12;
+      const int i = KeyButtonOf(row, half * 2);
+      if (i < 0) continue;
       const D2D1_RECT_F first = KeyItemRect(row, half * 2);
       const float name_left = first.left - kKeysName;
       if (i < 4) {
@@ -10674,6 +11000,10 @@ void Draw() {
     DrawChangelog();
     return;
   }
+  if (g_wheel_ask != WheelAsk::kNone) {  // local change (30/12/2026)
+    DrawWheelAsk();
+    return;
+  }
   if (g_keys_page) {  // local change (10/12/2026)
     DrawKeys();
     DrawKeysFooter();
@@ -10795,8 +11125,9 @@ int RowAt(D2D1_POINT_2F p) {
 
 // The item under the mouse (a button's name: its first key).
 bool KeyItemAt(D2D1_POINT_2F p, int& row, int& col) {
-  for (int r = 0; r < 13; ++r) {
+  for (int r = 0; r <= kKeyRows; ++r) {
     for (int c = 0; c < 4; ++c) {
+      if (r > 0 && KeyButtonOf(r, c) < 0) continue;
       D2D1_RECT_F rect = KeyItemRect(r, c);
       if (r > 0 && (c & 1) == 0) rect.left -= kKeysName;
       if (Inside(rect, p)) {
@@ -11148,9 +11479,46 @@ uint64_t XInputPadHeld(const XINPUT_GAMEPAD& pad) {
          PadAxisHeld(42, pad.bRightTrigger, XINPUT_GAMEPAD_TRIGGER_THRESHOLD);
 }
 
+// Local change (30/12/2026, Tazz: « j'ai pas le controle dans le launcher avec le volant »): the racing
+// wheels too, which neither SDL's gamepads nor XInput have: read by the game's own code
+// (src/wheel_input.h), so a wheel's buttons do here what they do in the game. Beside a controller, not
+// instead of it. Its d-pad and buttons only: turned, or left turned by the player, it would step the
+// row's setting. Off with the game's own switch: pgr4_wheel = false in pgr4.toml.
+std::unique_ptr<pgr4::wheel::Wheels> g_wheels;
+bool g_wheel_here = false;  // one plugged (CheckPad)
+bool g_wheel_used = false;  // it, not a controller, was the last one pressed
+WORD g_wheel_buttons = 0;   // held
+
+void InitWheels() {
+  if (ReadSetting("pgr4_wheel") == "false") {
+    Log("wheels not read (pgr4_wheel = false)");
+    return;
+  }
+  g_wheels = std::make_unique<pgr4::wheel::Wheels>([](bool warning, const std::string& line) {
+    Log(warning ? "warning: " + line : line);
+  });
+  g_wheels->SettingsIn(g_dir / pgr4::wheel::kSettingsFile);  // the player's, as the game reads them
+  g_wheels->SeeOthers();
+  if (!g_wheels->Start(0)) g_wheels.reset();  // never waited for: the window comes first
+}
+
+// Whether a wheel's own buttons have the PlayStation's names (src/wheel_input.cpp, kNames): the hints' icons.
+bool WheelIsPlayStation() { return pgr4::wheel::PlayStationKeys(g_wheels->Given()); }
+
+// What is held on the wheels plugged.
+WORD WheelButtons() {
+  if (!g_wheel_here) return 0;
+  g_wheels->Ask();
+  uint32_t down = 0;
+  for (const auto& w : g_wheels->Given()) down |= w->Read(true, false).buttons;  // the menus' keys
+  return WORD(down & ~pgr4::wheel::kOurs);
+}
+
 // SDL's first gamepad kept open, each frame, for PollPad (XInput pads are read there). Local change
 // (10/12/2026): no longer a check (Ready).
 void CheckPad() {
+  CheckWheel();  // local change (30/12/2026)
+  g_wheel_here = g_wheels && !g_wheels->Given().empty();  // local change (30/12/2026)
   if (!g_sdl) return;
   SDL_UpdateGamepads();
   if (g_gamepad && !SDL_GamepadConnected(g_gamepad)) {
@@ -11163,7 +11531,7 @@ void CheckPad() {
     if (ids && count > 0) g_gamepad = SDL_OpenGamepad(ids[0]);
     SDL_free(ids);
   }
-  g_pad_here = g_gamepad || g_pad.xinput;  // local change (27/12/2026)
+  g_pad_here = g_gamepad || g_pad.xinput || g_wheel_here;  // local change (27/12/2026)
 }
 
 void PressHint(HWND hwnd, wchar_t letter);
@@ -11172,6 +11540,7 @@ void PollPad(HWND hwnd) {
   WORD buttons = 0;
   SHORT lx = 0, ly = 0;
   uint64_t held = 0;  // local change (27/12/2026)
+  const WORD wheel = WheelButtons();  // local change (30/12/2026)
   if (g_sdl && ReadSdlPad(buttons, lx, ly)) {
     held = SdlPadHeld();
   } else {
@@ -11180,7 +11549,8 @@ void PollPad(HWND hwnd) {
     for (; i < XUSER_MAX_COUNT; ++i)
       if (XInputGetState(i, &state) == ERROR_SUCCESS) break;
     g_pad.xinput = i < XUSER_MAX_COUNT;  // local change (27/12/2026)
-    if (i == XUSER_MAX_COUNT) {
+    if (i == XUSER_MAX_COUNT) state = {};
+    if (i == XUSER_MAX_COUNT && !g_wheel_here) {
       g_pad.buttons = 0;
       g_pad.held = 0;
       g_playstation = g_force_playstation;  // no controller: Xbox icons
@@ -11192,6 +11562,14 @@ void PollPad(HWND hwnd) {
     ly = state.Gamepad.sThumbLY;
     held = XInputPadHeld(state.Gamepad);
   }
+  // Local change (30/12/2026): the wheel beside it. The hints' icons are those of the last one pressed.
+  if (held & ~g_pad.held) g_wheel_used = false;
+  if (wheel & ~g_wheel_buttons) g_wheel_used = true;
+  g_wheel_buttons = wheel;
+  if (g_wheel_here && (g_wheel_used || !(g_gamepad || g_pad.xinput)))
+    g_playstation = g_force_playstation || WheelIsPlayStation();
+  buttons |= wheel;
+  held |= uint64_t(wheel) << 44;  // after the controller's (SdlPadHeld, XInputPadHeld)
   constexpr SHORT kDead = 16000;
   if (ly > kDead) buttons |= XINPUT_GAMEPAD_DPAD_UP;
   if (ly < -kDead) buttons |= XINPUT_GAMEPAD_DPAD_DOWN;
@@ -11244,6 +11622,16 @@ void PollPad(HWND hwnd) {
       CloseChangelog(hwnd, true);
     } else if (act & XINPUT_GAMEPAD_B) {
       CloseChangelog(hwnd, false);
+    }
+    return;
+  }
+  if (g_wheel_ask != WheelAsk::kNone) {  // local change (30/12/2026)
+    if (act & XINPUT_GAMEPAD_A) {
+      WheelAnswer(hwnd, L'A');
+    } else if (act & XINPUT_GAMEPAD_B) {
+      WheelAnswer(hwnd, L'B');
+    } else if (act & XINPUT_GAMEPAD_Y) {
+      WheelAnswer(hwnd, L'Y');
     }
     return;
   }
@@ -11325,6 +11713,11 @@ void PollPad(HWND hwnd) {
 
 // Local change (10/12/2026): a button hint clicked: what its button does there (PollPad's).
 void PressHint(HWND hwnd, wchar_t letter) {
+  if (g_wheel_ask != WheelAsk::kNone) {  // local change (30/12/2026)
+    WheelAnswer(hwnd, letter);
+    g_menu_none = true;  // the mouse on the hints, off the rows
+    return;
+  }
   if (g_keys_page) {
     // Local change (10/12/2026): VALIDER / ANNULER of the default keys, ANNULER of a key awaited,
     // RETOUR.
@@ -11430,6 +11823,12 @@ void TraceMenu() {
     for (const HintHit& hit : g_hint_hits)
       hint += Fmt(" %c@%d,%d", char(hit.letter), int(hit.rect.left + hit.rect.right) / 2,
                   int(hit.rect.top + hit.rect.bottom) / 2);
+  if (g_wheel_ask != WheelAsk::kNone) {  // local change (30/12/2026)
+    hint += Fmt(" wheel asks %d", int(g_wheel_ask));
+    for (const HintHit& hit : g_hint_hits)
+      hint += Fmt(" %c@%d,%d", char(hit.letter), int(hit.rect.left + hit.rect.right) / 2,
+                  int(hit.rect.top + hit.rect.bottom) / 2);
+  }
   // Local change (28/12/2026): where the game stands, and what the last press said.
   hint += Fmt(" game %d%d wrong %d update %d rows %d", g.game_found, g.game_ok,
               g.game_fault != kStrCount, g.update_ok, int(g_rows.size()));
@@ -11485,6 +11884,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
       g_time += 0.016;
       PollPrecompile(hwnd);
       if (!IsWindow(hwnd)) return 0;
+      PollWheelTrack(hwnd);  // local change (30/12/2026)
       PollUpdate(hwnd);  // local change (05/12/2026)
       PollAccount();     // local change (27/12/2026)
       if (!IsWindow(hwnd)) return 0;
@@ -11499,7 +11899,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         --g_autostart_ticks;
         if (Ready()) {
           g_autostart_ticks = 0;
+          g_wheel_play_asks = false;  // local change (30/12/2026)
           PlayNow(hwnd);
+          if (IsWindow(hwnd)) g_wheel_play_asks = !g_precompile && !g_radio_play;
           if (!IsWindow(hwnd)) return 0;
         }
       }
@@ -11582,6 +11984,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
         RadioDragTo(p.y);
         return 0;
       }
+      if (g_wheel_ask != WheelAsk::kNone) return 0;  // local change (30/12/2026): its hints only
       if (g_keys_page) {  // local change (10/12/2026): the KEYBOARD page's items
         int key_row = 0, key_col = 0;
         if (!g_key_capture && !g_precompile && !UpdateBusy() && !ChangelogShown()) {
@@ -11737,6 +12140,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
           return 0;
         }
       }
+      if (g_wheel_ask != WheelAsk::kNone) return 0;  // local change (30/12/2026): its hints only
       // Local change (10/12/2026): the KEYBOARD page; a click while a key is awaited gives up.
       if (g_keys_page) {
         int key_row = 0, key_col = 0;
@@ -11860,6 +12264,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam) {
             }
             break;
         }
+        return 0;
+      }
+      // Local change (30/12/2026): the wheel's question: Enter (Space) sets it, F5 plays as in the menu, Escape
+      // (Backspace) gives up; not a held key's repeats, the one that asked among them.
+      if (g_wheel_ask != WheelAsk::kNone) {
+        if (lparam & (1 << 30)) return 0;
+        const wchar_t letter = wparam == VK_RETURN || wparam == VK_SPACE  ? L'A'
+                               : wparam == VK_ESCAPE || wparam == VK_BACK ? L'B'
+                               : wparam == VK_F5                          ? L'Y'
+                                                                          : L'\0';
+        if (!letter) return 0;
+        g_changelog_key = wparam;  // its repeats: nothing in the menu after
+        WheelAnswer(hwnd, letter);
         return 0;
       }
       // Local change (10/12/2026): the KEYBOARD page. A key awaited: the next one pressed (not a
@@ -12159,6 +12576,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
         (g_dev_build ? ", a build folder: no install" : "") + (g_updated ? ", started by an update" : ""));
   }
   InitFreeTriggers();
+  InitWheels();  // local change (30/12/2026)
   // Local change (27/12/2026): the online account (src/online/account.h).
   g_hide_mouse = ReadSetting("pgr4_launcher_hide_mouse") != "false";
   g_fit_screen = ReadSetting("pgr4_launcher_fit_screen") != "false";
@@ -12167,6 +12585,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
   g_account_offered = ReadSetting("pgr4_online") != "false" &&
                       pgr4::online::kFirebaseApiKey[0] != 0 && (pgr4::online::kReleased || g_dev_build);
   g_radios_offered = ReadSetting("pgr4_custom_radios") != "false";  // local change (28/12/2026)
+  g_wheel_offered = ReadSetting("pgr4_wheel") != "false" && ReadSetting("pgr4_launcher_wheel") != "false";
   if (g_radios_offered) {
     av_log_set_level(AV_LOG_QUIET);
     LoadRadios();
@@ -12212,7 +12631,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
     if (argc >= 6 && std::wstring(argv[5]) == L"keys") {
       OpenKeys();
       if (argc >= 7) {
-        const int item = std::clamp(_wtoi(argv[6]), 0, 51);
+        const int item = std::clamp(_wtoi(argv[6]), 0, kKeyRows * 4 + 1);
         g_key_row = item / 4;
         g_key_col = item % 4;
       }
@@ -12359,6 +12778,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int show) {
   // Local change (05/12/2026): a check still waiting for GitHub is ended with the process, before
   // the globals it uses are destroyed.
   // Local change (28/12/2026): the radios' too, one maybe waiting for a drive.
-  if (g_update_threads || g_account_threads || g_radio_threads) ExitProcess(0);  // the account's too (27/12/2026)
+  // Local change (30/12/2026): the wheels' too, one maybe waiting for another device's driver.
+  if (g_update_threads || g_account_threads || g_radio_threads || g_wheels) ExitProcess(0);  // the account's too (27/12/2026)
   return 0;
 }

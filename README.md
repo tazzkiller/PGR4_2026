@@ -9,8 +9,9 @@ on the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) and the D3D12 rende
 
 - **Any frame rate**, with the game's own timing kept: physics, sounds and effects behave as on
   the console.
-- **Any resolution and aspect ratio** (16:9, 16:10, 21:9, 32:9), windowed, borderless or
-  fullscreen; resolution scale, MSAA, anisotropic filtering, sharpness, brightness, motion blur.
+- **Any resolution and aspect ratio** (16:9, 16:10, 21:9, 32:9, the race's display at the edges of
+  the screen), windowed, borderless or fullscreen; resolution scale, MSAA, anisotropic filtering,
+  sharpness, brightness, motion blur.
 - **NVIDIA DLSS, AMD FSR and Intel XeSS**, with frame generation (DLSS multi frame generation
   also on RTX 40 cards).
 - **DLSS 5** (Neural Rendering) on RTX 40 and 50 cards, with DLSS and your own `nvngx_dlssnr.dll`
@@ -22,11 +23,15 @@ on the [ReXGlue SDK](https://github.com/rexglue/rexglue-sdk) and the D3D12 rende
   them on) and 13 more weathers.
 - **Vibration rebuilt from the game's own physics and sounds**: DualSense adaptive triggers and
   haptics, Xbox impulse triggers; the original rumble is still there.
-- **Online play**: the game's own online mode, with parties, custom and ranked races, friends,
-  leaderboards and ghosts. An account is made in the launcher (a nickname and a password).
+- **Racing wheels**, over DirectInput, set on a test track: steering, pedals, H-pattern shifter,
+  clutch, handbrake, and force feedback made from the game's own physics, or the game's original
+  one. The guide, with the wheels recognised: [docs/steering_wheels.md](docs/steering_wheels.md).
+- **Online play**: the game's own online mode, with parties, custom and ranked races, friends, the
+  players online, leaderboards and ghosts. An account is made in the launcher (a nickname and a
+  password).
 - **Split screen**, horizontal or vertical, and **System Link** over a LAN or a VPN.
 - **Your own radio stations**, made in the launcher from your own music files.
-- **Keyboard** as player 1 or 2, with your own keys.
+- **Keyboard** as player 1 or 2, with your own keys, shown as the button icons.
 - **Achievements screen** and notices, photos also saved as PNG, photos and replays deletable.
 - **Launcher**: finds the game (its folder or its Xbox 360 ISO), its title update and DLC, sets the
   graphics options, benchmarks the PC to propose them, prepares the shaders, installs new versions from
@@ -136,7 +141,8 @@ and closes. The launcher finds (or lets you choose) the game's folder, the title
 DLC, writes its `pgr4.toml` from `pgr4.default.toml`, prepares the shaders, then starts the game.
 Saves and caches go to `Documents\pgr4` (`cache_root` in `pgr4.toml` moves the caches).
 
-Play with a controller, or with the keyboard (the launcher's KEYBOARD page).
+Play with a controller, a racing wheel ([its guide](docs/steering_wheels.md)), or the keyboard (the
+launcher's KEYBOARD page).
 
 ## Repository contents
 
@@ -148,6 +154,7 @@ Play with a controller, or with the keyboard (the launcher's KEYBOARD page).
 | `shaders/` | replacement pixel shaders (HLSL) |
 | `textures/` | replacement textures |
 | `patches/` | the changes to the ReXGlue SDK, libmspack and Streamline |
+| `docs/` | the guide of the racing wheels |
 | `tools/` | development scripts (some have paths of the original setup in them) |
 | `generated/rexglue.cmake` | the SDK's CMake boilerplate; the rest of `generated/` comes from codegen |
 

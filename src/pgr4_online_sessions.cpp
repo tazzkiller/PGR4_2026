@@ -30,6 +30,7 @@
 #include "online/levels.h"
 #include "online/service.h"
 #include "online/test_service.h"
+#include "pgr4_device_signs.h"
 #include "pgr4_online.h"
 #include "pgr4_online_boards.h"
 
@@ -190,7 +191,8 @@ enum class Trouble { kNone, kNoAnswer, kOtherVersion };
 Trouble g_trouble = Trouble::kNone;  // the last search's
 bool g_room_kept = false;            // the last session given up: Session::lost
 uint64_t g_start_since = 0;          // since when the race waits for a player
-std::map<uint64_t, PeerId> g_others;  // each player's PC; none for a guest
+std::map<uint64_t, PeerId> g_others;  // each player's PC
+uint64_t g_told_at = 0;               // when this PC last said what its players play with
 uint8_t g_won = 0;                    // kWon*, this PC's player 1
 struct Out {
   std::string nickname;
@@ -203,7 +205,10 @@ std::shared_ptr<Levels> g_levels;    // null: the ranked races are not served
 
 // ---- The packets. The game's headers and its own numbering are left as they are.
 
-enum Channel : uint8_t { kRace = 0, kParty = 1 };
+// kSay is this program's own, apart from the game's two (01/01/2027): what the sender's first and second players
+// play with, a byte each, a Device + 1, 0 without one. A version that does not know it leaves it, and says nothing.
+enum Channel : uint8_t { kRace = 0, kParty = 1, kSay = 2 };
+constexpr uint64_t kSayEach = 1000;  // ms: a packet may be lost, and a PC may just have come in
 constexpr const char* kChannels[] = {"race", "party"};
 // The first byte of a packet: its channel, and what its sender's player 1 has won.
 constexpr uint8_t kChannelBits = 0x0F, kWon64 = 0x20, kWon65 = 0x40;  // achievements 64, 65
@@ -238,6 +243,7 @@ struct Packets {
   uint16_t number = 0;
   Counters counters[2];
   std::map<PeerId, uint8_t> won;  // kWon*, from the last packet of each
+  std::map<PeerId, std::array<uint8_t, 2>> playing;  // kSay, the last of each
 };
 Packets g_packets;
 
@@ -296,6 +302,13 @@ void Deliver(const PeerId& from, uint8_t channel, std::vector<uint8_t> data) {
 void PacketFrom(const PeerId& from, const uint8_t* data, size_t size) {
   std::lock_guard lock(g_packets.mutex);
   const uint8_t channel = size ? data[0] & kChannelBits : 0xFF;
+  if (channel == kSay && size >= 3) {
+    const std::array<uint8_t, 2> said = {data[1], data[2]};
+    auto& known = g_packets.playing[from];
+    if (known != said && Pgr4P2Probe())
+      REXLOG_INFO("PGR4 online probe: the PC {:08X} plays with {}, its guest {}", AddressOf(from), said[0], said[1]);
+    known = said;
+  }
   if (channel > kParty) return;
   g_packets.won[from] = data[0] & (kWon64 | kWon65);
   if (!(data[0] & kPart)) {
@@ -342,6 +355,25 @@ int ChannelOf(const uint8_t* base, uint32_t socket) {
   if (const uint32_t pair = Be32(base, kRaceNet + 0x24); pair && socket == pair + 12) return kRace;
   if (const uint32_t party = Be32(base, kPartyNet + 4); party && socket == party) return kParty;
   return -1;
+}
+
+// This PC's two players, the second a guest online, in the game's table: the identifier of each.
+constexpr uint32_t kLocalPlayers[2] = {0x82C88E50, 0x82C88E54};
+constexpr uint32_t kPlayerUsers = 0x82BFE2C0, kPlayerBytes = 0x22AA0;
+
+// To each of the others' PCs, once a second: the lobbies show it on every player's line.
+void SayDevices() {
+  const uint64_t now = GetTickCount64();
+  std::lock_guard lock(g_mutex);
+  if (!g_service || (g_told_at && now - g_told_at < kSayEach)) return;
+  g_told_at = now;
+  const uint8_t packet[3] = {kSay, uint8_t(Pgr4PlayerDevice(0) + 1), uint8_t(Pgr4PlayerDevice(1) + 1)};
+  std::vector<PeerId> told;
+  for (const auto& [user, peer] : g_others) {
+    if (!peer || peer == g_service->Self() || std::find(told.begin(), told.end(), peer) != told.end()) continue;
+    told.push_back(peer);
+    if (g_service->Near(peer)) g_service->Send(peer, packet, sizeof(packet));
+  }
 }
 
 // ---- The sessions. All under g_mutex.
@@ -985,22 +1017,24 @@ std::vector<Pgr4Room> Pgr4OnlineRooms(const uint8_t* base) {
     // sub_825D79D8).
     const bool enter = !(session->flags & kNoJoinByPresence) &&
                        !(session->started && (session->flags & kNoJoinInProgress));
-    if (object == Be32(base, kPartySession)) rooms.push_back({session->id, true, enter});
-    if (object == Be32(base, kRaceSession)) rooms.push_back({session->id, false, enter});
+    const bool open = enter && (session->flags & kMatchmaking) && session->open_slots;
+    if (object == Be32(base, kPartySession)) rooms.push_back({session->id, true, enter, false});
+    if (object == Be32(base, kRaceSession)) rooms.push_back({session->id, false, enter, open});
   }
   return rooms;
 }
 
-bool Pgr4OnlineFindRoom(uint64_t id, std::function<void(bool, bool, int)> done) {
+bool Pgr4OnlineFindRoom(uint64_t id, std::function<void(bool, bool, int, int)> done) {
   std::lock_guard lock(g_mutex);
   if (g_stopped || !g_service || (g_epic && !g_epic->Self())) return false;
   g_service->Find(id, [done = std::move(done)](std::vector<Room> rooms, bool answered) {
-    int places = -1;
+    int places = -1, open = 0;
     RoomHeader header;
     std::vector<uint8_t> description;
     if (!rooms.empty() && ReadRoom(rooms.front(), header, description))
       places = int(header.open_slots + header.private_slots) - int(header.open_filled + header.private_filled);
-    done(!rooms.empty(), answered, places);
+    if (places >= 0) open = int(rooms.front().settings.open);  // none once started, if the race is closed then
+    done(!rooms.empty(), answered, places, open);
   });
   return true;
 }
@@ -1799,10 +1833,8 @@ REX_HOOK_RAW(sub_828A3AF8) {
     return;
   }
   if (const uint32_t player = ctx.r6.u32) {
-    // What its PC says it has won is player 1's: a guest has none.
-    const uint64_t user = Be64(base, player);
     std::lock_guard lock(g_mutex);
-    g_others.insert_or_assign(user, Guest(user) ? PeerId() : peer);
+    g_others.insert_or_assign(Be64(base, player), peer);
   }
   std::lock_guard lock(g_packets.mutex);
   Put32(base, to + 4, AddressOf(peer));
@@ -1823,6 +1855,7 @@ REX_EXTERN(__imp__sub_828AB320);
 REX_HOOK_RAW(sub_828AB320) {
   const int channel = Pgr4Online() ? ChannelOf(base, ctx.r3.u32) : -1;
   if (channel < 0) return __imp__sub_828AB320(ctx, base);
+  SayDevices();
   const PPCContext asked = ctx;
   const uint32_t most = asked.r4.u32, buffer = asked.r5.u32, size_at = asked.r6.u32, from = asked.r7.u32;
   for (int i = 0; i < 64; ++i) {
@@ -1948,7 +1981,7 @@ bool OtherWon(uint64_t user, uint8_t which) {
   std::lock_guard lock(g_mutex);
   const auto it = g_others.find(user);
   bool won = false;
-  if (it != g_others.end()) {
+  if (it != g_others.end() && !Guest(user)) {  // what a PC says it has won is its player 1's: a guest has none
     std::lock_guard packets(g_packets.mutex);
     const auto told = g_packets.won.find(it->second);
     won = told != g_packets.won.end() && (told->second & which);
@@ -1975,6 +2008,21 @@ REX_HOOK_RAW(sub_8264DF30) {
 REX_HOOK_RAW(sub_8264DEF0) {
   if (!OthersAchievements()) return __imp__sub_8264DEF0(ctx, base);
   ctx.r3.u64 = OtherWon(ctx.r4.u64, kWon64);
+}
+
+int Pgr4OnlineDeviceOf(const uint8_t* base, uint64_t user) {
+  for (int i = 0; i < 2; ++i)
+    if (const uint32_t index = Be32(base, kLocalPlayers[i]);
+        index < 4 && Be64(base, kPlayerUsers + index * kPlayerBytes) == user)
+      return Pgr4PlayerDevice(i);
+  std::lock_guard lock(g_mutex);
+  const auto it = g_others.find(user);
+  if (it == g_others.end()) return -1;
+  std::lock_guard packets(g_packets.mutex);
+  const auto said = g_packets.playing.find(it->second);
+  if (said == g_packets.playing.end()) return -1;
+  const int device = said->second[Guest(user) ? 1 : 0];
+  return device <= 3 ? device - 1 : -1;  // a later version's own: no sign
 }
 
 bool Pgr4OnlineInSession() {

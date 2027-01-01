@@ -1055,6 +1055,11 @@ const uint8_t* g_pgr4_guest_base = nullptr;  // development: the rain's log, End
 bool g_pgr4_light_rain = false;  // its record's name has "Light Rain": half the running drops
 // On a race's screens (src/pgr4_menu.cpp): the garages and the menus keep the last race's weather otherwise.
 bool g_pgr4_race_screen = false;
+// Local change (30/12/2026, src/pgr4_hud_frame.cpp): the race's HUD placed by the whole frame, not by its middle 16:9,
+// and the race's own screen (the countdown, the rolling start, the race) the one shown.
+std::atomic<bool> g_pgr4_hud_whole{false}, g_pgr4_hud_screen{false};
+// When the game last placed the names over the vehicles (GetTickCount64, sub_8287F740): the grid's, on the loading screen.
+std::atomic<uint64_t> g_pgr4_hud_names{0};
 // Local change (18/11/2026): the race's weather read (src/pgr4_autopilot.cpp, at the race's load) and no
 // screen loaded since (src/pgr4_menu.cpp): the load before its first screen, the intro's camera's.
 bool g_pgr4_race_loaded = false;
@@ -2075,12 +2080,15 @@ bool FullWidthBackground(const RegisterFile& regs, const DxbcShader* vs, const u
   const uint32_t address = vf.address << 2, size = vf.size << 2;
   if (size < 44 * 3 || size > 44 * 64 || size_t(address) + size > 0x20000000) return false;
   if (video_texture && (regs.GetTextureFetch(0).base_address << 12) == video_texture) return false;
+  bool left = false, right = false;
   for (uint32_t v = 0; v * 44 + 4 <= size; ++v) {
     const float x = std::bit_cast<float>(
         __builtin_bswap32(*reinterpret_cast<const uint32_t*>(membase + address + v * 44)));
     if (x > -106.0f && x < 746.0f) return false;
+    (x < 0.0f ? left : right) = true;
   }
-  return true;
+  // Both sides (30/12/2026): all of it beyond one is the race's HUD in a wider frame (g_pgr4_hud_whole).
+  return left && right;
 }
 
 // Local change (pgr4 project): the HUD's and the menus' orthographic projection, c45 of their
@@ -2108,7 +2116,12 @@ bool ReadsHudOrtho(const RegisterFile& regs, const DxbcShader* vs) {
   float c[4];
   for (uint32_t k = 0; k < 4; ++k)
     c[k] = regs.Get<float>(XE_GPU_REG_SHADER_CONSTANT_000_X + 45 * 4 + k);
-  return IsHudOrtho(c);
+  if (IsHudOrtho(c)) return true;
+  // The race's gauge (vsHUDDials) made smaller in the cockpit (src/pgr4_hooks.cpp, Pgr4CockpitGaugeDrawHook): both
+  // scales reduced alike.
+  const float share = c[0] / (3.0f / 1280.0f);
+  return vs->ucode_data_hash() == 0xD0BDE97BD02A44A2ull && share > 0.0f && share < 1.0f &&
+         std::abs(c[1] / (-3.0f / 720.0f) - share) <= share * 1e-5f;
 }
 
 // The menus' translucent panels (the wet glass: vs 902579CC4AB6A791 and A1A5C0F8B117DC24) read the
@@ -2127,7 +2140,9 @@ bool IsScreenSampledHud(const DxbcShader* vs) {
          ((map.float_bitmap[3] >> 63) & 1);
 }
 
-void FitHudOrtho(CachedCbv& cb, const DxbcShader* vs, bool full_width) {
+// `whole` (ui_fit 3): the race's HUD, placed by the whole frame: any c45 of its own (the cockpit's gauge made smaller)
+// fitted as the interface's is.
+void FitHudOrtho(CachedCbv& cb, const DxbcShader* vs, bool full_width, bool whole) {
   static const uint32_t h = Upscaler::SceneHeight();
   if (h == 720 || !vs || !REXCVAR_GET(pgr4_native_fit_hud)) return;
   if (full_width) return;  // the game's: the 16:9 screen over the whole frame
@@ -2135,7 +2150,10 @@ void FitHudOrtho(CachedCbv& cb, const DxbcShader* vs, bool full_width) {
   const uint64_t bits = map.float_bitmap[0];
   if (!map.float_count || !((bits >> 45) & 1)) return;
   float* c = reinterpret_cast<float*>(cb.last + 16 * std::popcount(bits & ((1ull << 45) - 1)));
-  if (h > 720) {
+  if (h > 720 && whole) {
+    c[1] *= 720.0f / float(h);
+    c[3] *= 720.0f / float(h);
+  } else if (h > 720) {
     if (!IsHudOrtho(c)) return;
     c[1] = -3.0f / float(h);
     c[3] = 720.0f / float(h);
@@ -2161,6 +2179,91 @@ void FitHudOrtho(CachedCbv& cb, const DxbcShader* vs, bool full_width) {
 struct FogEnding;
 static const FogEnding& FindFogEnding(const DxbcShader& shader);
 static int FogScaleConstant(const DxbcShader& shader);
+
+// The interface's windows partly out of the 16:9 (src/pgr4_hud_frame.cpp, Pgr4HudWindow): the last ones, as the game asked
+// them and as they stand in its draws' scissor, placed in the whole frame.
+namespace {
+struct HudWindow { int32_t asked[4], whole[4]; };
+std::mutex g_hud_windows_mutex;
+std::array<HudWindow, 16> g_hud_windows{};
+std::atomic<uint32_t> g_hud_windows_count{0};
+}  // namespace
+void Pgr4HudWindowPlaced(const int32_t asked[4], const int32_t whole[4]) {
+  std::lock_guard lock(g_hud_windows_mutex);
+  HudWindow w;
+  std::memcpy(w.asked, asked, sizeof(w.asked));
+  std::memcpy(w.whole, whole, sizeof(w.whole));
+  const uint32_t held = std::min<uint32_t>(g_hud_windows_count, uint32_t(g_hud_windows.size()));
+  for (uint32_t i = 0; i < held; ++i)
+    if (!std::memcmp(g_hud_windows[i].whole, whole, sizeof(w.whole))) {
+      g_hud_windows[i] = w;
+      return;
+    }
+  g_hud_windows[g_hud_windows_count++ % g_hud_windows.size()] = w;
+  static uint32_t said = 0;  // development
+  if (!REXCVAR_GET(pgr4_native_capture_dir).empty() && said++ < 24)
+    REXLOG_INFO("PGR4 HUD window probe: {} {} to {} {} asked, {} {} to {} {} in the whole frame", asked[0], asked[1],
+                asked[2], asked[3], whole[0], whole[1], whole[2], whole[3]);
+}
+static bool HudWindowAsked(const int32_t whole[4], int32_t asked[4]) {
+  if (!g_hud_windows_count.load(std::memory_order_relaxed)) return false;
+  std::lock_guard lock(g_hud_windows_mutex);
+  const uint32_t held = std::min<uint32_t>(g_hud_windows_count, uint32_t(g_hud_windows.size()));
+  for (uint32_t i = 0; i < held; ++i)
+    if (!std::memcmp(g_hud_windows[i].whole, whole, sizeof(g_hud_windows[i].whole))) {
+      std::memcpy(asked, g_hud_windows[i].asked, sizeof(g_hud_windows[i].asked));
+      return true;
+    }
+  return false;
+}
+
+// Development (30/12/2026): the race's HUD in a frame that is not 16:9: how far its draws reach, in the interface's units
+// (the menus' vertices: 44 bytes at fetch 95, the place first), against the frame's edges; each shader of it that reads no
+// c45, left in the middle 16:9, said once.
+static void HudFrameProbe(const RegisterFile& regs, const uint8_t* membase, const DxbcShader* vs, const DxbcShader* ps,
+                          uint32_t fit, bool reads) {
+  if (REXCVAR_GET(pgr4_native_capture_dir).empty() || !g_pgr4_hud_screen.load(std::memory_order_relaxed)) return;
+  static std::unordered_set<uint64_t> said;
+  const uint64_t hash = vs ? vs->ucode_data_hash() : 0;
+  if (!reads && said.insert(hash).second)
+    REXLOG_INFO("PGR4 HUD frame probe: {:016X} (ps {:016X}) reads no interface projection: left in the middle 16:9", hash,
+                ps ? ps->ucode_data_hash() : 0);
+  static uint32_t draws = 0, outside = 0;
+  static float reach[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+  const xenos::xe_gpu_vertex_fetch_t vf = regs.GetVertexFetch(95);
+  const uint32_t address = vf.address << 2, size = vf.size << 2;
+  const float h = float(Upscaler::SceneHeight()), wide = 2560.0f / 3.0f * std::max(1.0f, 720.0f / h),
+              high = 480.0f * std::max(1.0f, h / 720.0f);
+  if (fit == 3 && membase && size >= 44 * 3 && size <= 44 * 64 && size_t(address) + size <= 0x20000000 &&
+      (hash == 0x19EE9CB8A3A22FD7ull || hash == 0x902579CC4AB6A791ull || hash == 0xA1A5C0F8B117DC24ull)) {
+    float box[4] = {1e9f, 1e9f, -1e9f, -1e9f};
+    for (uint32_t v = 0; (v + 1) * 44 <= size; ++v)
+      for (uint32_t k = 0; k < 2; ++k) {
+        const float at = std::bit_cast<float>(
+            __builtin_bswap32(*reinterpret_cast<const uint32_t*>(membase + address + v * 44 + k * 4)));
+        box[k] = std::min(box[k], at);
+        box[k + 2] = std::max(box[k + 2], at);
+      }
+    ++draws;
+    const bool out = box[2] < 320 - wide / 2 || box[0] > 320 + wide / 2 || box[3] < 240 - high / 2 || box[1] > 240 + high / 2;
+    outside += out;
+    for (uint32_t k = 0; k < 2 && !out; ++k) {
+      reach[k] = std::min(reach[k], box[k]);
+      reach[k + 2] = std::max(reach[k + 2], box[k + 2]);
+    }
+  }
+  static auto last = std::chrono::steady_clock::now();
+  if (const auto now = std::chrono::steady_clock::now(); draws && now - last > std::chrono::seconds(5)) {
+    REXLOG_INFO("PGR4 HUD frame probe: {} draws in {:.1f} s, {:.1f} to {:.1f} across, {:.1f} to {:.1f} down, of a frame "
+                "{:.1f} to {:.1f}, {:.1f} to {:.1f}; {} waiting out of it",
+                draws, std::chrono::duration<double>(now - last).count(), reach[0], reach[2], reach[1], reach[3],
+                320 - wide / 2, 320 + wide / 2, 240 - high / 2, 240 + high / 2, outside);
+    last = now;
+    draws = outside = 0;
+    reach[0] = reach[1] = 1e9f;
+    reach[2] = reach[3] = -1e9f;
+  }
+}
 
 struct DrawRenderer::Impl {
   NativeRenderer& r;
@@ -9847,7 +9950,8 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
   // videos), and the game's elements waiting just off a 16:9 screen stay out of sight. The
   // translucent panels are fitted by their c45 instead (IsScreenSampledHud).
   const bool hud_full_width = FullWidthBackground(regs, vs, membase, video_texture);
-  uint32_t ui_fit = 0;  // 0: as the game drew it; 1: by the viewport; 2: by c45 (FitHudOrtho)
+  // 0: as the game drew it; 1: by the viewport; 2: by c45 (FitHudOrtho); 3: by c45, the race's HUD over the whole frame
+  uint32_t ui_fit = 0;
   if (Upscaler::SceneHeight() != 720 && REXCVAR_GET(pgr4_native_fit_hud)) {
     const uint32_t si = regs[XE_GPU_REG_RB_SURFACE_INFO];
     if (Upscaler::IsScene(si)) {
@@ -9885,6 +9989,18 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
         const bool c45 = IsScreenSampledHud(vs) ? REXCVAR_GET(pgr4_native_fit_glass_c45)
                                                 : !REXCVAR_GET(pgr4_native_fit_ui_viewport);
         ui_fit = c45 ? 2 : 1;
+        // Local change (30/12/2026, src/pgr4_hud_frame.cpp): the race's HUD reaches the frame's edges: the same place
+        // and size by c45, in the whole frame. Its gauges (vsHUDDials) wherever they are shown, the rest on the race's
+        // own screen; the menus over it (the pause, the results) stay in the middle 16:9.
+        if (g_pgr4_hud_whole.load(std::memory_order_relaxed)) {
+          const bool gauge = vs && vs->ucode_data_hash() == 0xD0BDE97BD02A44A2ull;
+          const bool reads = vs && ((vs->constant_register_map().float_bitmap[0] >> 45) & 1);
+          const auto names = [] {  // over the grid too, beyond the 16:9: placed anew at each of the game's frames
+            return GetTickCount64() - g_pgr4_hud_names.load(std::memory_order_relaxed) < 250;
+          };
+          if (reads && (gauge || g_pgr4_hud_screen.load(std::memory_order_relaxed) || names())) ui_fit = 3;
+          HudFrameProbe(regs, membase, vs, ps, ui_fit, reads);
+        }
       }
     }
   }
@@ -9900,9 +10016,27 @@ void DrawRenderer::Impl::Draw(const DrawState& s, const DrawPrep* prep) {
     offset = a;
     extent = b > a ? b - a : min_extent;
   };
-  if (ui_fit) {
-    ui_fit_span(scissor.offset[0], scissor.extent[0], 640.0f, ui_kx, 0);
-    ui_fit_span(scissor.offset[1], scissor.extent[1], ui_h * 0.5f, ui_ky, 0);
+  bool hud_window = false;
+  // The race's HUD (ui_fit 3): a scissor of its own follows it; the whole picture's stays the whole picture's.
+  const bool whole_x = ui_fit == 3 && scissor.offset[0] == 0 && scissor.extent[0] >= 1280;
+  const bool whole_y = ui_fit == 3 && scissor.offset[1] == 0 && float(scissor.extent[1]) >= ui_h;
+  if (g_pgr4_hud_whole.load(std::memory_order_relaxed) && (scissor.extent[0] < 1280 || float(scissor.extent[1]) < ui_h)) {
+    // A window partly out of the 16:9 (Pgr4HudWindow): in place for the race's HUD; for any other draw, as it was, cut.
+    int32_t window[4] = {int32_t(scissor.offset[0]), int32_t(scissor.offset[1]),
+                         int32_t(scissor.offset[0] + scissor.extent[0]), int32_t(scissor.offset[1] + scissor.extent[1])};
+    if (HudWindowAsked(window, window)) {
+      hud_window = ui_fit == 3;
+      if (!hud_window) {
+        const uint32_t x = uint32_t(std::clamp(window[0], 0, 1280)), right = uint32_t(std::clamp(window[2], 0, 1280));
+        const uint32_t y = uint32_t(std::clamp(window[1], 0, int32_t(ui_h))), bottom = uint32_t(std::clamp(window[3], 0, int32_t(ui_h)));
+        scissor.offset[0] = x, scissor.extent[0] = right > x ? right - x : 0;
+        scissor.offset[1] = y, scissor.extent[1] = bottom > y ? bottom - y : 0;
+      }
+    }
+  }
+  if (ui_fit && !hud_window) {
+    if (!whole_x) ui_fit_span(scissor.offset[0], scissor.extent[0], 640.0f, ui_kx, 0);
+    if (!whole_y) ui_fit_span(scissor.offset[1], scissor.extent[1], ui_h * 0.5f, ui_ky, 0);
   }
   // Local change (pgr4 project): the videos' Bink frame (its YUV-to-RGB pixel shader) is drawn
   // 1280x720 whole for the resolve that copies it into the texture the menus show; with a frame
@@ -12655,7 +12789,7 @@ void DrawRenderer::Impl::Encode(EncodePacket& p, const uint32_t* raw,
   PackFloats(cb_float_vs, p.vs, raw, XE_GPU_REG_SHADER_CONSTANT_000_X);
   // Local change (pgr4 project): the render height's HUD; a menu's full-screen background keeps
   // the game's width, stretched to the whole frame.
-  if (p.ui_fit == 2) FitHudOrtho(cb_float_vs, p.vs, p.hud_full_width);
+  if (p.ui_fit >= 2) FitHudOrtho(cb_float_vs, p.vs, p.hud_full_width, p.ui_fit == 3);
   PackFloats(cb_float_ps, p.ps, raw, XE_GPU_REG_SHADER_CONSTANT_256_X);
   profile::Mark(profile::kPack);
 

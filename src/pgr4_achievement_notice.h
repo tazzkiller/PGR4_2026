@@ -37,3 +37,9 @@ void Pgr4SimulateAchievement();
 std::vector<uint32_t> Pgr4AchievementsListed();
 bool Pgr4AchievementOf(uint32_t id, int language, std::u16string& name, uint32_t& image);
 uint32_t Pgr4PictureTexel(uint32_t x, uint32_t y, uint32_t width);
+
+// A picture of ours for the game's screens, `side` x `side`: its texture, 0 for none, and its pixels (red, green,
+// blue, alpha). On the game's thread.
+uint32_t Pgr4MakePicture(PPCContext& ctx, uint8_t* base, uint32_t side);
+bool Pgr4WritePicture(PPCContext& ctx, uint8_t* base, uint32_t texture, uint32_t side,
+                      const std::vector<uint8_t>& picture);

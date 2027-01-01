@@ -40,11 +40,12 @@ struct Pgr4Room {
   uint64_t id = 0;
   bool party = false;
   bool friends_enter = false;  // from their list, without being invited
+  bool open = false;           // anybody too: the game's own search finds it, and it has public places
 };
 std::vector<Pgr4Room> Pgr4OnlineRooms(const uint8_t* base);
-// Whether that room is still there and the places left in it (-1: not known), from another thread. False:
-// nobody to ask yet, and no answer comes.
-bool Pgr4OnlineFindRoom(uint64_t id, std::function<void(bool there, bool answered, int places)> done);
+// Whether that room is still there, the places left in it (-1: not known) and those of them for anybody, from
+// another thread. False: nobody to ask yet, and no answer comes.
+bool Pgr4OnlineFindRoom(uint64_t id, std::function<void(bool there, bool answered, int places, int open)> done);
 
 // The leader of a party sends a player out of it (27/12/2026), with the PC they play on and its guests: the
 // game takes them off as those who say goodbye, and the service tells them. `id`: the game's own of the
@@ -70,6 +71,10 @@ bool Pgr4OnlineWaited(uint64_t request);
 void Pgr4OnlineEnd(uint8_t* base, uint64_t request, uint32_t error, const std::function<void()>& write = {});
 
 // ---- What the console's own service did when something went wrong (step 5). Each does nothing offline.
+
+// What a player of the session plays with, this PC's or another's: a pgr4::online::Device (online/friends.h), -1
+// while it is not known, as with a PC whose version does not say it.
+int Pgr4OnlineDeviceOf(const uint8_t* base, uint64_t user);
 
 // In a party or a race of the online mode.
 bool Pgr4OnlineInSession();

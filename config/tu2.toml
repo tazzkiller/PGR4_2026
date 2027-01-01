@@ -445,6 +445,23 @@ address = 0x825E296C
 name = "Pgr4SideBySideStoreHook"
 registers = ["r11", "r29", "r10"]
 
+# The race's speed, revs and gear in the cockpit view (pgr4_cockpit_gauge): sub_8245CBD0 picks a car's gauge by its
+# view's camera, here where it asks for the third time (the bumper, 257), before cmpwi cr6,r3,257.
+[[midasm_hook]]
+address = 0x8245CC7C
+name = "Pgr4CockpitGaugeHook"
+registers = ["r3", "r29", "r31"]
+
+# Its size there (pgr4_cockpit_gauge_size): sub_8245CDA8, before and after the loop that draws the gauge's parts.
+[[midasm_hook]]
+address = 0x8245D17C
+name = "Pgr4CockpitGaugeDrawHook"
+registers = ["r26"]
+
+[[midasm_hook]]
+address = 0x8245D1D4
+name = "Pgr4CockpitGaugeDrawnHook"
+
 # The side by side HUD (pgr4_split_side_by_side_hud): the 3D gauges' x (sub_8245E7E0's split
 # screen branch, f1 = HorizSplitLayoutX just loaded), and the probe of the views' rectangles
 # SendViewportDetailVariables stores (sub_825CE0E0, before its first stfsx).
@@ -694,4 +711,12 @@ after_instruction = true
 address = 0x8261B6B4  # mr r10,r28
 name = "Pgr4SongBannerHook"
 registers = ["r5", "r6", "r7", "r8", "r10", "r31"]
+after_instruction = true
+
+# A racing wheel's forces on a bike (sub_822F9D70): the knock out of the oscillation's period, right before it is added
+# (0x822FA378, fadds f0,f0,f28), as for a car (src/pgr4_wheel_force.cpp).
+[[midasm_hook]]
+address = 0x822FA374  # fabs f13,f13
+name = "Pgr4WheelBikePeriodHook"
+registers = ["f28"]
 after_instruction = true

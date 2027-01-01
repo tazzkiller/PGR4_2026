@@ -464,10 +464,19 @@ bool Pgr4PcTestScript(const uint8_t* base, std::string_view name, std::string* s
   // the middle one 4 300), the player last on the grid; under the storm, its heaviest weather (5 % over the others).
   // The race never starts: the same picture for each measure, and at the same number of draws a started one costs the
   // same (10.8 ms against 10.8), four processors only too.
-  int city = 1001, route = 1243, light = 4, cars = 8, player = 7, started = 0;
-  sscanf(REXCVAR_GET(pgr4_pc_test_race).c_str(), "%d %d %d %d %d %d", &city, &route, &light, &cars, &player, &started);
-  REXLOG_INFO("PGR4 test: city {} route {} lighting {} cars {} player {} started {}", city, route, light, cars, player, started);
-  *script = fmt::format(R"lua(
+  Pgr4StartRace race = {.city = 1001, .route = 1243, .lighting = 4, .cars = 8, .player = 7};
+  int started = 0;
+  sscanf(REXCVAR_GET(pgr4_pc_test_race).c_str(), "%d %d %d %d %d %d", &race.city, &race.route, &race.lighting, &race.cars,
+         &race.player, &started);
+  race.started = started != 0;
+  REXLOG_INFO("PGR4 test: city {} route {} lighting {} cars {} player {} started {}", race.city, race.route, race.lighting,
+              race.cars, race.player, started);
+  *script = Pgr4StartRaceScript(base, race);
+  return true;
+}
+
+std::string Pgr4StartRaceScript(const uint8_t* base, const Pgr4StartRace& race) {
+  const std::string script = fmt::format(R"lua(
 local loaded, gone = false, false
 function Init() GothamSystem.KickOffUIBackLoad() end
 function StartLoop(a) return true end
@@ -476,9 +485,10 @@ function FrameUpdate(t)
   if not loaded or gone then return end
   gone = true
   Profile.Blag(0) Profile.SetCurrent(0)
+  {}
   GothamSystem.StartGameMode(UIEnums.GameMode.DEBUG)
   if {} == 0 then GothamSystem.RaceStarted = function() end end
-  GameDescription = {{ CityID = {}, RouteID = {}, ReverseTrack = 0, LightingID = {}, NumLaps = 3,
+  GameDescription = {{ CityID = {}, RouteID = {}, ReverseTrack = 0, LightingID = {}, NumLaps = {},
     RaceModeID = UIEnums.RaceMode.STREET_RACE, NumViewports = 1, CacheCopy = 0, NumCars = {},
     CarID = {{}}, ManufacturerID = {{}}, ColourID = {{}}, Controller = {{}}, AI = {{}} }}
   for i = 0, 7 do
@@ -499,19 +509,25 @@ end
 function Render() end
 function End() end
 function EndLoop(a) return true end
-)lua", started, city, route, light, cars, player);
+)lua", race.at_start, race.started ? 1 : 0, race.city, race.route, race.lighting, race.laps, race.cars, race.player);
+  return Pgr4TestCars(base, race.car) + script;
+}
+
+std::string Pgr4TestCars(const uint8_t* base, int car) {
   // Eight cars from the list of those the game knows (82B584B4 their addresses, 82B584BC how many; +4 a vehicle's id),
-  // evenly taken; a vehicle's maker: the first of the ids at +16.
+  // evenly taken, but the first place's when it is named; a vehicle's maker: the first of the ids at +16.
   std::string table = "PGR4_TEST_CARS = {";
   const uint32_t list = Be32(base + 0x82B584B4), count = Be32(base + 0x82B584BC);
+  uint32_t first = 0;
+  for (uint32_t i = 0; car && i < count; ++i)
+    if (Be32(base + Be32(base + list + 4 * i) + 4) == uint32_t(car)) first = i;
   for (uint32_t i = 0; i < 8 && count; ++i) {
-    const uint32_t v = Be32(base + list + 4 * (i * count / 8));
+    const uint32_t v = Be32(base + list + 4 * (i ? i * count / 8 : first));
     uint32_t maker = 0;
     const uint32_t p = Be32(base + v + 0x10);
     if (p && std::memcmp(base + p, base + v + 0x14, 2) == 0 && Be32(base + p + 4))
       maker = Be32(base + Be32(base + p + 4) + (uint32_t(base[v + 0x16]) << 8 | base[v + 0x17]) + 4);
     table += fmt::format("{{ {}, {} }}, ", Be32(base + v + 4), maker);
   }
-  *script = table + "}\n" + *script;
-  return true;
+  return table + "}\n";
 }
